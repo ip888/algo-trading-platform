@@ -206,6 +206,34 @@ final class EntryEvaluator {
      * @param scalpOverrides non-null only for a ScalpBuy signal; several gates are exempt for scalp
      *                       entries since ScalpStrategy already applies its own tighter time/price filters.
      */
+    /** Uses the configured threshold and requires every held exposure to be represented. */
+    static int countRelatedExposures(CorrelationCalculator.PortfolioCorrelation analysis,
+                                    String candidate, java.util.List<String> heldSymbols,
+                                    double threshold) {
+        if (analysis == null || analysis.correlationMatrix() == null || candidate == null
+                || heldSymbols == null || !Double.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+            throw new IllegalStateException("Correlation exposure coverage unavailable");
+        }
+        String normalized = candidate.toUpperCase(java.util.Locale.ROOT);
+        var row = analysis.correlationMatrix().get(normalized);
+        if (row == null) throw new IllegalStateException("Correlation exposure coverage unavailable");
+        int related = 0;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String held : heldSymbols) {
+            if (held == null || held.isBlank()) {
+                throw new IllegalStateException("Correlation exposure coverage unavailable");
+            }
+            String symbol = held.toUpperCase(java.util.Locale.ROOT);
+            if (symbol.equals(normalized) || !seen.add(symbol)) continue;
+            Double value = row.get(symbol);
+            if (value == null || !Double.isFinite(value) || Math.abs(value) > 1) {
+                throw new IllegalStateException("Correlation exposure coverage unavailable");
+            }
+            if (Math.abs(value) >= threshold) related++;
+        }
+        return related;
+    }
+
     Result evaluate(String symbol, double currentPrice, double equity, double currentVix,
                      MarketRegime regime, Double[] scalpOverrides, String profilePrefix) {
         Result result = evaluateGates(symbol, currentPrice, equity, currentVix, regime, scalpOverrides, profilePrefix);
@@ -667,13 +695,7 @@ final class EntryEvaluator {
                     var analysis = correlationCalculator.analyzePortfolio(probe);
                     double thr = config.getCorrelationCapThreshold();
                     int maxConc = config.getCorrelationCapMaxConcurrent();
-                    int relatedHits = 0;
-                    for (var pair : analysis.highCorrelations()) {
-                        if ((pair.symbol1().equalsIgnoreCase(symbol) || pair.symbol2().equalsIgnoreCase(symbol))
-                                && Math.abs(pair.correlation()) >= thr) {
-                            relatedHits++;
-                        }
-                    }
+                    int relatedHits = countRelatedExposures(analysis, symbol, openSymbols, thr);
                     if (relatedHits >= maxConc) {
                         String reason = String.format("correlation cap: %d existing positions ≥%.2f corr (max %d)",
                             relatedHits, thr, maxConc);

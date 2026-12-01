@@ -131,6 +131,9 @@ jobs:
           [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           DIGEST="registry.fly.io/trading-bot-igor-waw@$PUSHED_DIGEST"
           printf 'EXPECTED_IMAGE=%s\n' "$DIGEST" >> "$GITHUB_ENV"
+          docker manifest inspect "$DIGEST" > "$RUNNER_TEMP/release-manifest.json"
+          PLATFORM_DIGEST=$(python3 ops/github-runner-probe/release.py resolve-image "$DIGEST" "$RUNNER_TEMP/release-manifest.json")
+          printf 'EXPECTED_MACHINE_DIGEST=%s\n' "$PLATFORM_DIGEST" >> "$GITHUB_ENV"
           cd trading-backend
           if ! flyctl deploy --app trading-bot-igor-waw --image "$DIGEST" --ha=false --update-only --strategy rolling --max-unavailable 1 --wait-timeout 5m > "$RUNNER_TEMP/fly-deploy.log" 2>&1; then
             tail -c 18000 "$RUNNER_TEMP/fly-deploy.log" | node ../ops/github-runner-probe/encrypt_inventory.cjs

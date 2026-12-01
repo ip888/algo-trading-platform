@@ -93,6 +93,18 @@ class AlpacaHttpSafetyIntegrationTest {
     }
 
     @Test
+    void differentClientOrderCannotReleaseOrSatisfyTheTrackedIntent() {
+        httpBody="{\"client_order_id\":\"different-order\",\"status\":\"filled\",\"filled_qty\":\"2\"}";
+        assertThrows(IllegalStateException.class,()->client.getOrderByClientOrderId("expected_order"));
+    }
+
+    @Test
+    void differentBrokerOrderCannotConfirmCancellation() {
+        httpBody="{\"id\":\"different-order\",\"status\":\"canceled\",\"filled_qty\":\"0\"}";
+        assertThrows(IllegalStateException.class,()->client.getOrderById("expected-order"));
+    }
+
+    @Test
     void position404MeansFlatBut500MeansUnknown() {
         httpStatus = 404;
         assertTrue(client.getPosition("SPY").isEmpty());

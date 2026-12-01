@@ -1240,11 +1240,19 @@ public class ProfileManager implements Runnable {
 
     /** Fail closed on an unsuccessful or missing bracket acknowledgement. */
     static boolean bracketSubmissionUnconfirmed(com.trading.api.model.BracketOrderResult result) {
-        return result == null || !result.success();
+        return result == null || !result.success() || !result.hasBracketProtection();
+    }
+
+    /** Round down only; never increase the sized capital/risk budget to obtain a bracket. */
+    static double wholeShareQuantity(double sizedQuantity) {
+        return Double.isFinite(sizedQuantity) && sizedQuantity > 0.0 ? Math.floor(sizedQuantity) : 0.0;
     }
 
     private void handleBuy(String symbol, double currentPrice, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
+
+        // A cycle may have passed the outer guard before an operator paused it.
+        if (com.trading.bot.TradingBot.isTradingPaused()) return;
 
         // ========== DOUBLE-ENTRY RACE GUARD (cross-profile safe) ==========
         // putIfAbsent is atomic: whichever profile wins the CAS owns the entry, the other returns.
@@ -1296,6 +1304,14 @@ public class ProfileManager implements Runnable {
         // had filled, potentially leaving a filled position unprotected. Until
         // fill-driven fractional stop placement is implemented and verified,
         // reject fractional live entries instead of trading without broker stops.
+        if (testSimulator == null && isFractionalQuantity(positionSize)) {
+            double wholeShares = wholeShareQuantity(positionSize);
+            if (wholeShares >= 1.0) {
+                logger.info("{} {}: reducing sized quantity {} to {} whole shares for broker brackets",
+                    profilePrefix, symbol, positionSize, wholeShares);
+                positionSize = wholeShares;
+            }
+        }
         if (testSimulator == null && isFractionalQuantity(positionSize)) {
             logger.warn("{} {}: FRACTIONAL LIVE BUY BLOCKED (qty={}). Broker-confirmed protective-stop workflow not implemented.",
                 profilePrefix, symbol, positionSize);
@@ -1437,7 +1453,7 @@ public class ProfileManager implements Runnable {
                 }
                 double orderFilledQty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
                 double orderFillPrice = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
-                if (!Double.isFinite(orderFilledQty) || orderFilledQty + 0.0000001 < positionSize
+                if (!Double.isFinite(orderFilledQty) || Math.abs(orderFilledQty - positionSize) > 0.0000001
                     || !Double.isFinite(orderFillPrice) || orderFillPrice <= 0.0) {
                     logger.warn("{} {}: broker BUY fill quantities/prices not verified; deferring", profilePrefix, symbol);
                     return;
@@ -1449,9 +1465,10 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
+                final double expectedPositionSize = positionSize;
                 boolean fullyFilled = filledPositions.stream()
                     .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol())
-                        && p.quantity() >= positionSize - 0.0000001);
+                        && p.quantity() >= expectedPositionSize - 0.0000001);
                 if (!fullyFilled) {
                     logger.warn("{} {}: order accepted but full position not confirmed at broker; delaying local recording until reconciliation",
                         profilePrefix, symbol);
@@ -1503,11 +1520,11 @@ public class ProfileManager implements Runnable {
         database.setEntryReason(symbol, brokerName, entryReason);
         logger.info("[TRADE_OPEN] {} {} qty={} entry=${} sl=${} tp=${} reason={}",
             profile.name(), symbol, String.format("%.3f", positionSize),
-            String.format("%.2f", currentPrice), String.format("%.2f", stopLoss),
+            String.format("%.2f", verifiedFillPrice), String.format("%.2f", stopLoss),
             String.format("%.2f", takeProfit), entryStrategyTag);
         // Broadcast trade event
         TradingWebSocketHandler.broadcastTradeEvent(
-            symbol, "BUY", currentPrice, positionSize,
+            symbol, "BUY", verifiedFillPrice, positionSize,
             profile.name() + " Profile"
         );
 

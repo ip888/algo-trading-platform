@@ -109,6 +109,11 @@ public class ResilientBrokerClient {
             return;
         }
         String broker = durableOrderBroker;
+        // Discretionary exits release protective orders first. A resting LIMIT
+        // could leave exposure without a stop; production tracked exits are MARKET.
+        final String executionType = "market";
+        final String executionTif = "day";
+        final Double executionLimit = null;
         var intent = db.getBrokerExitIntent(broker, symbol);
         if (intent == null) {
             // A stale local position is never permission to sell shares that the
@@ -140,10 +145,10 @@ public class ResilientBrokerClient {
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
                 final String orderId = id;
                 if (bypassCircuitBreaker) {
-                    delegate.placeOrderTracked(symbol, qty, "sell", type, tif, limitPrice, orderId);
+                    delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
                 } else {
                     executeMutation("placeOrderTracked", () -> {
-                        delegate.placeOrderTracked(symbol, qty, "sell", type, tif, limitPrice, orderId);
+                        delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
                         return null;
                     });
                 }
@@ -166,6 +171,15 @@ public class ResilientBrokerClient {
         }
         if ("filled".equals(status) && Double.isFinite(filled) && filled > 0.0
                 && Math.abs(filled - intent.quantity()) <= 0.0000001) {
+            double price;
+            try {
+                price=Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
+            } catch (NumberFormatException missing) {
+                throw new IllegalStateException("SELL average fill price unavailable; retain intent",missing);
+            }
+            if (!Double.isFinite(price) || price<=0.0) {
+                throw new IllegalStateException("SELL average fill price unavailable; retain intent");
+            }
             // A broker fill may satisfy exactly ONE caller. Do not release the
             // lock until a later broker-flat reconciliation; otherwise another
             // exit path can accidentally reuse this historical execution.
@@ -524,6 +538,17 @@ public class ResilientBrokerClient {
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
+        });
+    }
+
+    /** Request a broker-native modification without canceling the working stop. */
+    public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {
+        if (orderId == null || orderId.isBlank() || stopPrice == null || !Double.isFinite(stopPrice) || stopPrice<=0) {
+            throw new IllegalArgumentException("Invalid native stop replacement");
+        }
+        executeMutation("replaceOrder", () -> {
+            delegate.replaceOrder(orderId,qty,limitPrice,stopPrice);
+            return null;
         });
     }
 

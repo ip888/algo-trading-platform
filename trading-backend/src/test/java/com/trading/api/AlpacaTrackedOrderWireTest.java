@@ -82,7 +82,7 @@ class AlpacaTrackedOrderWireTest {
         var query = new AtomicReference<String>();
         server.createContext("/v2/orders:by_client_order_id", exchange -> {
             query.set(exchange.getRequestURI().getQuery());
-            var response = "{\"status\":\"filled\",\"filled_qty\":\"1\"}".getBytes(StandardCharsets.UTF_8);
+            var response = "{\"client_order_id\":\"atp_wire_lookup\",\"status\":\"filled\",\"filled_qty\":\"1\"}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, response.length);
             try (var stream = exchange.getResponseBody()) { stream.write(response); }
         });

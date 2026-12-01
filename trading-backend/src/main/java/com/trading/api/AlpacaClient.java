@@ -449,8 +449,12 @@ public final class AlpacaClient implements BrokerClient {
             throw new IllegalArgumentException("Invalid broker order ID");
         }
         try {
-            return objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/"
+            var order=objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/"
                 + java.net.URLEncoder.encode(orderId, java.nio.charset.StandardCharsets.UTF_8), "GET"));
+            if(order==null || !order.isObject() || !orderId.equals(order.path("id").asText(""))) {
+                throw new IllegalStateException("Broker order identity mismatch");
+            }
+            return order;
         } catch (Exception e) {
             throw new IllegalStateException("Cannot establish terminal status for order " + orderId, e);
         }
@@ -464,7 +468,11 @@ public final class AlpacaClient implements BrokerClient {
         try {
             String url = config.baseUrl() + "/v2/orders:by_client_order_id?client_order_id="
                 + java.net.URLEncoder.encode(clientOrderId, java.nio.charset.StandardCharsets.UTF_8);
-            return objectMapper.readTree(sendRequest(url, "GET"));
+            var order=objectMapper.readTree(sendRequest(url, "GET"));
+            if(order==null || !order.isObject() || !clientOrderId.equals(order.path("client_order_id").asText(""))) {
+                throw new IllegalStateException("Broker client order identity mismatch");
+            }
+            return order;
         } catch (Exception e) {
             // 404 and network failures are both UNKNOWN here. Never silently
             // release a durable order intent merely because the lookup failed.

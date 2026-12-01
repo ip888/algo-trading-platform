@@ -109,6 +109,25 @@ class DurableSellReconciliationTest {
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
             assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
+            assertThrows(IllegalStateException.class, () ->
+                client.placeOrder("SPY",2.0,"sell","market","day",null));
+            assertNotEquals("CONSUMED",db.getBrokerExitIntent("alpaca","SPY").state());
+        }
+    }
+
+    @Test
+    void productionExitCannotLeaveAnUnprotectedRestingLimit(@TempDir Path dir) throws Exception {
+        try(var db=new TradeDatabase(dir.resolve("market-exit.db").toString())) {
+            BrokerClient broker=mock(BrokerClient.class,withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getPositions()).thenReturn(java.util.List.of(
+                new com.trading.api.model.Position("SPY",2.0,980.0,490.0,0.0)));
+            when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+                {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
+                """));
+            var client=new ResilientBrokerClient(broker,new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db,"alpaca");
+            client.placeOrder("SPY",2.0,"sell","limit","gtc",500.0);
+            verify(broker).placeOrderTracked(eq("SPY"),eq(2.0),eq("sell"),eq("market"),eq("day"),isNull(),anyString());
         }
     }
 

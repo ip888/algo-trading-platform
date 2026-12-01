@@ -140,6 +140,10 @@ public final class TradingBot {
     }
 
     public static boolean resumeTrading() {
+        if (DeploymentMaintenance.isActive()) {
+            logger.warn("Trading resume blocked by deployment maintenance");
+            return false;
+        }
         boolean changed = tradingPaused.compareAndSet(true, false);
         if (changed) {
             logger.info("▶ TRADING RESUMED by dashboard request");
@@ -149,7 +153,7 @@ public final class TradingBot {
     }
 
     public static boolean isTradingPaused() {
-        return tradingPaused.get();
+        return tradingPaused.get() || DeploymentMaintenance.isActive();
     }
 
     // Separate from tradingPaused above on purpose: HeartbeatMonitor auto-pauses/auto-resumes

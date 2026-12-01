@@ -41,8 +41,19 @@ class ProfileManagerBracketSubmissionSafetyTest {
     }
 
     @Test
-    void acceptedFractionalEntryMayProceedToProtectionCheck() {
-        assertFalse(ProfileManager.bracketSubmissionUnconfirmed(
+    void acceptedUnprotectedEntryCannotProceedAsProtected() {
+        assertTrue(ProfileManager.bracketSubmissionUnconfirmed(
             BracketOrderResult.withoutBracket("SPY", 0.5)));
+    }
+
+    @Test
+    void wholeShareRoundingKeepsSmallAccountsWithinTheirExistingRiskBudget() {
+        assertEquals(1.0, ProfileManager.wholeShareQuantity(1.4671937819));
+        assertEquals(8.0, ProfileManager.wholeShareQuantity(8.5367594663));
+        assertEquals(0.0, ProfileManager.wholeShareQuantity(0.9));
+        assertEquals(2.0, ProfileManager.wholeShareQuantity(2.0));
+        assertEquals(0.0, ProfileManager.wholeShareQuantity(Double.NaN));
+        assertEquals(0.0, ProfileManager.wholeShareQuantity(Double.POSITIVE_INFINITY));
+        assertEquals(0.0, ProfileManager.wholeShareQuantity(-1.0));
     }
 }

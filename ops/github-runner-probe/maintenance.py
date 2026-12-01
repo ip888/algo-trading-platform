@@ -1,0 +1,68 @@
+"""Runs in-memory on the existing Machine. Pause/resume entries; never send broker orders."""
+import json,os,time,urllib.request,subprocess,re
+from pathlib import Path
+
+MODE='__MODE__'
+DEPLOYMENT_ID='__DEPLOYMENT_ID__'
+marker=Path('/data/deployment-maintenance.json')
+env={}
+for entry in Path('/proc/1/environ').read_bytes().split(b'\0'):
+    if b'=' in entry:
+        k,v=entry.split(b'=',1);env[k.decode()]=v.decode()
+token=env.get('TRADING_ADMIN_TOKEN',os.environ.get('TRADING_ADMIN_TOKEN',''))
+def api(path,method='GET'):
+    headers={'Authorization':'Bearer '+token} if token else {}
+    data=b'' if method=='POST' else None
+    request=urllib.request.Request('http://127.0.0.1:8080'+path,method=method,headers=headers,data=data)
+    with urllib.request.urlopen(request,timeout=5) as response:return json.load(response)
+
+if MODE=='prepare':
+    # Verify the actual deployed bytecode, rather than assuming its heartbeat
+    # contract matches source in GitHub. This also covers the first legacy release.
+    code=subprocess.run(['/opt/java/bin/javap','-classpath','/app/app.jar','-c','-p',
+        'com.trading.portfolio.ProfileManager'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+    text=code.stdout.decode(errors='replace')
+    method=text.split('public void run();',1)[-1]
+    method=re.split(r'\n  (?:public|private|protected) ',method,maxsplit=1)[0]
+    if code.returncode or 'runTradingCycle:' not in method or 'TradingBot.beat:' not in method \
+       or method.index('runTradingCycle:')>method.index('TradingBot.beat:'):
+        raise ValueError('Deployed heartbeat-after-cycle contract not verified')
+    previous=api('/api/trading/paused')
+    if type(previous.get('paused')) is not bool:raise ValueError('Pause state unknown')
+    heartbeat=api('/api/heartbeat')
+    profiles=[k for k in heartbeat.get('components',{}) if k.startswith('Profile-')]
+    if not profiles:raise ValueError('Profile cycle heartbeat unavailable')
+    os.umask(0o077)
+    fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,'w') as file:
+        json.dump({'deployment_id':DEPLOYMENT_ID,'was_paused':previous['paused']},file)
+        file.flush();os.fsync(file.fileno())
+    api('/api/trading/pause','POST')
+    if api('/api/trading/paused').get('paused') is not True:raise ValueError('Pause not confirmed')
+    paused_at=time.monotonic()
+    drained=False
+    while time.monotonic()-paused_at<38:
+        elapsed=time.monotonic()-paused_at
+        current=api('/api/heartbeat').get('components',{})
+        # Each Profile heartbeat is emitted AFTER runTradingCycle returns. A beat
+        # after pause proves its previous cycle (including any in-flight BUY) ended.
+        if all(type(current.get(p)) in (int,float) and 0<=current[p] and current[p]+2<elapsed for p in profiles):
+            drained=True;break
+        time.sleep(2)
+    if not drained:raise TimeoutError('Entry cycle drain not confirmed')
+    if api('/api/trading/paused').get('paused') is not True:raise ValueError('Pause was overridden')
+    result={'completed':True,'entries_drained':True,'admin_token_configured':len(token)>=32}
+elif MODE=='complete':
+    state=json.loads(marker.read_text())
+    if state.get('deployment_id')!=DEPLOYMENT_ID:raise ValueError('Maintenance owner mismatch')
+    if api('/api/health').get('status')!='healthy':raise ValueError('Bot is not healthy')
+    # Maintain the in-memory pause while removing its persistent counterpart.
+    api('/api/trading/pause','POST')
+    marker.unlink()
+    if not state['was_paused']:api('/api/trading/resume','POST')
+    actual=api('/api/trading/paused')
+    if actual.get('paused') is not state['was_paused']:raise ValueError('Expected pause state not restored')
+    result={'completed':True,'maintenance_released':True,'operator_pause_preserved':state['was_paused']}
+else:
+    raise ValueError('Unknown maintenance operation')
+print(json.dumps(result))

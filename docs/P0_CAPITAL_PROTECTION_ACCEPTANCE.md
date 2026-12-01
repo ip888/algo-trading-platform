@@ -2,7 +2,7 @@
 
 **Branch:** `fix/p0-broker-order-safety-20261123`  
 **PR:** https://github.com/ip888/algo-trading-platform/pull/4  
-**Status:** Implemented in draft branch; **NOT cleared for live capital**.
+**Status:** Safety controls implemented; production rollout authorized by the operator for the next session. See [release scope and unverified boundaries](NEXT_SESSION_RELEASE_PLAN.md).
 
 ## Implemented controls
 
@@ -16,7 +16,7 @@
 8. Fractional LIVE buys are blocked until a separate fill-driven, broker-protected fractional execution lifecycle is implemented and verified.
 9. Reconciliation refuses to resurrect stale DB-only positions absent at Alpaca **or fabricate a CANCELLED/$0 result** when the corresponding broker fill is not established. Broker risk API and portfolio-correlation calculation failures do not masquerade as safe/zero exposure.
 10. Manual dashboard close and emergency/panic exits use tracked broker execution and cancellation verification. Panic snapshots **all** open orders, including unfilled BUYs, before global cancellation. Unconfirmed results trigger operator alerts.
-11. CI uses **dummy** credentials and an invalid localhost broker endpoint; no live order, Fly deployment or live credential access occurs.
+11. Test/build jobs use **dummy** broker credentials. Only the separately gated production job uses protected Fly access for the authorized rollout and read-only broker checks; it never submits a test trade.
 
 ## CI evidence
 
@@ -29,7 +29,7 @@ JUnit and mock-broker tests cover: network timeout after POST, duplicate suppres
 
 ## Release acceptance criteria (external broker validation required)
 
-**Do not merge/deploy for live trading until ALL of these pass on an isolated Alpaca paper account** and the exact release SHA has full green CI:
+The following external lifecycle matrix remains **unverified**; it must not be marked complete based on CI. The operator explicitly authorized a contained, paused/flat first production rollout with simulated lifecycle regressions and read-only verification. No manual live test orders are authorized:
 
 - [ ] Paper-only account credentials and paper endpoint verified, with no possibility of hitting the live API.
 - [ ] Order accepted but HTTP response lost: exactly one BUY exists after retry/restart.
@@ -52,4 +52,4 @@ JUnit and mock-broker tests cover: network timeout after POST, duplicate suppres
 - A broker API outage can prevent reliable flattening; the fail-closed design prioritizes no duplicate orders and surfaces unresolved cases for operator intervention.
 - The current CI checks mock responses. **Green CI is not proof of broker-paper or live execution safety.**
 - Legacy CLI/testing utilities and broker-specific alternate routing paths must not be used as an independent production entry point without passing the durable execution gateway.
-- The `main` branch is unchanged. Keep PR as Draft until the external release checklist is complete.
+- Promotion records exact-head CI and actual deployment evidence separately from the still-unverified external lifecycle matrix.

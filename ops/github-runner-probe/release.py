@@ -5,6 +5,9 @@ from pathlib import Path
 import re
 import sys
 import time
+import secrets
+import subprocess
+import math
 import probe
 
 STATE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "trading-release-state.json"
@@ -16,6 +19,15 @@ class ReleaseGateError(RuntimeError):
 
 def fail(reason):
     raise ReleaseGateError(reason)
+
+
+def private_diagnostic(value):
+    if os.environ.get('GITHUB_JOB') != 'production-deploy':
+        return
+    encrypted=subprocess.run(['node',str(Path(__file__).with_name('encrypt_inventory.cjs'))],
+        input=json.dumps(value).encode()[:18000],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if encrypted.returncode==0 and encrypted.stdout.startswith(b'ENCRYPTED_INVENTORY='):
+        print(encrypted.stdout.decode(),end='')
 
 
 def select_machine(machines):
@@ -47,10 +59,12 @@ def execute(token, machine, source):
     code, execution = probe.http(probe.MACHINES + "/" + machine["id"] + "/exec", token,
                                  {"cmd": "python3 -", "stdin": source, "timeout": 60})
     if code != 200 or not isinstance(execution, dict) or execution.get("exit_code", 0) or execution.get("exit_signal", 0):
+        private_diagnostic({'http_status':code,'execution':execution})
         fail("Machine diagnostic did not complete successfully")
     try:
         result = json.loads(execution.get("stdout", ""))
     except (ValueError, TypeError):
+        private_diagnostic({'execution':execution})
         fail("Machine diagnostic returned no valid completion marker")
     if not isinstance(result, dict) or result.get("completed") is not True:
         fail("Machine diagnostic completion is unknown")
@@ -67,6 +81,18 @@ def require_health(result, flat=False):
         fail("Release health gate failed" + ("; pre-deploy account must be flat with no open orders" if flat else ""))
 
 
+def maintenance_source(mode, deployment_id):
+    if mode not in ('prepare','complete') or not re.fullmatch(r'[0-9a-f-]{40,100}',deployment_id):
+        fail('Invalid maintenance operation')
+    return Path(__file__).with_name('maintenance.py').read_text().replace('__MODE__',mode).replace('__DEPLOYMENT_ID__',deployment_id)
+
+
+def require_cycle_progress(result, elapsed):
+    age=result.get('profile_cycle_age_seconds')
+    if type(age) not in (int,float) or not math.isfinite(age) or age<0 or age+2>=elapsed:
+        fail('No completed profile cycle observed after release verification started')
+
+
 def prepare():
     sha = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -74,7 +100,13 @@ def prepare():
     token, machines = credentials()
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    # With no broker mutations, a flat account is the containment gate for the first release.
+    deployment_id=sha+'-'+secrets.token_hex(8)
+    # The previous version's pause API plus END-of-cycle heartbeats bridges the
+    # first deployment. The persistent marker keeps the new process paused too.
+    drained=execute(token,machine,maintenance_source('prepare',deployment_id))
+    if drained.get('entries_drained') is not True:
+        fail('Entry cycle drain not confirmed')
+    # Re-read broker state only AFTER all old entry cycles drained.
     require_health(execute(token, machine, source), flat=True)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
@@ -95,14 +127,24 @@ ok=destination.execute('PRAGMA quick_check').fetchone()[0]=='ok'
 destination.close()
 source.close()
 print(json.dumps({'completed':True,'backup_ok':ok}))
-'''.replace("RELEASE", sha)
+'''.replace("RELEASE", deployment_id)
     if execute(token, machine, backup_source).get("backup_ok") is not True:
         fail("SQLite backup was not verified")
-    STATE.write_text(json.dumps({"sha": sha, "machine": machine["id"], "volume": volume}))
+    STATE.write_text(json.dumps({"sha": sha, "machine": machine["id"], "volume": volume,
+                                "deployment_id":deployment_id}))
     STATE.chmod(0o600)
     # GitHub masks these pre-existing secret values; write them only to the runner's env file.
     with open(os.environ["GITHUB_ENV"], "a") as file:
         file.write("FLY_API_TOKEN=" + token + "\nFLY_ACCESS_TOKEN=" + token + "\n")
+    if not drained.get('admin_token_configured'):
+        # Stage only: never restart the old process while it holds the maintenance lock.
+        admin=secrets.token_hex(32)
+        env=os.environ.copy();env['FLY_API_TOKEN']=token;env['FLY_ACCESS_TOKEN']=token
+        staged=subprocess.run(['flyctl','secrets','set','--app',probe.APP,'--stage','TRADING_ADMIN_TOKEN=-'],
+            input=admin.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+        if staged.returncode:
+            private_diagnostic({'stage_error':staged.stderr.decode(errors='replace')})
+            fail('Could not stage protected dashboard admin credential')
     print(json.dumps({"release_preflight_passed": True, "sqlite_backup_verified": True}))
 
 
@@ -114,6 +156,7 @@ def verify():
     digest = expected.rsplit("@", 1)[1]
     source = Path(__file__).with_name("production_readonly.py").read_text()
     consecutive = 0
+    verifying_since=time.monotonic()
     for attempt in range(12):
         try:
             token, machines = credentials()
@@ -125,9 +168,18 @@ def verify():
                 fail("Deployed image does not match the tested image digest")
             if machine.get("config", {}).get("restart", {}).get("policy") != "always":
                 fail("Always-on restart policy not applied")
-            require_health(execute(token, machine, source))
+            checked=execute(token,machine,source)
+            require_health(checked)
+            require_cycle_progress(checked,time.monotonic()-verifying_since)
+            if checked.get('admin_token_configured') is not True:
+                fail('Protected dashboard admin credential not active')
+            if checked.get('maintenance_active') is not True:
+                fail('New process did not retain deployment maintenance')
             consecutive += 1
             if consecutive >= 3:
+                finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
+                if finished.get('maintenance_released') is not True:
+                    fail('Maintenance completion was not confirmed')
                 print(json.dumps({"release_verified": True, "stable_health_samples": 3,
                                   "image_digest_verified": True, "persistent_volume_verified": True}))
                 return

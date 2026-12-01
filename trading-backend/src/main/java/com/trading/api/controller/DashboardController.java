@@ -969,6 +969,10 @@ public final class DashboardController {
     }
 
     private void handleTradingResume(Context ctx) {
+        if (com.trading.bot.DeploymentMaintenance.isActive()) {
+            ctx.status(409).json(Map.of("paused", true, "reason", "deployment maintenance active"));
+            return;
+        }
         com.trading.bot.TradingBot.resumeTrading();
         com.trading.websocket.TradingWebSocketHandler.broadcastActivity(
             "▶ TRADING RESUMED — new entries re-enabled", "INFO");
@@ -976,7 +980,8 @@ public final class DashboardController {
     }
 
     private void getTradingPausedStatus(Context ctx) {
-        ctx.json(Map.of("paused", com.trading.bot.TradingBot.isTradingPaused()));
+        ctx.json(Map.of("paused", com.trading.bot.TradingBot.isTradingPaused(),
+            "maintenance", com.trading.bot.DeploymentMaintenance.isActive()));
     }
     
     /**

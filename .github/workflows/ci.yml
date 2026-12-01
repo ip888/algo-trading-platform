@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths:
+      - 'trading-backend/**'
+      - '.github/workflows/ci.yml'
+      - 'ops/github-runner-probe/release.py'
+      - 'ops/github-runner-probe/maintenance.py'
+      - 'ops/github-runner-probe/production_readonly.py'
   workflow_dispatch:
 
 permissions:
@@ -125,6 +131,7 @@ jobs:
           printf 'EXPECTED_IMAGE=%s\n' "$DIGEST" >> "$GITHUB_ENV"
           cd trading-backend
           if ! flyctl deploy --app trading-bot-igor-waw --image "$DIGEST" --ha=false --update-only --strategy rolling --max-unavailable 1 --wait-timeout 5m > "$RUNNER_TEMP/fly-deploy.log" 2>&1; then
+            tail -c 18000 "$RUNNER_TEMP/fly-deploy.log" | node ../ops/github-runner-probe/encrypt_inventory.cjs
             echo '::error::Fly deployment failed; raw runtime logs were withheld from the public Actions log.'
             exit 1
           fi

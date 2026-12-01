@@ -388,7 +388,9 @@ class ProfileManagerSellOrderTest {
 
         // Open orders exist
         ArrayNode orders = createOpenOrdersNode("order-tp-001");
-        when(mockClient.getOpenOrders("AAPL")).thenReturn(orders);
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(orders,emptyOrdersNode());
+        when(mockClient.getOrderById("order-tp-001")).thenReturn(
+            MAPPER.createObjectNode().put("status","canceled").put("filled_qty","0"));
 
         invokeOnExitEvaluator("checkAllPositionsForProfitTargets", new Class<?>[]{String.class}, "[MAIN]");
 
@@ -396,6 +398,16 @@ class ProfileManagerSellOrderTest {
         InOrder inOrder = inOrder(mockClient);
         inOrder.verify(mockClient).cancelOrder("order-tp-001");
         inOrder.verify(mockClient).placeOrder(eq("AAPL"), eq(qty), eq("sell"), anyString(), anyString(), any());
+    }
+
+    @Test
+    void takeProfitDoesNotSellAgainWhenTheProtectiveStopFilledDuringCancel() throws Exception {
+        when(mockClient.getPositions()).thenReturn(List.of(new Position("AAPL",10,1050,100,50)));
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(createOpenOrdersNode("stop-race"));
+        when(mockClient.getOrderById("stop-race")).thenReturn(
+            MAPPER.createObjectNode().put("status","filled").put("filled_qty","10"));
+        invokeOnExitEvaluator("checkAllPositionsForProfitTargets",new Class<?>[]{String.class},"[MAIN]");
+        verify(mockClient,never()).placeOrder(anyString(),anyDouble(),anyString(),anyString(),anyString(),any());
     }
 
     @Test

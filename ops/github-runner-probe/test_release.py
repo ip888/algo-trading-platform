@@ -5,6 +5,12 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_initial_healthy_registration_is_not_a_completed_trading_cycle(self):
+        for age in (None,40,-1,float('nan'),'0'):
+            with self.subTest(age=age), self.assertRaises(RuntimeError):
+                release.require_cycle_progress({'profile_cycle_age_seconds':age},40)
+        release.require_cycle_progress({'profile_cycle_age_seconds':3},40)
+
     def machine(self):
         return {"id": "test-machine", "state": "started", "config": {
             "mounts": [{"path": "/data", "volume": "test-volume"}]}}

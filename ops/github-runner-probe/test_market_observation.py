@@ -1,0 +1,182 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import market_observation as market
+import private_market_observation as runner
+
+
+class SessionObservationTest(unittest.TestCase):
+    def test_early_close_and_opening_window_are_calendar_driven(self):
+        cal=[{'date':'2026-11-27','open':'09:30','close':'13:00'}]
+        state=market.session(cal,market.instant('2026-11-27T15:00:00Z'),45)
+        self.assertEqual('opening_window',state['status'])
+        self.assertTrue(state['no_entry_expected'])
+        self.assertEqual('2026-11-27T15:15:00Z',state['entry_eligible_at'])
+        self.assertEqual('2026-11-27T18:00:00Z',state['close'])
+        self.assertEqual('after_close',market.session(cal,market.instant('2026-11-27T18:01:00Z'),45)['status'])
+
+    def test_holidays_unknown_calendars_and_naive_timestamps(self):
+        now=market.instant('2026-11-26T15:00:00Z')
+        self.assertEqual('no_regular_session',market.session([],now,45)['status'])
+        self.assertEqual('unknown_calendar',market.session(None,now,45)['status'])
+        with self.assertRaises(ValueError):market.instant('2026-11-26T15:00:00')
+
+    def test_summer_uses_daylight_savings_time(self):
+        cal=[{'date':'2026-07-01','open':'09:30','close':'16:00'}]
+        self.assertEqual('2026-07-01T13:30:00Z',market.session(cal,market.instant('2026-07-01T15:00:00Z'),45)['open'])
+
+    def test_session_mode_skips_holidays_without_account_or_database_access(self):
+        calls=[]
+        def fetch(url):
+            calls.append(url)
+            return [] if '/calendar?' in url else {'is_open':False}
+        result=market.collect(fetch,{},market.instant('2026-11-26T15:00:00Z'),only_session=True)
+        self.assertTrue(result['status']['observation_skipped'])
+        self.assertEqual(2,len(calls))
+
+    def test_after_close_capture_includes_eod_reconciliation(self):
+        def fetch(url):
+            if '/calendar?' in url:return [{'date':'2026-12-01','open':'09:30','close':'16:00'}]
+            if url.endswith('/positions') or '/orders?' in url or '/activities?' in url:return []
+            return {}
+        result=market.collect(fetch,{},market.instant('2026-12-01T21:15:00Z'),db_path='/no-such-database',only_session=True)
+        self.assertNotIn('observation_skipped',result['status'])
+        self.assertEqual('after_close',result['session']['status'])
+
+    def test_truncated_activities_and_orders_are_unknown(self):
+        def fetch(url):
+            if '/calendar?' in url:return [{'date':'2026-12-01','open':'09:30','close':'16:00'}]
+            if '/orders?' in url:return [{}]*500
+            if '/activities?' in url:return [{}]*100
+            return {}
+        result=market.collect(fetch,{},market.instant('2026-12-01T15:30:00Z'),db_path='/no-such-database')
+        self.assertFalse(result['orders_complete'])
+        self.assertFalse(result['activities_complete'])
+        self.assertEqual('unknown_order_or_position_coverage',result['protection']['status'])
+        self.assertIsNone(result['cash_flow_evidence']['net_external_cash_flow'])
+
+
+class ProtectionObservationTest(unittest.TestCase):
+    def stop(self,**changes):
+        return dict({'id':'stop-1','symbol':'AAPL','side':'sell','type':'stop','status':'new','qty':'2',
+                     'filled_qty':'0','stop_price':'100'},**changes)
+    def positions(self):return [{'symbol':'AAPL','qty':'2'}]
+
+    def test_nested_duplicate_stop_is_not_double_counted(self):
+        stop=self.stop()
+        parent={'id':'parent','symbol':'AAPL','side':'buy','type':'market','status':'filled','legs':[stop]}
+        result=market.protection(self.positions(),[parent,dict(stop,legs=[])],True)
+        self.assertEqual('observed',result['status'])
+        self.assertFalse(result['execution_guaranteed'])
+
+    def test_held_canceling_partial_and_excess_stops_are_not_certified(self):
+        for order in (self.stop(status='held'),self.stop(status='pending_cancel'),self.stop(filled_qty='1'),self.stop(qty='3')):
+            with self.subTest(order=order):
+                self.assertEqual('attention_required',market.protection(self.positions(),[order],True)['status'])
+        self.assertEqual('unknown_order_or_position_coverage',market.protection(self.positions(),[],False)['status'])
+
+    def test_conflicting_identity_invalid_quantities_and_leg_schema_are_unknown(self):
+        self.assertEqual('unknown_order_identity',market.protection(self.positions(),[self.stop(),self.stop(status='canceled')],True)['status'])
+        self.assertEqual('unknown_position_or_order_fields',market.protection(self.positions(),[self.stop(qty='nan')],True)['status'])
+        self.assertEqual('unknown_order_identity',market.protection(self.positions(),[dict(self.stop(),legs={1:2})],True)['status'])
+
+
+class MarketAndEquityObservationTest(unittest.TestCase):
+    def info(self):return {'open':'2026-12-01T14:30:00Z','close':'2026-12-01T21:00:00Z'}
+    def bars(self):
+        return {'bars':{symbol:[{'t':'2026-12-01T14:30:00Z','o':100,'c':101},
+            {'t':'2026-12-01T14:35:00Z','o':101,'c':102},
+            {'t':'2026-12-01T14:40:00Z','o':102,'c':999}] for symbol in ('SPY','QQQ')},'next_page_token':None}
+
+    def test_forming_bar_is_excluded_and_iex_is_explicit(self):
+        summary=market.market_summary(self.bars(),self.info(),market.instant('2026-12-01T14:42:00Z'),'iex')
+        self.assertEqual('available',summary['status'])
+        self.assertEqual('single_exchange',summary['coverage'])
+        self.assertFalse(summary['consolidated_execution_quality_reference'])
+        self.assertAlmostEqual(.02,summary['symbols']['SPY']['open_to_observed_return'])
+        self.assertEqual(102,summary['symbols']['SPY']['last_completed_close'])
+
+    def test_truncation_missing_open_gaps_staleness_and_invalid_prices(self):
+        bars=self.bars();bars['next_page_token']='more'
+        self.assertEqual('unknown_or_truncated',market.market_summary(bars,self.info(),market.instant('2026-12-01T15:00:00Z'),'iex')['status'])
+        for mutation in ('gap','missing_open','nan','stale'):
+            bars=self.bars()
+            for series in bars['bars'].values():
+                if mutation=='gap':series[1]['t']='2026-12-01T14:45:00Z';series.pop()
+                if mutation=='missing_open':series.pop(0)
+                if mutation=='nan':series[0]['o']='NaN'
+            summary=market.market_summary(bars,self.info(),market.instant('2026-12-01T16:00:00Z'),'iex')
+            self.assertNotEqual('available',summary['status'])
+
+    def test_equity_drawdown_is_observed_not_fictional_closed_trade_curve(self):
+        history={'timestamp':[market.instant('2026-12-01T14:'+minute+':00Z').timestamp() for minute in ('30','35','40')],
+                 'equity':[100,110,99]}
+        result=market.equity_summary(history,self.info(),market.instant('2026-12-01T14:42:00Z'))
+        self.assertAlmostEqual(.1,result['observed_unadjusted_drawdown'])
+        self.assertIsNone(result['performance_return'])
+        self.assertEqual('unknown',result['cash_flow_adjustment'])
+        self.assertEqual('unknown',result['fees'])
+        self.assertEqual('unknown_or_insufficient',market.equity_summary({},self.info(),market.instant('2026-12-01T14:42:00Z'))['status'])
+
+    def test_sqlite_reads_only_active_broker_without_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'trades.db'
+            db=sqlite3.connect(path)
+            db.execute('CREATE TABLE trades (id INTEGER,broker TEXT,status TEXT,pnl REAL)')
+            db.executemany('INSERT INTO trades VALUES(?,?,?,?)',[(1,'tradier','OPEN',0),(2,'alpaca','OPEN',0)])
+            db.commit();db.close()
+            before=path.read_bytes()
+            result=market.sqlite_observation(path,self.info())
+            self.assertEqual([2],[row['id'] for row in result['open_trades']])
+            self.assertEqual(before,path.read_bytes())
+            self.assertTrue(result['integrity_ok'])
+
+    def test_reader_refuses_redirects_other_hosts_and_nonfinite_numbers(self):
+        reader=market.Reader({'APCA-API-KEY-ID':'secret'})
+        for url in ('https://api.alpaca.markets.evil.example/v2/account','https://data.alpaca.markets@evil.example/','https://example.com'):
+            with self.assertRaises(ValueError):reader(url)
+        with self.assertRaises(ValueError):market.NoRedirect().redirect_request(None)
+        with self.assertRaises(ValueError):market.number(float('inf'))
+
+
+class EncryptedRunnerTest(unittest.TestCase):
+    def machine(self):return {'id':'one','state':'started','config':{'mounts':[{'path':'/data','volume':'volume'}]}}
+    def exercise(self,encryption_ok=True):
+        private='PRIVATE_ACCOUNT_EQUITY_AND_TOKEN_SENTINEL'
+        result={'completed':True,'account':{'equity':private},'status':{'app_healthy':True,'leak':private}}
+        envelope={'version':1,'key':'encoded-key','nonce':'encoded-nonce','tag':'encoded-tag','ciphertext':'encrypted-sentinel'}
+        def http(url,token,payload=None):
+            if payload is None:return 200,[self.machine()]
+            self.assertEqual('python3 -',payload['cmd'])
+            return 200,{'exit_code':0,'stdout':json.dumps(result)}
+        with tempfile.TemporaryDirectory() as directory,patch.dict(os.environ,{'FLY_API_TOKEN':'fly-secret',
+            'MONITOR_ENCRYPTED_OUTPUT':str(Path(directory)/'encrypted.json')},clear=True),\
+            patch.object(runner.probe,'http',side_effect=http),\
+            patch.object(runner.subprocess,'run',return_value=subprocess.CompletedProcess([],0 if encryption_ok else 1,
+                ('ENCRYPTED_INVENTORY='+json.dumps(envelope)+'\n').encode(),b'private error')):
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                if encryption_ok:self.assertEqual(0,runner.main())
+                else:
+                    with self.assertRaises(RuntimeError):runner.main()
+            self.assertNotIn(private,output.getvalue());self.assertNotIn('fly-secret',output.getvalue())
+            self.assertNotIn('encrypted-sentinel',output.getvalue())
+            target=Path(directory)/'encrypted.json'
+            if encryption_ok:
+                self.assertEqual(envelope,json.loads(target.read_text()))
+                self.assertEqual({'app_healthy':True},json.loads(output.getvalue())['status'])
+                self.assertEqual(0o600,target.stat().st_mode&0o777)
+            else:self.assertFalse(target.exists())
+
+    def test_ciphertext_artifact_boolean_only_public_status(self):self.exercise()
+    def test_encryption_failure_has_no_plaintext_or_artifact(self):self.exercise(False)
+
+
+if __name__=='__main__':unittest.main()

@@ -653,8 +653,10 @@ public class ProfileManager implements Runnable {
                         profilePrefix, cb.tripReason(), cb.getConsecutiveLosses(),
                         String.format("%.2f", cb.getSessionDrawdownPct() * 100.0));
                     TradingWebSocketHandler.broadcastActivity(
-                        String.format("[%s] 🚨 CIRCUIT BREAKER %s — entries halted (resets next session)",
-                            profile.name(), cb.tripReason()),
+                        String.format("[%s] 🚨 CIRCUIT BREAKER %s — entries halted (%s)",
+                            profile.name(), cb.tripReason(),
+                            cb.tripReason() == CircuitBreakerState.TripReason.EQUITY_UNAVAILABLE
+                                ? "waiting for valid account equity" : "resets next session"),
                         "ERROR");
                     if (!lastCircuitBreakerTripped) {
                         com.trading.bot.TradingBot.logSystemEvent("circuit_breaker_tripped",
@@ -664,7 +666,7 @@ public class ProfileManager implements Runnable {
                     }
                     return;
                 } else if (lastCircuitBreakerTripped) {
-                    com.trading.bot.TradingBot.logSystemEvent("circuit_breaker_reset", "new session, entries resumed");
+                    com.trading.bot.TradingBot.logSystemEvent("circuit_breaker_reset", "risk controls cleared, entries resumed");
                     lastCircuitBreakerTripped = false;
                 }
             }

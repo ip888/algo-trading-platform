@@ -42,4 +42,24 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         assertThrows(IllegalStateException.class,()->((ExitEvaluator)getField("exitEvaluator")).cancelExistingOrders("[MAIN]","SPY"));
         verify(mockClient,never()).cancelOrder(anyString());
     }
+
+    @Test void partiallyFilledProtectiveOrderIsNotCanceled() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",1,100,99)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree("""
+            [{"id":"working-stop","type":"stop","side":"sell","filled_qty":"1","status":"partially_filled"}]
+            """));
+        assertThrows(IllegalStateException.class,()->((ExitEvaluator)getField("exitEvaluator")).cancelExistingOrders("[MAIN]","SPY"));
+        verify(mockClient,never()).cancelOrder(anyString());
+    }
+
+    @Test void fullPositionExitUsesLiveQuantityAndUnknownStateDoesNotFallBack() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",2,100,99)));
+        var evaluator=(ExitEvaluator)getField("exitEvaluator");
+        assertEquals(2,evaluator.sellableQuantity("SPY",1));
+        when(mockClient.getPositions()).thenThrow(new IllegalStateException("offline"));
+        assertThrows(IllegalStateException.class,()->evaluator.sellableQuantity("SPY",1));
+        verify(mockClient,never()).cancelOrder(anyString());
+    }
 }

@@ -146,6 +146,12 @@ final class ExitEvaluator {
             for (var order : openOrders) {
                 String orderId = order.path("id").asText("");
                 if (orderId.isBlank()) throw new IllegalStateException("Open order has no broker ID");
+                if(client.hasDurableSellSafety()) {
+                    double filled=order.path("filled_qty").asDouble(Double.NaN);
+                    if(!Double.isFinite(filled)||filled!=0.0) {
+                        throw new IllegalStateException("Partially filled or unknown protective order; do not cancel it");
+                    }
+                }
                 client.cancelOrder(orderId);
                 // A DELETE response and absence from an open-order listing are
                 // not proof of cancellation: this order may be filling right now.
@@ -356,13 +362,18 @@ final class ExitEvaluator {
             if (positions != null) {
                 for (var p : positions) {
                     if (symbol.equals(p.symbol()) && Math.abs(p.quantity()) > 0) {
-                        return Math.min(trackedQty, Math.abs(p.quantity()));
+                        if(!Double.isFinite(p.quantity()) || (client.hasDurableSellSafety() && p.quantity()<0)) {
+                            throw new IllegalStateException("Broker long quantity unknown");
+                        }
+                        return client.hasDurableSellSafety() ? p.quantity() : Math.min(trackedQty, Math.abs(p.quantity()));
                     }
                 }
             }
         } catch (Exception e) {
+            if(client.hasDurableSellSafety())throw new IllegalStateException("Cannot establish live exit quantity",e);
             logger.debug("Could not read live qty for {} ({}); using tracked qty", symbol, e.getMessage());
         }
+        if(client.hasDurableSellSafety())throw new IllegalStateException("No broker long position for signal exit");
         return trackedQty;
     }
 
@@ -377,9 +388,9 @@ final class ExitEvaluator {
 
         // Place sell order (skip if in test mode)
         if (testSimulator == null) {
+            double sellQty = sellableQuantity(symbol, position.quantity());
             // Cancel existing orders to free up held shares
             cancelExistingOrders("[" + profile.name() + "]", symbol);
-            double sellQty = sellableQuantity(symbol, position.quantity());
 
             // Determine optimal order type for signal-based exit
             // BUG FIX (2026-09-20): the 10-arg constructor below defaults qty to 0.0, so Rule 6b's

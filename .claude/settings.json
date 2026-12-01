@@ -25,7 +25,6 @@
       "Bash(fly deploy --remote-only)",
       "Bash(flyctl deploy --remote-only)",
       "Read(//Users/igor/.config/fly/**)",
-      "Bash(FLY_ACCESS_TOKEN=fm2_lJPECAAAAAAAEQtLxBBR8IO4ATuqL5qXk0ssmRMKwrVodHRwczovL2FwaS5mbHkuaW8vdjGUAJLOABYFGB8Lk7lodHRwczovL2FwaS5mbHkuaW8vYWFhL3YxxDz+ALNfsQdMbrYdpg2N9MTO+VVvzMoLwTWZI9ueBGz4+vDmm2Kl3cDZQNtixG2IRE/RZwq0PGhvgzVl9JPETqVxu2usjNbpdXou/tnj4jcf03NOvtVtgob7pmDFuRAiZQyDPuZ9xIgiNbn4HKUOZmUrKmsx9xxL+p3o18PRS6bTR36vCJnSPrFImddLF8QgM94DSwxqFprqUfAuPoA/qbm9GH/qDCVlGfmid8pZ42k=,fm2_lJPETqVxu2usjNbpdXou/tnj4jcf03NOvtVtgob7pmDFuRAiZQyDPuZ9xIgiNbn4HKUOZmUrKmsx9xxL+p3o18PRS6bTR36vCJnSPrFImddLF8QQxywlZGy+tk+D/I/PewOVJMO5aHR0cHM6Ly9hcGkuZmx5LmlvL2FhYS92MZYEks5pzSFVzmnNI8sXzgAVI1wKkc4AFSNcxCAlO1Hlr+wy41OAXJ0hFhtO49rDomlSj7XSASLNp1EC8w==,fo1_rvt0eDOqQUayIWEj_HYuZvfsIf2xoUp4LRCOZclhh9o flyctl deploy --remote-only)",
       "Bash(flyctl auth login)",
       "Bash(mvn package -DskipTests)",
       "Bash(curl -s \"https://trading-bot-igor-waw.fly.dev/api/trades?limit=30\")",

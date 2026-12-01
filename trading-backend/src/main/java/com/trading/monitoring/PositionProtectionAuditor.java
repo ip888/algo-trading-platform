@@ -173,16 +173,22 @@ public final class PositionProtectionAuditor {
 
     public static boolean hasSufficientBrokerStop(com.fasterxml.jackson.databind.JsonNode orders,
                                            String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, true);
+        return hasCoveringOrder(orders, symbol, positionQty, true, 0.0);
+    }
+
+    public static boolean hasCoveringBrokerStopAtPrice(com.fasterxml.jackson.databind.JsonNode orders,
+                                                       String symbol, double positionQty, double stopPrice) {
+        return Double.isFinite(stopPrice) && stopPrice > 0
+            && hasCoveringOrder(orders, symbol, positionQty, true, stopPrice);
     }
 
     static boolean hasSufficientTakeProfit(com.fasterxml.jackson.databind.JsonNode orders,
                                           String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, false);
+        return hasCoveringOrder(orders, symbol, positionQty, false, 0.0);
     }
 
     private static boolean hasCoveringOrder(com.fasterxml.jackson.databind.JsonNode orders,
-                                            String symbol, double positionQty, boolean stop) {
+                                            String symbol, double positionQty, boolean stop, double minimumStopPrice) {
         if (orders == null || !orders.isArray() || !Double.isFinite(positionQty) || positionQty <= 0) return false;
         for (var order : orders) {
             if (!symbol.equalsIgnoreCase(order.path("symbol").asText("")) ||
@@ -196,6 +202,10 @@ public final class PositionProtectionAuditor {
                 ? ("stop".equals(type) || "stop_limit".equals(type) || "trailing_stop".equals(type))
                 : "limit".equals(type);
             if (!correctType) continue;
+            if (minimumStopPrice > 0) {
+                double price = order.path("stop_price").asDouble(Double.NaN);
+                if ("trailing_stop".equals(type) || !Double.isFinite(price) || price < minimumStopPrice) continue;
+            }
             try {
                 BigDecimal qty = new BigDecimal(order.path("qty").asText(""));
                 boolean partial = "partially_filled".equals(status);

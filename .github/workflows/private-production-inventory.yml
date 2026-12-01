@@ -1,0 +1,34 @@
+name: Encrypted production inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/private-production-inventory.yml', 'ops/github-runner-probe/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.head_ref == 'ops/private-production-inventory')
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - name: Revoke credentials from the known exposed historical config
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_ACCESS_TOKEN: ${{ secrets.FLY_ACCESS_TOKEN }}
+          FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
+          FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
+        run: python3 ops/github-runner-probe/revoke_exposed_fly.py
+      - name: Read and encrypt production inventory
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_ACCESS_TOKEN: ${{ secrets.FLY_ACCESS_TOKEN }}
+          FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
+          FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
+        run: python3 ops/github-runner-probe/private_inventory.py

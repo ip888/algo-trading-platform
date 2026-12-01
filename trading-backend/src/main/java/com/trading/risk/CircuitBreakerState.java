@@ -39,7 +39,7 @@ public final class CircuitBreakerState {
     private boolean equityUnavailable = true;
     private TripReason tripped = null;
 
-    public enum TripReason { CONSECUTIVE_LOSSES, SESSION_DRAWDOWN, EQUITY_UNAVAILABLE }
+    public enum TripReason { CONSECUTIVE_LOSSES, SESSION_DRAWDOWN, EQUITY_UNAVAILABLE, TRADE_OUTCOME_UNAVAILABLE }
 
     public CircuitBreakerState(int maxConsecutiveLosses, double maxDrawdownPct) {
         this(maxConsecutiveLosses, maxDrawdownPct, Clock.system(NY));
@@ -97,6 +97,11 @@ public final class CircuitBreakerState {
     public void recordTrade(double pnl) {
         lock.lock();
         try {
+            if (!Double.isFinite(pnl)) {
+                // The realized outcome is unknown. Preserve the streak and any earlier trip.
+                if (tripped == null) tripped = TripReason.TRADE_OUTCOME_UNAVAILABLE;
+                return;
+            }
             if (pnl < 0) {
                 consecutiveLosses++;
                 if (consecutiveLosses >= maxConsecutiveLosses && tripped == null) {

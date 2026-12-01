@@ -1,0 +1,69 @@
+"""Executed in-memory on the existing Machine. No order or filesystem writes."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import urllib.request
+
+result = {}
+try:
+    connection = sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5)
+    connection.execute("PRAGMA query_only=ON")
+    result["db_readonly_opened"] = True
+    result["db_integrity_ok"] = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    result["db_trade_table_present"] = connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='trades'"
+    ).fetchone()[0] == 1
+    connection.close()
+except Exception:
+    result["db_readonly_opened"] = False
+
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:
+        health = json.load(response)
+        result["bot_health_endpoint_ok"] = response.status == 200 and health.get("status") == "healthy"
+except Exception:
+    result["bot_health_endpoint_ok"] = False
+
+try:
+    # The Machine exec environment can differ from the Java process environment.
+    env = {}
+    for entry in Path("/proc/1/environ").read_bytes().split(b"\0"):
+        if b"=" in entry:
+            key, value = entry.split(b"=", 1)
+            env[key.decode()] = value.decode()
+    properties = {}
+    config = Path("/app/config.properties")
+    if config.exists():
+        for line in config.read_text().splitlines():
+            if line.strip() and not line.lstrip().startswith(("#", "!")) and "=" in line:
+                key, value = line.split("=", 1)
+                properties[key.strip()] = value.strip()
+    def setting(name):
+        return env.get(name, os.environ.get(name, properties.get(name, "")))
+    base = setting("APCA_API_BASE_URL").rstrip("/")
+    if base != "https://api.alpaca.markets":
+        raise ValueError("Live endpoint not verified")
+    key, secret = setting("APCA_API_KEY_ID"), setting("APCA_API_SECRET_KEY")
+    if not key or not secret:
+        raise ValueError("Broker read credentials unavailable")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            raise ValueError("Redirect refused")
+    opener = urllib.request.build_opener(NoRedirect())
+    def get(path):
+        request = urllib.request.Request(base + path, method="GET", headers={
+            "APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret})
+        with opener.open(request, timeout=10) as response:
+            return json.load(response)
+    account = get("/v2/account")
+    positions = get("/v2/positions")
+    orders = get("/v2/orders?status=open&nested=true&limit=500")
+    result["alpaca_live_read_access"] = isinstance(account, dict) and account.get("status") == "ACTIVE"
+    result["positions_response_valid"] = isinstance(positions, list)
+    result["orders_response_complete"] = isinstance(orders, list) and len(orders) < 500
+except Exception:
+    result["alpaca_live_read_access"] = False
+
+result["completed"] = True
+print(json.dumps(result, sort_keys=True))

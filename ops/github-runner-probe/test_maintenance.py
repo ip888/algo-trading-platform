@@ -62,6 +62,27 @@ class MaintenanceReleaseTest(unittest.TestCase):
             self.assertTrue(state['paused'])
             self.assertNotIn(('POST','/api/trading/resume'),calls)
 
+    def test_failed_release_retry_retains_owner_and_original_unpaused_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state={'paused':False}
+            marker,first,_,_=self.exercise(directory,state,'prepare')
+            original=marker.read_text()
+            _,retry,_,_=self.exercise(directory,state,'prepare',owner='b'*40+'-0123456789abcdef')
+            self.assertEqual(original,marker.read_text())
+            self.assertEqual(first['maintenance_id'],retry['maintenance_id'])
+            self.exercise(directory,state,'complete',owner=retry['maintenance_id'])
+            self.assertFalse(state['paused'])
+
+    def test_malformed_or_unpaused_existing_maintenance_is_never_adopted(self):
+        for body,paused in (({'was_paused':False},True),
+                            ({'deployment_id':'a'*40+'-0123456789abcdef','was_paused':False},False)):
+            with self.subTest(body=body,paused=paused),tempfile.TemporaryDirectory() as directory:
+                marker=Path(directory)/'maintenance.json'
+                marker.write_text(json.dumps(body))
+                with self.assertRaises(ValueError):
+                    self.exercise(directory,{'paused':paused},'prepare')
+                self.assertEqual(body,json.loads(marker.read_text()))
+
     def test_cannot_release_someone_elses_maintenance(self):
         with tempfile.TemporaryDirectory() as directory:
             state={'paused':False}

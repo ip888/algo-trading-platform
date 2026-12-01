@@ -1,5 +1,9 @@
 # Profitability Evaluation Plan — Tier 1–3 Modifications
 
+Current implementation and first-session release scope: [NEXT_SESSION_RELEASE_PLAN.md](NEXT_SESSION_RELEASE_PLAN.md).
+SQLite uses `exit_time` and `exit_reason`; filter `broker = 'alpaca'` for the active production account.
+Do not publish live financial snapshots in this public repository; store them privately or encrypted.
+
 This document describes how to measure whether the Tier 1–3 changes (per-symbol post-loss cooldown, ATR stops/sizing, correlation cap, earnings blackout, scale-out at 1R, time-stop, strict regime routing, no-trade open window, equity-curve circuit breaker) make the bot more profitable than the prior baseline.
 
 ## 1. What changed (recap)
@@ -45,8 +49,8 @@ The expected directional shifts vs. baseline:
 Use the **last 30 calendar days of paper-traded results before this branch was merged** as the baseline. Pull from `trades` table:
 ```sql
 SELECT * FROM trades
-WHERE close_time >= datetime('now', '-30 days')
-  AND close_time < {merge_timestamp};
+WHERE exit_time >= datetime('now', '-30 days')
+  AND exit_time < {merge_timestamp};
 ```
 
 If the baseline window is too noisy (low N), fall back to a backtest run of the prior `StrategyManager` over the same date range using `BacktestController`.
@@ -91,7 +95,7 @@ For each new gate, count how often it fired and what it likely saved/cost. The d
 | 1.3 ATR sizing | distribution of position $-risk vs. flat-% sizing | log "vol-targeted size=" lines |
 | 2.4 correlation cap | # of blocks tagged "correlation cap" | `blockedBuys` map |
 | 2.5 earnings blackout | # of blocks tagged "earnings blackout" | `blockedBuys` map |
-| 2.6 scale-out 1R | count of `ExitType.SCALE_OUT_1R` rows in `trades` | `SELECT COUNT(*) FROM trades WHERE exit_type='SCALE_OUT_1R'` |
+| 2.6 scale-out 1R | count of `ExitType.SCALE_OUT_1R` rows in `trades` | `SELECT COUNT(*) FROM trades WHERE exit_reason='SCALE_OUT_1R'` |
 | 2.7 time-stop | count of `ExitType.TIME_STOP` rows | same query |
 | 3.8 strict bear routing | count of "WEAK_BEAR strict — no new longs" hold signals | `bot.log` |
 | 3.9 no-trade open window | count of "open-window blocked" events | `bot.log` |
@@ -114,13 +118,13 @@ Halt promotion to live and revert / debug if any of:
 ## 4. Operational steps
 
 ### Week 0 — Pre-flight
-- [ ] Snapshot baseline metrics from prod DB at merge time, save to `docs/eval/baseline_metrics.json`.
+- [ ] Snapshot baseline metrics from prod DB at merge time, save privately or encrypted (not as plaintext in this public repository).
 - [ ] Verify Alpha Vantage `EARNINGS_CALENDAR` feed works in paper mode (Tier 2.5 needs it; without the feed, blackout is dormant — ok but note it).
 - [ ] Tag the merge commit (`git tag eval-start`).
 - [ ] Confirm dashboard renders new "Post-Loss Cooldowns" and "Session Circuit Breaker" cards with no errors.
 
 ### Week 1–4 — Observation
-- [ ] Daily: pull `trades`, `bot.log`, and the `/api/bot/behavior` snapshot at session close. Persist to `docs/eval/daily/YYYY-MM-DD.json`.
+- [ ] Daily: pull `trades`, `bot.log`, and the `/api/bot/behavior` snapshot at session close. Persist privately or encrypted; never publish account data in this repository.
 - [ ] Watch for the no-go signals (§3.5). If hit → freeze, investigate, decide.
 - [ ] After every week, recompute KPIs and compare to baseline running-totals.
 
@@ -132,26 +136,26 @@ Halt promotion to live and revert / debug if any of:
 
 ## 5. Quick-look queries
 
-A handful of SQL queries to keep nearby. Run from sqlite3 on `bot.db`:
+A handful of SQL queries to keep nearby. Run from sqlite3 on `/data/trades.db`:
 
 ```sql
 -- Profit factor per week
 SELECT
-  strftime('%Y-W%W', close_time) AS week,
+  strftime('%Y-W%W', exit_time) AS week,
   ROUND(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) /
         NULLIF(ABS(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END)), 0), 2) AS profit_factor,
   COUNT(*) AS trades,
   ROUND(SUM(pnl), 2) AS net_pnl
 FROM trades
-WHERE close_time IS NOT NULL
+WHERE exit_time IS NOT NULL
 GROUP BY week
 ORDER BY week;
 
 -- Exits by type, post-merge
-SELECT exit_type, COUNT(*), ROUND(AVG(pnl), 2) AS avg_pnl, ROUND(SUM(pnl), 2) AS net
+SELECT exit_reason, COUNT(*), ROUND(AVG(pnl), 2) AS avg_pnl, ROUND(SUM(pnl), 2) AS net
 FROM trades
-WHERE close_time >= '<merge-date>'
-GROUP BY exit_type
+WHERE exit_time >= '<merge-date>'
+GROUP BY exit_reason
 ORDER BY net DESC;
 
 -- Were scale-outs net positive?
@@ -159,14 +163,14 @@ SELECT
   COUNT(*) AS partial_count,
   ROUND(AVG(pnl), 2) AS avg_partial_pnl
 FROM trades
-WHERE exit_type = 'SCALE_OUT_1R';
+WHERE exit_reason = 'SCALE_OUT_1R';
 
 -- Did time-stop trim losers (vs. baseline avg loss)?
 SELECT
   COUNT(*) AS time_stop_count,
   ROUND(AVG(pnl), 2) AS avg_time_stop_pnl
 FROM trades
-WHERE exit_type = 'TIME_STOP';
+WHERE exit_reason = 'TIME_STOP';
 ```
 
 ## 6. Tuning playbook

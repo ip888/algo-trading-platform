@@ -1,0 +1,142 @@
+name: CI - Java and Dashboard
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - 'trading-backend/**'
+      - '.github/workflows/ci.yml'
+      - 'ops/github-runner-probe/release.py'
+      - 'ops/github-runner-probe/maintenance.py'
+      - 'ops/github-runner-probe/production_readonly.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  java-tests:
+    name: Java 25 Maven verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APCA_API_KEY_ID: ci-dummy-key-not-valid
+      APCA_API_SECRET_KEY: ci-dummy-secret-not-valid
+      APCA_API_BASE_URL: https://127.0.0.1:1
+    defaults:
+      run:
+        working-directory: trading-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: trading-backend/pom.xml
+      - name: Run Java tests
+        run: mvn -B -ntp clean verify
+      - name: Upload Java test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: java-test-results
+          path: trading-backend/target/surefire-reports/
+          if-no-files-found: ignore
+
+  dashboard-tests:
+    name: Dashboard lint, tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: trading-backend/dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: trading-backend/dashboard/package-lock.json
+      - name: Install dependencies
+        id: dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Unit tests
+        if: success() || (failure() && steps.dependencies.outcome == 'success')
+        run: npm run test:run
+      - name: Production build
+        if: success() || (failure() && steps.dependencies.outcome == 'success')
+        run: npm run build
+
+  container-build:
+    name: Build release image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test operational scripts
+        run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
+      - name: Build the release image without broker credentials
+        run: docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t "trading-backend:$GITHUB_SHA" trading-backend
+      - name: Save the exact tested image for production release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save "trading-backend:$GITHUB_SHA" | gzip > "$RUNNER_TEMP/release-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: release-image-${{ github.sha }}
+          path: ${{ runner.temp }}/release-image.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  production-deploy:
+    name: Deploy and verify production
+    needs: [java-tests, dashboard-tests, container-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: production-trading-bot-igor-waw
+      cancel-in-progress: false
+    environment: production
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      FLY_ACCESS_TOKEN: ${{ secrets.FLY_ACCESS_TOKEN }}
+      FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
+      FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-image-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - name: Refuse a stale main release
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Verify production and back up SQLite before changing the Machine
+        run: python3 ops/github-runner-probe/release.py prepare
+      - name: Push the exact CI image and deploy one existing Machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/release-image.tar.gz"
+          IMAGE="registry.fly.io/trading-bot-igor-waw:$GITHUB_SHA"
+          docker tag "trading-backend:$GITHUB_SHA" "$IMAGE"
+          flyctl auth docker
+          docker push "$IMAGE"
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
+          printf 'EXPECTED_IMAGE=%s\n' "$DIGEST" >> "$GITHUB_ENV"
+          cd trading-backend
+          if ! flyctl deploy --app trading-bot-igor-waw --image "$DIGEST" --ha=false --update-only --strategy rolling --max-unavailable 1 --wait-timeout 5m > "$RUNNER_TEMP/fly-deploy.log" 2>&1; then
+            tail -c 18000 "$RUNNER_TEMP/fly-deploy.log" | node ../ops/github-runner-probe/encrypt_inventory.cjs
+            echo '::error::Fly deployment failed; raw runtime logs were withheld from the public Actions log.'
+            exit 1
+          fi
+      - name: Verify image, volume, restart policy, SQLite, live broker reads and stable bot health
+        run: python3 ops/github-runner-probe/release.py verify
+      - name: Report release failure
+        if: failure()
+        run: echo '::error::Production release did not pass all gates. Check the failed step; no blind rollback or broker order will be attempted.'

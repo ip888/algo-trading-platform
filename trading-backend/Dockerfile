@@ -1,9 +1,17 @@
+# Build the dashboard with the same Node major used in CI (Vite 7 requires modern Node).
+FROM node:24-bookworm-slim AS dashboard-build
+WORKDIR /dashboard
+COPY dashboard/package*.json ./
+RUN npm ci
+COPY dashboard/ ./
+RUN npm run build
+
 # Build Stage - Ubuntu with OpenJDK 25
 FROM ubuntu:24.04 AS build
 WORKDIR /app
 
-# Install Java 25.0.1, Maven, and Node.js
-RUN apt-get update && apt-get install -y curl wget nodejs npm && \
+# Install Java 25.0.1 and Maven
+RUN apt-get update && apt-get install -y curl wget && \
     wget -q https://download.java.net/java/GA/jdk25.0.1/2fbf10d8c78e40bd87641c434705079d/8/GPL/openjdk-25.0.1_linux-x64_bin.tar.gz && \
     mkdir -p /opt/java && \
     tar -xzf openjdk-25.0.1_linux-x64_bin.tar.gz -C /opt/java --strip-components=1 && \
@@ -23,10 +31,9 @@ RUN java -version
 # Copy everything
 COPY . .
 
-# Build dashboard FIRST, then copy to resources for embedding in JAR
-RUN cd dashboard && npm ci && npm run build && \
-    mkdir -p ../src/main/resources/public && \
-    cp -r dist/* ../src/main/resources/public/
+# Embed only the freshly built dashboard.
+RUN rm -rf src/main/resources/public && mkdir -p src/main/resources/public
+COPY --from=dashboard-build /dashboard/dist/ ./src/main/resources/public/
 
 # Now build JAR with embedded dashboard
 RUN mvn -B clean package -DskipTests

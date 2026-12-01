@@ -25,6 +25,8 @@ def attempt(name,fn):
 for name,path in [('health','/api/health'),('heartbeat','/api/heartbeat'),('paused','/api/trading/paused'),('behavior','/api/bot/behavior')]:
     attempt(name,lambda path=path:get('http://127.0.0.1:8080'+path))
 result['admin_token_configured']=len(setting('TRADING_ADMIN_TOKEN'))>=32
+maintenance=Path('/data/deployment-maintenance.json')
+result['maintenance_marker']=json.loads(maintenance.read_text()) if maintenance.exists() else None
 flags=['BROKERS','DATA_DIR','APCA_API_BASE_URL','SCALP_ENABLED','ATR_STOPS_ENABLED',
  'ATR_SIZING_ENABLED','CORRELATION_CAP_ENABLED','EARNINGS_BLACKOUT_ENABLED','TIME_STOP_ENABLED',
  'REGIME_STRICT_ROUTING_ENABLED','POST_LOSS_COOLDOWN_ENABLED','CIRCUIT_BREAKER_ENABLED',

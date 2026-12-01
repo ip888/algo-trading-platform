@@ -23,6 +23,16 @@ import static org.mockito.Mockito.*;
 @DisplayName("ProfileManager — partial exits re-arm the stop and keep monitoring")
 class ProfileManagerPartialExitProtectionTest extends ProfileManagerTestBase {
 
+    @Test
+    void productionPartialExitLeavesExistingStopsUntouched() throws Exception {
+        placeAtL1(9.0);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        invokeRiskExits();
+        verify(mockClient,never()).cancelOrder(anyString());
+        verify(mockClient,never()).placeOrderDirect(anyString(),anyDouble(),anyString(),anyString(),anyString(),any());
+        verify(mockDatabase,never()).recordPartialExitFill(anyString(),anyString(),anyDouble(),anyDouble());
+    }
+
     @BeforeEach
     void setUp() throws Exception {
         setUpCommon();

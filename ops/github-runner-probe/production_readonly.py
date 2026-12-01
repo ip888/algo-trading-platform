@@ -32,6 +32,7 @@ try:
         if b"=" in entry:
             key, value = entry.split(b"=", 1)
             env[key.decode()] = value.decode()
+    result['admin_token_configured']=len(env.get('TRADING_ADMIN_TOKEN',os.environ.get('TRADING_ADMIN_TOKEN','')))>=32
     properties = {}
     config = Path("/app/config.properties")
     if config.exists():
@@ -67,4 +68,17 @@ except Exception:
     result["alpaca_live_read_access"] = False
 
 result["completed"] = True
+try:
+    with urllib.request.urlopen('http://127.0.0.1:8080/api/trading/paused',timeout=5) as response:
+        pause=json.load(response)
+        result['maintenance_active']=pause.get('maintenance') is True
+except Exception:
+    result['maintenance_active']=False
+try:
+    with urllib.request.urlopen('http://127.0.0.1:8080/api/heartbeat',timeout=5) as response:
+        components=json.load(response).get('components',{})
+        ages=[v for k,v in components.items() if k.startswith('Profile-')]
+        result['profile_cycle_age_seconds']=max(ages) if ages and all(type(v) in (int,float) and v>=0 for v in ages) else None
+except Exception:
+    result['profile_cycle_age_seconds']=None
 print(json.dumps(result, sort_keys=True))

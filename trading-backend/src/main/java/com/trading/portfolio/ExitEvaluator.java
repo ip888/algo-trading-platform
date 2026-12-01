@@ -128,18 +128,98 @@ final class ExitEvaluator {
      * Cancel all existing orders for a symbol to free up held shares before placing a new sell order.
      */
     void cancelExistingOrders(String profilePrefix, String symbol) {
+        // A cancellation acknowledgement is NOT terminal cancellation: a stop can
+        // fill while a replacement SELL is being prepared. Abort unless a fresh
+        // broker lookup confirms no open orders remain for this symbol.
         try {
-            var openOrders = client.getOpenOrders(symbol);
-            if (openOrders.isArray()) {
-                for (var order : openOrders) {
-                    String orderId = order.get("id").asText();
-                    client.cancelOrder(orderId);
-                    logger.info("{} Canceled existing order {} for {} before exit", profilePrefix, orderId, symbol);
+            if (client.hasDurableSellSafety()) {
+                var positions=client.getPositions();
+                if (positions==null || positions.stream().noneMatch(p -> symbol.equalsIgnoreCase(p.symbol())
+                        && Double.isFinite(p.quantity()) && p.quantity()>0.0)) {
+                    throw new IllegalStateException("Broker long position unavailable; keep protective orders");
                 }
             }
+            var openOrders = client.getOpenOrders(symbol);
+            if (openOrders == null || !openOrders.isArray()) {
+                throw new IllegalStateException("Invalid broker open orders response");
+            }
+            for (var order : openOrders) {
+                String orderId = order.path("id").asText("");
+                if (orderId.isBlank()) throw new IllegalStateException("Open order has no broker ID");
+                if(client.hasDurableSellSafety()) {
+                    double filled=order.path("filled_qty").asDouble(Double.NaN);
+                    if(!Double.isFinite(filled)||filled!=0.0) {
+                        throw new IllegalStateException("Partially filled or unknown protective order; do not cancel it");
+                    }
+                }
+                client.cancelOrder(orderId);
+                // A DELETE response and absence from an open-order listing are
+                // not proof of cancellation: this order may be filling right now.
+                var finalOrder = client.getOrderById(orderId);
+                if (!isTerminalCancelWithoutFill(finalOrder)) {
+                    throw new IllegalStateException("Cancel/fill race or non-terminal order status for " + orderId);
+                }
+            }
+            var afterCancel = client.getOpenOrders(symbol);
+            if (afterCancel == null || !afterCancel.isArray() || !afterCancel.isEmpty()) {
+                throw new IllegalStateException("Cancellation remains pending at broker");
+            }
         } catch (Exception e) {
-            logger.warn("{} Could not cancel existing orders for {}: {}", profilePrefix, symbol, e.getMessage());
+            logger.error("{} {}: cannot confirm terminal cancellation; replacement SELL blocked",
+                profilePrefix, symbol, e);
+            throw new IllegalStateException("Broker order cancellations not confirmed for " + symbol, e);
         }
+    }
+
+    /** Only terminal no-fill cancellation permits a replacement SELL. */
+    static boolean isTerminalCancelWithoutFill(com.fasterxml.jackson.databind.JsonNode order) {
+        return com.trading.api.ResilientBrokerClient.isConfirmedNoFillCancellation(order);
+    }
+
+    /**
+     * A quote is not a broker execution. Production tracked SELLs must book
+     * Alpaca's filled_avg_price. The quote fallback is for pre-existing mocked
+     * clients in unit tests that do not have a durable broker execution gateway.
+     */
+    private double filledExitPrice(String symbol, double quote) {
+        return client.hasDurableSellSafety()
+            ? client.getConfirmedSellFillPrice(symbol) : quote;
+    }
+
+    /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
+    void raiseBrokerStop(String symbol,double stopPrice) {
+        var orders=client.getOpenOrders(symbol);
+        if (orders==null || !orders.isArray()) throw new IllegalStateException("Broker stop state unknown");
+        boolean found=false;
+        for (var order:orders) {
+            String type=order.path("type").asText("");
+            String status=order.path("status").asText("");
+            if ("sell".equals(order.path("side").asText(""))
+                && ("stop".equals(type)||"stop_limit".equals(type))
+                && ("new".equals(status)||"partially_filled".equals(status))) {
+                String id=order.path("id").asText("");
+                if (id.isBlank()) throw new IllegalStateException("Working stop has no ID");
+                found=true;
+                double current=order.path("stop_price").asDouble(Double.NaN);
+                if (!Double.isFinite(current) || current<stopPrice) {
+                    client.replaceOrder(id,null,null,stopPrice);
+                }
+            }
+        }
+        if (!found) throw new IllegalStateException("No confirmed working broker stop to raise");
+        var after=client.getOpenOrders(symbol);
+        boolean confirmed=false;
+        if (after!=null && after.isArray()) {
+            for(var order:after) {
+                String type=order.path("type").asText("");
+                String status=order.path("status").asText("");
+                if ("sell".equals(order.path("side").asText(""))
+                    && ("stop".equals(type)||"stop_limit".equals(type))
+                    && ("new".equals(status)||"partially_filled".equals(status))
+                    && order.path("stop_price").asDouble(Double.NaN)>=stopPrice) confirmed=true;
+            }
+        }
+        if(!confirmed) throw new IllegalStateException("Broker stop replacement pending verification");
     }
 
     /**
@@ -169,8 +249,13 @@ final class ExitEvaluator {
         if (pnl < 0) {
             riskGate.lastExitPrices().put(symbol, exitPrice);
             if (riskGate.postLossCooldown() != null) {
-                riskGate.postLossCooldown().recordLoss(symbol, System.currentTimeMillis());
+                long lossAt=System.currentTimeMillis();
+                long appliedCooldown=riskGate.postLossCooldown().recordLoss(symbol, lossAt);
                 riskGate.consecutiveStopLosses().put(symbol, riskGate.postLossCooldown().getConsecutiveLosses(symbol));
+                database.saveBotState("cooldown:"+symbol,
+                    (lossAt+appliedCooldown)+","+riskGate.postLossCooldown().getConsecutiveLosses(symbol));
+                database.saveBotState("consec_sl:"+symbol,
+                    String.valueOf(riskGate.postLossCooldown().getConsecutiveLosses(symbol)));
             } else {
                 riskGate.consecutiveStopLosses().merge(symbol, 1, Integer::sum);
             }
@@ -183,6 +268,8 @@ final class ExitEvaluator {
             riskGate.lastExitPrices().remove(symbol);
             riskGate.consecutiveStopLosses().remove(symbol);
             if (riskGate.postLossCooldown() != null) riskGate.postLossCooldown().recordWin(symbol);
+            database.deleteBotState("cooldown:"+symbol);
+            database.deleteBotState("consec_sl:"+symbol);
         }
         CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
         if (cb != null) cb.recordTrade(pnl);
@@ -275,13 +362,18 @@ final class ExitEvaluator {
             if (positions != null) {
                 for (var p : positions) {
                     if (symbol.equals(p.symbol()) && Math.abs(p.quantity()) > 0) {
-                        return Math.min(trackedQty, Math.abs(p.quantity()));
+                        if(!Double.isFinite(p.quantity()) || (client.hasDurableSellSafety() && p.quantity()<0)) {
+                            throw new IllegalStateException("Broker long quantity unknown");
+                        }
+                        return client.hasDurableSellSafety() ? p.quantity() : Math.min(trackedQty, Math.abs(p.quantity()));
                     }
                 }
             }
         } catch (Exception e) {
+            if(client.hasDurableSellSafety())throw new IllegalStateException("Cannot establish live exit quantity",e);
             logger.debug("Could not read live qty for {} ({}); using tracked qty", symbol, e.getMessage());
         }
+        if(client.hasDurableSellSafety())throw new IllegalStateException("No broker long position for signal exit");
         return trackedQty;
     }
 
@@ -296,9 +388,9 @@ final class ExitEvaluator {
 
         // Place sell order (skip if in test mode)
         if (testSimulator == null) {
+            double sellQty = sellableQuantity(symbol, position.quantity());
             // Cancel existing orders to free up held shares
             cancelExistingOrders("[" + profile.name() + "]", symbol);
-            double sellQty = sellableQuantity(symbol, position.quantity());
 
             // Determine optimal order type for signal-based exit
             // BUG FIX (2026-09-20): the 10-arg constructor below defaults qty to 0.0, so Rule 6b's
@@ -315,6 +407,8 @@ final class ExitEvaluator {
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             client.placeOrder(symbol, sellQty, "sell",
                 orderDecision.orderType(), orderDecision.timeInForce(), orderDecision.limitPrice());
+                            currentPrice = filledExitPrice(symbol, currentPrice);
+            pnl = (currentPrice-position.entryPrice())*sellQty;
         }
 
         // Update portfolio and cross-profile tracker
@@ -366,7 +460,7 @@ final class ExitEvaluator {
         if (cb != null) cb.recordTrade(pnl);
 
         // Close trade in database
-        database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "signal_sell");
+        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "signal_sell");
         updateDailyPnLFn.accept(profilePrefix, pnl);
 
         // Broadcast trade event
@@ -419,15 +513,7 @@ final class ExitEvaluator {
             // still on Alpaca → next pullback to entry-1% triggers the stale order, exiting
             // at a loss despite the in-memory trailing stop being at entry (breakeven).
             try {
-                var openOrders = client.getOpenOrders(symbol);
-                for (var ord : openOrders) {
-                    String otype = ord.path("type").asText("");
-                    String oside = ord.path("side").asText("");
-                    if (("stop".equals(otype) || "stop_limit".equals(otype)) && "sell".equals(oside)) {
-                        client.cancelOrder(ord.path("id").asText());
-                    }
-                }
-                client.placeNativeStopOrder(symbol, updatedPosition.quantity(), updatedPosition.stopLoss());
+                raiseBrokerStop(symbol, updatedPosition.stopLoss());
                 logger.info("{} {}: Broker stop replaced at ${} (trailing update)",
                     profilePrefix, symbol, String.format("%.2f", updatedPosition.stopLoss()));
             } catch (Exception stopEx) {
@@ -530,10 +616,11 @@ final class ExitEvaluator {
                                 try {
                                     cancelExistingOrders(profilePrefix, symbol);
                                     client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                                     double earningsPnl = (currentPrice - entryPrice) * qty;
                                     portfolio.setPosition(symbol, Optional.empty());
                                     clearPositionTracking(symbol);
-                                    database.closeTrade(symbol, Instant.now(), currentPrice, earningsPnl, brokerName, "pre_earnings");
+                                    database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), earningsPnl, brokerName, "pre_earnings");
                                     updateDailyPnLFn.accept(profilePrefix, earningsPnl);
                                     applyPostExitCooldown(symbol, currentPrice, earningsPnl, profilePrefix, "PRE_EARNINGS");
                                     TradingWebSocketHandler.broadcastActivity(
@@ -565,6 +652,7 @@ final class ExitEvaluator {
                     // stop on the remaining 50%, then let it trail higher rather than full-exit.
                     // Level 4 in the partial-exit bitmask = "runner already launched."
                     if (!riskGate.scalpHeldSymbols().contains(symbol)
+                            && !client.hasDurableSellSafety()
                             && config.isWinnerRunnerEnabled()
                             && !position.hasPartialExit(4)
                             && position.isTakeProfitHit(currentPrice)) {
@@ -577,9 +665,10 @@ final class ExitEvaluator {
                         try {
                             cancelExistingOrders(profilePrefix, symbol);
                             client.placeOrderDirect(symbol, halfQty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                             double runnerPnl = (currentPrice - entryPrice) * halfQty;
                             updateDailyPnLFn.accept(profilePrefix, runnerPnl);
-                            database.recordPartialExitFill(symbol, brokerName, halfQty, currentPrice);
+                            database.recordPartialExitFill(symbol, brokerName, halfQty, filledExitPrice(symbol, currentPrice));
                             // Mark all partial levels done (1-3 are superseded; 4 = runner guard)
                             // and raise TP to 1.5× original so the runner half can run further
                             var marked = position.markPartialExit(1).markPartialExit(2)
@@ -622,10 +711,11 @@ final class ExitEvaluator {
                         try {
                             cancelExistingOrders(profilePrefix, symbol);
                             client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                             double tdPnl = (currentPrice - entryPrice) * qty;
                             portfolio.setPosition(symbol, Optional.empty());
                             clearPositionTracking(symbol);
-                            database.closeTrade(symbol, Instant.now(), currentPrice, tdPnl, brokerName, "time_decay");
+                            database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tdPnl, brokerName, "time_decay");
                             updateDailyPnLFn.accept(profilePrefix, tdPnl);
                             applyPostExitCooldown(symbol, currentPrice, tdPnl, profilePrefix, "TIME_DECAY");
                             TradingWebSocketHandler.broadcastActivity(
@@ -653,10 +743,11 @@ final class ExitEvaluator {
                             try {
                                 cancelExistingOrders(profilePrefix, symbol);
                                 client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                                 double scalpTimeoutPnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), currentPrice, scalpTimeoutPnl, brokerName, "scalp_timeout");
+                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), scalpTimeoutPnl, brokerName, "scalp_timeout");
                                 updateDailyPnLFn.accept(profilePrefix, scalpTimeoutPnl);
                                 applyPostExitCooldown(symbol, currentPrice, scalpTimeoutPnl, profilePrefix, "SCALP_TIMEOUT");
                                 TradingWebSocketHandler.broadcastActivity(
@@ -679,6 +770,11 @@ final class ExitEvaluator {
                     );
 
                     if (exitDecision.type() != ExitStrategyManager.ExitType.NONE) {
+                        if (exitDecision.isPartial() && client.hasDurableSellSafety()) {
+                            logger.info("{} {} partial exit deferred: preserve broker bracket until durable partial exits are supported",
+                                profilePrefix,symbol);
+                            continue;
+                        }
                         // Use live broker qty for full exits to prevent "insufficient qty" errors
                         // when internal tracker has drifted from actual broker position.
                         // Partial sizes are documented as "1/3, then 1/2 of REMAINING, then 1/2 of
@@ -696,12 +792,13 @@ final class ExitEvaluator {
                             cancelExistingOrders(profilePrefix, symbol);
                             // Use direct order for risk exits (bypass circuit breaker - critical protective exit)
                             client.placeOrderDirect(symbol, qtyToExit, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
 
                             if (exitDecision.isPartial()) {
                                 logger.info("{} ✅ Partial exit executed: {} ({}% of position)",
                                     profilePrefix, symbol, String.format("%.1f", exitDecision.quantity() * 100));
                                 // Bank the proceeds on the DB lot so closeTrade() prices only the remainder.
-                                database.recordPartialExitFill(symbol, brokerName, qtyToExit, currentPrice);
+                                database.recordPartialExitFill(symbol, brokerName, qtyToExit, filledExitPrice(symbol, currentPrice));
                                 updateDailyPnLFn.accept(profilePrefix, (currentPrice - entryPrice) * qtyToExit);
                                 // Mark the partial exit level so it won't re-trigger next cycle
                                 if (exitDecision.partialLevel() > 0) {
@@ -718,7 +815,7 @@ final class ExitEvaluator {
                                 double tradePnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), currentPrice, tradePnl, brokerName, "strategy_exit");
+                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tradePnl, brokerName, "strategy_exit");
                                 updateDailyPnLFn.accept(profilePrefix, tradePnl);
                                 // Set re-entry cooldown after full exit
                                 riskGate.stopLossCooldowns().put(symbol, System.currentTimeMillis() + config.getStopLossCooldownMs());
@@ -809,10 +906,11 @@ final class ExitEvaluator {
                             try {
                                 cancelExistingOrders(profilePrefix, symbol);
                                 client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                                 double pnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "regime_flip");
+                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "regime_flip");
                                 updateDailyPnLFn.accept(profilePrefix, pnl);
                                 applyPostExitCooldown(symbol, currentPrice, pnl, profilePrefix, "REGIME_EXIT");
                                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
@@ -932,10 +1030,11 @@ final class ExitEvaluator {
                         cancelExistingOrders(profilePrefix, symbol);
                         // Use direct order for max-loss exit (bypass circuit breaker - critical protective exit)
                         client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                         double maxLossPnl = (currentPrice - entryPrice) * qty;
                         portfolio.setPosition(symbol, Optional.empty());
                         clearPositionTracking(symbol);
-                        database.closeTrade(symbol, Instant.now(), currentPrice, maxLossPnl, brokerName, "max_loss");
+                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), maxLossPnl, brokerName, "max_loss");
                         updateDailyPnLFn.accept(profilePrefix, maxLossPnl);
                         // Set re-entry cooldown + per-symbol cooldown + circuit-breaker tracking.
                         applyPostExitCooldown(symbol, currentPrice, maxLossPnl, profilePrefix, "MAX_LOSS_UNTRACKED");
@@ -1067,9 +1166,10 @@ final class ExitEvaluator {
                         double exitQty = eodDecision.isPartial() ? eodDecision.quantity() : qty;
                         cancelExistingOrders(profilePrefix, symbol);
                         client.placeOrder(symbol, exitQty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
 
                         double pnlDollars = (currentPrice - entryPrice) * exitQty;
-                        database.closeTrade(symbol, Instant.now(), currentPrice, pnlDollars, brokerName, "eod_profit_lock");
+                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnlDollars, brokerName, "eod_profit_lock");
                         if (!eodDecision.isPartial()) {
                             portfolio.setPosition(symbol, Optional.empty());
                             clearPositionTracking(symbol);
@@ -1124,16 +1224,7 @@ final class ExitEvaluator {
                         // CRITICAL: Cancel any existing orders for this symbol first
                         // to free up held shares
                         logger.info("{} Canceling any existing orders for {} to free up shares", profilePrefix, symbol);
-                        try {
-                            var openOrders = client.getOpenOrders(symbol);
-                            for (var order : openOrders) {
-                                String orderId = order.get("id").asText();
-                                client.cancelOrder(orderId);
-                                logger.info("{} Canceled order {} for {}", profilePrefix, orderId, symbol);
-                            }
-                        } catch (Exception cancelEx) {
-                            logger.warn("{} No existing orders to cancel for {}: {}", profilePrefix, symbol, cancelEx.getMessage());
-                        }
+                        cancelExistingOrders(profilePrefix,symbol);
 
                         // Use smart order type for take-profit exits (limit is fine here).
                         // Real qty required — see handleSell()'s identical fix above for why the
@@ -1147,6 +1238,7 @@ final class ExitEvaluator {
                         logger.info("{} Calling client.placeOrder({}, {}, sell, {}, {}, {})", profilePrefix, symbol, qty,
                             tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
                         client.placeOrder(symbol, qty, "sell", tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
+                            currentPrice = filledExitPrice(symbol, currentPrice);
                         TradingWebSocketHandler.broadcastOrderUpdate(
                             profile.name(), symbol, qty, "sell", tpDecision.orderType(), "filled", currentPrice);
                         logger.info("{} ✅ Order API call completed for {}", profilePrefix, symbol);
@@ -1164,7 +1256,7 @@ final class ExitEvaluator {
                         CircuitBreakerState cbTp = riskGate.circuitBreakers().get(brokerName);
                         if (cbTp != null) cbTp.recordTrade(pnlDollars);
 
-                        database.closeTrade(symbol, Instant.now(), currentPrice, pnlDollars, brokerName, "take_profit");
+                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnlDollars, brokerName, "take_profit");
                         portfolio.setPosition(symbol, Optional.empty());
                         clearPositionTracking(symbol);
 
@@ -1224,25 +1316,7 @@ final class ExitEvaluator {
                 profilePrefix, symbol, String.format("%.2f", pnlPercent), triggerPercent);
 
             try {
-                // Cancel ALL sell-side orders (stop/stop_limit from original bracket SL leg,
-                // and any limit sell from the bracket TP leg) before placing the new stop.
-                // Leaving the TP limit active creates two competing sell orders.
-                var openOrders = client.getOpenOrders(symbol);
-                for (var order : openOrders) {
-                    String orderType = order.path("type").asText("");
-                    String orderSide = order.path("side").asText("");
-                    boolean isSellStop = "stop".equals(orderType) || "stop_limit".equals(orderType);
-                    boolean isSellLimit = "limit".equals(orderType) && "sell".equals(orderSide);
-                    if (isSellStop || isSellLimit) {
-                        String orderId = order.path("id").asText();
-                        client.cancelOrder(orderId);
-                        logger.info("{} Canceled {} order {} for {} (replacing with breakeven stop)",
-                            profilePrefix, orderType, orderId, symbol);
-                    }
-                }
-
-                // placeNativeStopOrder handles fractional→DAY / whole→GTC automatically
-                client.placeNativeStopOrder(symbol, qty, entryPrice);
+                raiseBrokerStop(symbol, entryPrice);
                 breakevenStopsActive.add(symbol);
 
                 logger.info("{} ✅ Breakeven GTC stop placed for {} at ${} (entry price)",
@@ -1301,6 +1375,13 @@ final class ExitEvaluator {
 
                 cancelExistingOrders(profilePrefix, symbol);
                 client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
+                double exitPrice=filledExitPrice(symbol,Math.abs(livePos.get().marketValue()/liveQty));
+                double exitPnl=(exitPrice-livePos.get().avgEntryPrice())*liveQty;
+                database.closeTrade(symbol,Instant.now(),exitPrice,exitPnl,brokerName,"urgent_exit");
+                updateDailyPnLFn.accept(profilePrefix,exitPnl);
+                applyPostExitCooldown(symbol,exitPrice,exitPnl,profilePrefix,"URGENT_EXIT");
+                portfolio.setPosition(symbol,Optional.empty());
+                clearPositionTracking(symbol);
 
                 riskGate.urgentExitQueue().remove(key);
                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
@@ -1375,6 +1456,8 @@ final class ExitEvaluator {
             try {
                 cancelExistingOrders(profilePrefix, symbol);
                 client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                double currentPrice=filledExitPrice(symbol,Math.abs(pos.marketValue()/qty));
+                pnl=(currentPrice-pos.avgEntryPrice())*qty;
                 portfolio.setPosition(symbol, Optional.empty());
                 clearPositionTracking(symbol);
 
@@ -1385,8 +1468,7 @@ final class ExitEvaluator {
                 );
 
                 // Record trade close and update daily risk tracking
-                double currentPrice = Math.abs(pos.marketValue() / qty);
-                database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "max_positions_cleanup");
+                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "max_positions_cleanup");
                 updateDailyPnLFn.accept(profilePrefix, pnl);
                 CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
                 if (cb != null) cb.recordTrade(pnl);
@@ -1463,23 +1545,12 @@ final class ExitEvaluator {
                     profilePrefix, symbol, qty, entryPrice, currentPrice, pnl, String.format("%.2f", pnlPercent));
 
                 try {
-                    // Cancel only STOP/STOP_LIMIT orders — never cancel pending sell orders.
-                    // The old code cancelled ALL open orders, which could cancel a market sell
-                    // placed by a prior 10-second cycle before it filled (self-cancelling loop).
-                    var openOrders = client.getOpenOrders(symbol);
-                    for (var order : openOrders) {
-                        String orderType = order.get("type") != null ? order.get("type").asText() : "";
-                        String orderSide = order.get("side") != null ? order.get("side").asText() : "";
-                        if (("stop".equals(orderType) || "stop_limit".equals(orderType)) && "sell".equals(orderSide)) {
-                            String orderId = order.get("id").asText();
-                            logger.info("{} Canceling stop order {} for {} before EOD exit",
-                                profilePrefix, orderId, symbol);
-                            client.cancelOrder(orderId);
-                        }
-                    }
+                    cancelExistingOrders(profilePrefix,symbol);
 
                     logger.warn("{} 🔴 EOD SELL: {} - {} shares @ market", profilePrefix, symbol, qty);
                     client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                            currentPrice = filledExitPrice(symbol, currentPrice);
+                    pnl = (currentPrice-entryPrice)*qty;
                     TradingWebSocketHandler.broadcastOrderUpdate(
                         profile.name(), symbol, qty, "sell", "market", "filled", currentPrice);
                     portfolio.setPosition(symbol, Optional.empty());
@@ -1487,7 +1558,7 @@ final class ExitEvaluator {
                     // Close DB record immediately so hasOpenTrade() returns false on the next
                     // cycle. Without this, orphan cleanup runs 1-2 cycles later, leaving a window
                     // where isGoodEntryTime() is true + hasOpenTrade() is false → re-entry.
-                    database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "eod_cleanup");
+                    database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "eod_cleanup");
 
                     TradingWebSocketHandler.broadcastActivity(
                         String.format("[%s] EOD EXIT: %s - Closed %.3f shares | P&L: $%.2f (%.2f%%)",

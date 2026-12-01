@@ -13,7 +13,7 @@ import java.util.Set;
  * Standard: 9:30 AM - 4:00 PM ET
  * Extended: 4:00 AM - 8:00 PM ET (if enabled)
  *
- * Also blocks trading on NYSE holidays (2025-2027).
+ * Blocks holidays and respects published early closes (2025-2028).
  */
 public final class MarketHoursFilter {
     private static final Logger logger = LoggerFactory.getLogger(MarketHoursFilter.class);
@@ -66,16 +66,38 @@ public final class MarketHoursFilter {
         LocalDate.of(2027,  7,  5),  // Independence Day (observed, July 4 is Sun)
         LocalDate.of(2027,  9,  6),  // Labor Day
         LocalDate.of(2027, 11, 25),  // Thanksgiving
-        LocalDate.of(2027, 12, 24)   // Christmas (observed, Dec 25 is Sat)
+        LocalDate.of(2027, 12, 24),  // Christmas (observed, Dec 25 is Sat)
+        // 2028; NYSE does not observe Jan 1 (Saturday) on Dec 31, 2027.
+        LocalDate.of(2028,1,17), LocalDate.of(2028,2,21), LocalDate.of(2028,4,14),
+        LocalDate.of(2028,5,29), LocalDate.of(2028,6,19), LocalDate.of(2028,7,4),
+        LocalDate.of(2028,9,4), LocalDate.of(2028,11,23), LocalDate.of(2028,12,25)
     );
 
+    // Published NYSE calendars, checked 2026-12-01:
+    // https://ir.theice.com/press/news-details/2025/NYSE-Group-Announces-2026-2027-and-2028-Holiday-and-Early-Closings-Calendar/
+    // https://ir.theice.com/press/news-details/2024/NYSE-Group-Announces-2025-2026-and-2027-Holiday-and-Early-Closings-Calendar/default.aspx
+    private static final Set<LocalDate> EARLY_CLOSES = Set.of(
+        LocalDate.of(2025,7,3), LocalDate.of(2025,11,28), LocalDate.of(2025,12,24),
+        LocalDate.of(2026,11,27), LocalDate.of(2026,12,24),
+        LocalDate.of(2027,11,26), LocalDate.of(2028,7,3), LocalDate.of(2028,11,24));
+
     private final Config config;
+    private final Clock clock;
 
     public MarketHoursFilter(Config config) {
+        this(config, Clock.system(EST));
+    }
+
+    public MarketHoursFilter(Config config, Clock clock) {
         this.config = config;
+        this.clock = java.util.Objects.requireNonNull(clock).withZone(EST);
 
         LocalTime openTime  = config.isExtendedHoursEnabled() ? EXTENDED_OPEN  : MARKET_OPEN;
-        LocalTime closeTime = config.isExtendedHoursEnabled() ? EXTENDED_CLOSE : MARKET_CLOSE;
+        LocalDate today = LocalDate.now(this.clock);
+        LocalTime regularClose = regularSessionClose(today);
+        LocalTime closeTime = config.isExtendedHoursEnabled()
+            ? (EARLY_CLOSES.contains(today) ? LocalTime.of(17,0) : EXTENDED_CLOSE)
+            : (regularClose != null ? regularClose : MARKET_CLOSE);
         String hoursType    = config.isExtendedHoursEnabled() ? "Extended" : "Standard";
 
         logger.info("═══════════════════════════════════════════════════════");
@@ -103,6 +125,17 @@ public final class MarketHoursFilter {
         return NYSE_HOLIDAYS.contains(date);
     }
 
+    public static boolean isSupportedCalendarDate(LocalDate date) {
+        return date != null && date.getYear() >= 2025 && date.getYear() <= 2028;
+    }
+
+    /** NY local regular-session close; null means closed or calendar unverified. */
+    public static LocalTime regularSessionClose(LocalDate date) {
+        if (!isSupportedCalendarDate(date) || date.getDayOfWeek() == DayOfWeek.SATURDAY
+                || date.getDayOfWeek() == DayOfWeek.SUNDAY || isNyseHoliday(date)) return null;
+        return EARLY_CLOSES.contains(date) ? LocalTime.of(13,0) : MARKET_CLOSE;
+    }
+
     /**
      * Returns true if {@code now} falls within the first {@code windowMinutes} after
      * the regular session open (9:30 ET). Used to block fresh entries during the noisy
@@ -111,23 +144,24 @@ public final class MarketHoursFilter {
     public static boolean isInOpeningWindow(ZonedDateTime now, int windowMinutes) {
         if (windowMinutes <= 0) return false;
         ZonedDateTime ny = now.withZoneSameInstant(EST);
-        if (ny.getDayOfWeek() == DayOfWeek.SATURDAY || ny.getDayOfWeek() == DayOfWeek.SUNDAY) return false;
-        if (isNyseHoliday(ny.toLocalDate())) return false;
+        LocalTime close = regularSessionClose(ny.toLocalDate());
+        if (close == null) return false;
         LocalTime t = ny.toLocalTime();
-        LocalTime windowEnd = MARKET_OPEN.plusMinutes(windowMinutes);
-        return !t.isBefore(MARKET_OPEN) && t.isBefore(windowEnd);
+        // Duration arithmetic avoids wrapping a large configured window past midnight.
+        long sinceOpen = Duration.between(MARKET_OPEN,t).toMinutes();
+        return !t.isBefore(MARKET_OPEN) && sinceOpen < windowMinutes && t.isBefore(close);
     }
 
     /** Convenience overload using the current clock. */
     public boolean isInOpeningWindow(int windowMinutes) {
-        return isInOpeningWindow(ZonedDateTime.now(EST), windowMinutes);
+        return isInOpeningWindow(ZonedDateTime.now(clock), windowMinutes);
     }
 
     /**
      * Check if current time is within market hours.
      */
     public boolean isMarketOpen() {
-        ZonedDateTime now      = ZonedDateTime.now(EST);
+        ZonedDateTime now      = ZonedDateTime.now(clock);
         LocalDate today        = now.toLocalDate();
         LocalTime currentTime  = now.toLocalTime();
         DayOfWeek dayOfWeek    = now.getDayOfWeek();
@@ -136,12 +170,12 @@ public final class MarketHoursFilter {
             return false;
         }
 
-        if (isNyseHoliday(today)) {
-            return false;
-        }
+        LocalTime regularClose = regularSessionClose(today);
+        if (regularClose == null) return false;
 
         LocalTime openTime  = config.isExtendedHoursEnabled() ? EXTENDED_OPEN  : MARKET_OPEN;
-        LocalTime closeTime = config.isExtendedHoursEnabled() ? EXTENDED_CLOSE : MARKET_CLOSE;
+        LocalTime closeTime = config.isExtendedHoursEnabled()
+            ? (EARLY_CLOSES.contains(today) ? LocalTime.of(17,0) : EXTENDED_CLOSE) : regularClose;
 
         return !currentTime.isBefore(openTime) && currentTime.isBefore(closeTime);
     }
@@ -153,9 +187,9 @@ public final class MarketHoursFilter {
         if (!isMarketOpen()) {
             return "CLOSED";
         }
-        LocalTime currentTime = ZonedDateTime.now(EST).toLocalTime();
+        LocalTime currentTime = ZonedDateTime.now(clock).toLocalTime();
         if (currentTime.isBefore(MARKET_OPEN))  return "PRE_MARKET";
-        if (currentTime.isBefore(MARKET_CLOSE)) return "REGULAR";
+        if (currentTime.isBefore(regularSessionClose(LocalDate.now(clock)))) return "REGULAR";
         return "POST_MARKET";
     }
 
@@ -163,13 +197,16 @@ public final class MarketHoursFilter {
      * Get human-readable reason why market is closed.
      */
     public String getClosedReason() {
-        ZonedDateTime now     = ZonedDateTime.now(EST);
+        ZonedDateTime now     = ZonedDateTime.now(clock);
         LocalDate today       = now.toLocalDate();
         LocalTime currentTime = now.toLocalTime();
         DayOfWeek dayOfWeek   = now.getDayOfWeek();
 
         LocalTime openTime  = config.isExtendedHoursEnabled() ? EXTENDED_OPEN  : MARKET_OPEN;
-        LocalTime closeTime = config.isExtendedHoursEnabled() ? EXTENDED_CLOSE : MARKET_CLOSE;
+        LocalTime regularClose = regularSessionClose(today);
+        LocalTime closeTime = config.isExtendedHoursEnabled()
+            ? (EARLY_CLOSES.contains(today) ? LocalTime.of(17,0) : EXTENDED_CLOSE)
+            : (regularClose != null ? regularClose : MARKET_CLOSE);
 
         if (dayOfWeek == DayOfWeek.SATURDAY || dayOfWeek == DayOfWeek.SUNDAY) {
             return "Weekend";
@@ -177,6 +214,7 @@ public final class MarketHoursFilter {
         if (isNyseHoliday(today)) {
             return "NYSE Holiday";
         }
+        if (!isSupportedCalendarDate(today)) return "NYSE calendar coverage unavailable";
         if (currentTime.isBefore(openTime)) {
             return "Pre-market (opens at " + openTime + " ET)";
         }

@@ -114,6 +114,15 @@ public final class BacktestEngine {
      * Bars should be in chronological order (oldest first).
      */
     public BacktestResult run(BacktestConfig cfg, List<Bar> bars) {
+        return run(cfg, bars, strategyManager::evaluateWithHistory);
+    }
+
+    @FunctionalInterface
+    interface SignalEvaluator {
+        TradingSignal evaluate(String symbol, double price, double quantity, List<Double> history, MarketRegime regime);
+    }
+
+    static BacktestResult run(BacktestConfig cfg, List<Bar> bars, SignalEvaluator signals) {
         if (bars.size() < cfg.warmupBars() + 10) {
             logger.warn("Insufficient bars for backtest: {} (need at least {})",
                 bars.size(), cfg.warmupBars() + 10);
@@ -139,6 +148,12 @@ public final class BacktestEngine {
             Bar bar = bars.get(i);
             double price = bar.close();
 
+            // Mark equity before any same-price fills or early exit from this bar.
+            double equity = inPosition ? capital + quantity * price : capital;
+            if (equity > peakCapital) peakCapital = equity;
+            double dd = (peakCapital - equity) / peakCapital * 100;
+            if (dd > maxDrawdown) maxDrawdown = dd;
+
             // Build price history window for strategy evaluation
             List<Double> history = bars.subList(Math.max(0, i - 100), i + 1)
                 .stream().map(Bar::close).toList();
@@ -147,7 +162,7 @@ public final class BacktestEngine {
                 // Check stop-loss
                 if (price <= stopLoss) {
                     double pnl = (price - entryPrice) * quantity;
-                    capital += pnl;
+                    capital += quantity * price;
                     trades.add(new BacktestTrade(cfg.symbol(), entryTime, bar.timestamp(),
                         entryPrice, price, quantity, pnl, "STOP_LOSS"));
                     inPosition = false;
@@ -157,7 +172,7 @@ public final class BacktestEngine {
                 // Check take-profit
                 if (price >= takeProfit) {
                     double pnl = (price - entryPrice) * quantity;
-                    capital += pnl;
+                    capital += quantity * price;
                     trades.add(new BacktestTrade(cfg.symbol(), entryTime, bar.timestamp(),
                         entryPrice, price, quantity, pnl, "TAKE_PROFIT"));
                     inPosition = false;
@@ -174,18 +189,18 @@ public final class BacktestEngine {
                 }
 
                 // Evaluate for sell signal
-                TradingSignal signal = strategyManager.evaluateWithHistory(
+                TradingSignal signal = signals.evaluate(
                     cfg.symbol(), price, quantity, history, cfg.regime());
                 if (signal instanceof TradingSignal.Sell) {
                     double pnl = (price - entryPrice) * quantity;
-                    capital += pnl;
+                    capital += quantity * price;
                     trades.add(new BacktestTrade(cfg.symbol(), entryTime, bar.timestamp(),
                         entryPrice, price, quantity, pnl, "SIGNAL_SELL"));
                     inPosition = false;
                 }
             } else {
                 // Evaluate for buy signal
-                TradingSignal signal = strategyManager.evaluateWithHistory(
+                TradingSignal signal = signals.evaluate(
                     cfg.symbol(), price, 0, history, cfg.regime());
                 if (signal instanceof TradingSignal.Buy && capital > 0) {
                     // Position sizing: risk-based
@@ -208,19 +223,13 @@ public final class BacktestEngine {
                     inPosition = true;
                 }
             }
-
-            // Track drawdown
-            double equity = inPosition ? capital + quantity * price : capital;
-            if (equity > peakCapital) peakCapital = equity;
-            double dd = (peakCapital - equity) / peakCapital * 100;
-            if (dd > maxDrawdown) maxDrawdown = dd;
         }
 
         // Close any open position at last bar price
         if (inPosition) {
             double lastPrice = bars.getLast().close();
             double pnl = (lastPrice - entryPrice) * quantity;
-            capital += pnl;
+            capital += quantity * lastPrice;
             trades.add(new BacktestTrade(cfg.symbol(), entryTime, bars.getLast().timestamp(),
                 entryPrice, lastPrice, quantity, pnl, "END_OF_DATA"));
         }

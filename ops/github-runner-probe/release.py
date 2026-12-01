@@ -10,8 +10,12 @@ import probe
 STATE = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "trading-release-state.json"
 
 
+class ReleaseGateError(RuntimeError):
+    """Only constant, non-sensitive operational messages belong in this type."""
+
+
 def fail(reason):
-    raise RuntimeError(reason)
+    raise ReleaseGateError(reason)
 
 
 def select_machine(machines):
@@ -139,6 +143,9 @@ if __name__ == "__main__":
         if len(sys.argv) != 2 or sys.argv[1] not in ("prepare", "verify"):
             fail("Use prepare or verify")
         {"prepare": prepare, "verify": verify}[sys.argv[1]]()
+    except ReleaseGateError as error:
+        print(json.dumps({"release_failed": True, "gate": str(error)}))
+        raise SystemExit(1)
     except Exception as error:
         # Exception text from network/SQLite APIs can contain private data; do not print it.
         print(json.dumps({"release_failed": True, "error_type": type(error).__name__}))

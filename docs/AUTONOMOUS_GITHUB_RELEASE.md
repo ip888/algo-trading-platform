@@ -5,8 +5,10 @@
 The November 30 GitHub-hosted read-only probe reached GitHub, Fly Machines and
 Alpaca from Actions. The first run (46564428405) could not proceed because no
 Fly secret was provided under FLY_API_TOKEN, FLY_ACCESS_TOKEN, FLY_DEPLOY_TOKEN
-or FLY_TOKEN. The next probe also selects the `production` GitHub Environment
-to check Environment-scoped secrets. Secret values and account data are not logged.
+or FLY_TOKEN. The second run (46564998857) also selected the `production` GitHub
+Environment; the same four secret names were still empty. Secret values and
+account data are not logged. Diagnostic PR #6 was merged so the read-only
+workflow is available on main for subsequent verification.
 
 The release workflow is prepared in the Draft P0 branch. It is not active in
 main, and no production deployment or restart was performed to prepare it.

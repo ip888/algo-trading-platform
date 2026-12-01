@@ -124,7 +124,10 @@ jobs:
           DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
           printf 'EXPECTED_IMAGE=%s\n' "$DIGEST" >> "$GITHUB_ENV"
           cd trading-backend
-          flyctl deploy --app trading-bot-igor-waw --image "$DIGEST" --ha=false --strategy rolling --max-unavailable 1 --wait-timeout 300
+          if ! flyctl deploy --app trading-bot-igor-waw --image "$DIGEST" --ha=false --update-only --strategy rolling --max-unavailable 1 --wait-timeout 5m > "$RUNNER_TEMP/fly-deploy.log" 2>&1; then
+            echo '::error::Fly deployment failed; raw runtime logs were withheld from the public Actions log.'
+            exit 1
+          fi
       - name: Verify image, volume, restart policy, SQLite, live broker reads and stable bot health
         run: python3 ops/github-runner-probe/release.py verify
       - name: Report release failure

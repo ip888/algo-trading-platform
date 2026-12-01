@@ -46,3 +46,7 @@ coverage/
 
 # Local credentials; keep directory private (0700), files 0600
 .secrets/
+
+# Operational Python helper bytecode
+__pycache__/
+*.py[cod]

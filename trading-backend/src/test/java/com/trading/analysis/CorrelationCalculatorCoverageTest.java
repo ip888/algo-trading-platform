@@ -12,7 +12,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class CorrelationCalculatorCoverageTest {
-    private final BrokerClient client = mock(BrokerClient.class);
+    private final BrokerClient client = mock(BrokerClient.class,
+        withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
     private final CorrelationCalculator calculator = new CorrelationCalculator(client);
 
     private double[] returns() {

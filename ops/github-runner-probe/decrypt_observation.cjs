@@ -41,7 +41,7 @@ function main() {
       fs.closeSync(keyFd);
     }
     const input = fs.readFileSync(inputPath, 'utf8').trim();
-    const plaintext = decrypt(JSON.parse(input.replace(/^ENCRYPTED_INVENTORY=/, '')), privateKey);
+    const plaintext = decrypt(JSON.parse(input.replace(/^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z )?ENCRYPTED_INVENTORY=/, '')), privateKey);
     fs.writeFileSync(outputPath, plaintext, { flag: 'wx', mode: 0o600 });
     return 0;
   } catch {

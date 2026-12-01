@@ -481,12 +481,19 @@ final class EntryEvaluator {
         // Earnings days are gap-risk events and our backtests show negative EV around them.
         if (config.isEarningsBlackoutEnabled() && riskGate.earningsCalendar() != null) {
             try {
-                boolean inBlackout = riskGate.earningsCalendar().isInBlackout(
+                var calendar = riskGate.earningsCalendar();
+                var earnings = calendar.assess(
                     symbol,
                     Instant.now(),
                     config.getEarningsBlackoutHoursBefore(),
                     config.getEarningsBlackoutHoursAfter());
-                if (inBlackout) {
+                if (earnings.blackout() == com.trading.earnings.EarningsCalendarService.BlackoutStatus.UNKNOWN
+                        && calendar.blocksUnknownEntries()) {
+                    String reason = "earnings calendar coverage unknown: " + earnings.coverage();
+                    blockBuy(symbol, reason, currentPrice, regime, currentVix);
+                    return new Blocked(reason);
+                }
+                if (earnings.blackout() == com.trading.earnings.EarningsCalendarService.BlackoutStatus.BLACKOUT) {
                     String reason = String.format("earnings blackout: ±%d/±%dh window",
                         config.getEarningsBlackoutHoursBefore(),
                         config.getEarningsBlackoutHoursAfter());

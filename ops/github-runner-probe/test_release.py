@@ -5,6 +5,34 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_oci_index_resolves_only_the_tested_linux_amd64_image(self):
+        index='registry.fly.io/'+probe.APP+'@sha256:'+'a'*64
+        actual='sha256:'+'b'*64
+        manifest={'schemaVersion':2,'mediaType':'application/vnd.oci.image.index.v1+json','manifests':[
+            {'platform':{'os':'linux','architecture':'amd64'},'digest':actual},
+            {'platform':{'os':'unknown','architecture':'unknown'},'digest':'sha256:'+'c'*64}]}
+        self.assertEqual(actual,release.resolve_image_digest(index,manifest))
+        manifest['manifests'][0]['platform']['architecture']='arm64'
+        with self.assertRaises(RuntimeError):release.resolve_image_digest(index,manifest)
+
+    def test_duplicate_platform_and_malformed_digest_are_rejected(self):
+        ref='registry.fly.io/'+probe.APP+'@sha256:'+'a'*64
+        entry={'platform':{'os':'linux','architecture':'amd64'},'digest':'sha256:'+'b'*64}
+        for entries in ([entry,entry],[dict(entry,digest='not-a-digest')]):
+            with self.subTest(entries=entries),self.assertRaises(RuntimeError):
+                release.resolve_image_digest(ref,{'schemaVersion':2,
+                    'mediaType':'application/vnd.oci.image.index.v1+json','manifests':entries})
+
+    def test_single_platform_manifest_keeps_its_original_digest(self):
+        ref='registry.fly.io/'+probe.APP+'@sha256:'+'a'*64
+        self.assertEqual('sha256:'+'a'*64,release.resolve_image_digest(ref,{
+            'schemaVersion':2,'mediaType':'application/vnd.oci.image.manifest.v1+json'}))
+
+    def test_other_registries_and_unknown_manifest_formats_are_rejected(self):
+        for ref,manifest in (('docker.io/library/test@sha256:'+'a'*64,{}),
+                            ('registry.fly.io/'+probe.APP+'@sha256:'+'a'*64,{'schemaVersion':2,'mediaType':'unknown'})):
+            with self.subTest(ref=ref),self.assertRaises(RuntimeError):release.resolve_image_digest(ref,manifest)
+
     def test_initial_healthy_registration_is_not_a_completed_trading_cycle(self):
         for age in (None,40,-1,float('nan'),'0'):
             with self.subTest(age=age), self.assertRaises(RuntimeError):

@@ -93,6 +93,29 @@ def require_cycle_progress(result, elapsed):
         fail('No completed profile cycle observed after release verification started')
 
 
+def resolve_image_digest(reference, manifest):
+    """Fly records the selected platform manifest, not an OCI index digest."""
+    prefix='registry.fly.io/'+probe.APP+'@'
+    if not reference.startswith(prefix) or not re.fullmatch(r'sha256:[0-9a-f]{64}',reference[len(prefix):]):
+        fail('Expected app registry image digest required')
+    if not isinstance(manifest,dict) or manifest.get('schemaVersion')!=2:
+        fail('Registry manifest schema not supported')
+    media=manifest.get('mediaType')
+    if media in ('application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.list.v2+json'):
+        entries=manifest.get('manifests')
+        if not isinstance(entries,list):fail('Registry platform manifests missing')
+        selected=[m for m in entries if isinstance(m,dict) and isinstance(m.get('platform'),dict)
+                  and m['platform'].get('os')=='linux' and m['platform'].get('architecture')=='amd64']
+        if len(selected)!=1:fail('Exactly one tested linux/amd64 manifest required')
+        digest=selected[0].get('digest','')
+        if not isinstance(digest,str) or not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
+            fail('Invalid platform image digest')
+        return digest
+    if media in ('application/vnd.oci.image.manifest.v1+json','application/vnd.docker.distribution.manifest.v2+json'):
+        return reference[len(prefix):]
+    fail('Registry image manifest media type not supported')
+
+
 def prepare():
     sha = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -156,9 +179,12 @@ def verify():
     expected = os.environ.get("EXPECTED_IMAGE", "")
     if "@sha256:" not in expected or state["sha"] != os.environ.get("GITHUB_SHA"):
         fail("Release image digest or release SHA missing")
-    digest = expected.rsplit("@", 1)[1]
+    digest = os.environ.get('EXPECTED_MACHINE_DIGEST','')
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
+        fail('Resolved linux/amd64 image digest missing')
     source = Path(__file__).with_name("production_readonly.py").read_text()
     consecutive = 0
+    last_gate='No stable production sample'
     verifying_since=time.monotonic()
     for attempt in range(12):
         try:
@@ -186,15 +212,22 @@ def verify():
                 print(json.dumps({"release_verified": True, "stable_health_samples": 3,
                                   "image_digest_verified": True, "persistent_volume_verified": True}))
                 return
+        except ReleaseGateError as error:
+            last_gate=str(error)
+            consecutive = 0
         except RuntimeError:
+            last_gate='Production verification request did not complete'
             consecutive = 0
         if attempt < 11:
             time.sleep(15)
-    fail("Post-deployment verification did not obtain three consecutive healthy samples")
+    fail("Post-deployment verification did not obtain three consecutive healthy samples: "+last_gate)
 
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv)==4 and sys.argv[1]=='resolve-image':
+            print(resolve_image_digest(sys.argv[2],json.loads(Path(sys.argv[3]).read_text())))
+            raise SystemExit(0)
         if len(sys.argv) != 2 or sys.argv[1] not in ("prepare", "verify"):
             fail("Use prepare or verify")
         {"prepare": prepare, "verify": verify}[sys.argv[1]]()

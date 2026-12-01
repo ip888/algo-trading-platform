@@ -6,6 +6,7 @@ import com.trading.websocket.TradingWebSocketHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -172,16 +173,22 @@ public final class PositionProtectionAuditor {
 
     public static boolean hasSufficientBrokerStop(com.fasterxml.jackson.databind.JsonNode orders,
                                            String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, true);
+        return hasCoveringOrder(orders, symbol, positionQty, true, 0.0);
+    }
+
+    public static boolean hasCoveringBrokerStopAtPrice(com.fasterxml.jackson.databind.JsonNode orders,
+                                                       String symbol, double positionQty, double stopPrice) {
+        return Double.isFinite(stopPrice) && stopPrice > 0
+            && hasCoveringOrder(orders, symbol, positionQty, true, stopPrice);
     }
 
     static boolean hasSufficientTakeProfit(com.fasterxml.jackson.databind.JsonNode orders,
                                           String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, false);
+        return hasCoveringOrder(orders, symbol, positionQty, false, 0.0);
     }
 
     private static boolean hasCoveringOrder(com.fasterxml.jackson.databind.JsonNode orders,
-                                            String symbol, double positionQty, boolean stop) {
+                                            String symbol, double positionQty, boolean stop, double minimumStopPrice) {
         if (orders == null || !orders.isArray() || !Double.isFinite(positionQty) || positionQty <= 0) return false;
         for (var order : orders) {
             if (!symbol.equalsIgnoreCase(order.path("symbol").asText("")) ||
@@ -195,11 +202,19 @@ public final class PositionProtectionAuditor {
                 ? ("stop".equals(type) || "stop_limit".equals(type) || "trailing_stop".equals(type))
                 : "limit".equals(type);
             if (!correctType) continue;
+            if (minimumStopPrice > 0) {
+                double price = order.path("stop_price").asDouble(Double.NaN);
+                if ("trailing_stop".equals(type) || !Double.isFinite(price) || price < minimumStopPrice) continue;
+            }
             try {
-                double qty = Double.parseDouble(order.path("qty").asText("NaN"));
-                double filledQty = Double.parseDouble(order.path("filled_qty").asText("0"));
-                if (Double.isFinite(qty) && Double.isFinite(filledQty)
-                    && qty - filledQty + 0.0000001 >= positionQty) return true;
+                BigDecimal qty = new BigDecimal(order.path("qty").asText(""));
+                boolean partial = "partially_filled".equals(status);
+                // A new order has no fill yet. A partial order must report its cumulative fill.
+                String fill = !partial && !order.has("filled_qty") ? "0" : order.path("filled_qty").asText("");
+                BigDecimal filled = new BigDecimal(fill);
+                if (qty.signum() <= 0 || filled.signum() < 0 || (partial && filled.signum() == 0)
+                        || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) continue;
+                if (qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty)) >= 0) return true;
             } catch (NumberFormatException e) {
                 // Unknown quantity cannot prove protection.
             }

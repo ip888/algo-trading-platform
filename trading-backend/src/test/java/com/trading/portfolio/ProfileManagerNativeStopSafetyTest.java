@@ -11,15 +11,15 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
 
     @Test void stopRaiseKeepsTheWorkingOrderAndItsTakeProfitSibling() throws Exception {
         var before=MAPPER.readTree("""
-            [{"id":"stop-1","side":"sell","type":"stop","status":"new","stop_price":"99"},
+            [{"id":"stop-1","symbol":"SPY","qty":"1","side":"sell","type":"stop","status":"new","stop_price":"99"},
              {"id":"tp-1","side":"sell","type":"limit","status":"new","limit_price":"104"}]
             """);
         var after=MAPPER.readTree("""
-            [{"id":"stop-2","side":"sell","type":"stop","status":"new","stop_price":"100"},
+            [{"id":"stop-2","symbol":"SPY","qty":"1","side":"sell","type":"stop","status":"new","stop_price":"100"},
              {"id":"tp-1","side":"sell","type":"limit","status":"new","limit_price":"104"}]
             """);
         when(mockClient.getOpenOrders("SPY")).thenReturn(before,after);
-        ((ExitEvaluator)getField("exitEvaluator")).raiseBrokerStop("SPY",100.0);
+        ((ExitEvaluator)getField("exitEvaluator")).raiseBrokerStop("SPY",100.0,1);
         verify(mockClient).replaceOrder(eq("stop-1"),isNull(),isNull(),eq(100.0));
         verify(mockClient,never()).cancelOrder(anyString());
         verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
@@ -27,13 +27,32 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
 
     @Test void failedReplacementNeverRemovesTheOldProtection() throws Exception {
         when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree("""
-            [{"id":"stop-1","side":"sell","type":"stop","status":"new","stop_price":"99"}]
+            [{"id":"stop-1","symbol":"SPY","qty":"1","side":"sell","type":"stop","status":"new","stop_price":"99"}]
             """));
         doThrow(new IllegalStateException("timeout")).when(mockClient)
             .replaceOrder(anyString(),any(),any(),any());
-        assertThrows(IllegalStateException.class,()->((ExitEvaluator)getField("exitEvaluator")).raiseBrokerStop("SPY",100));
+        assertThrows(IllegalStateException.class,()->((ExitEvaluator)getField("exitEvaluator")).raiseBrokerStop("SPY",100,1));
         verify(mockClient,never()).cancelOrder(anyString());
         verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
+    }
+
+    @Test void highPriceOnUndersizedLegCannotConfirmRaisedStop() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 100)));
+        var before = MAPPER.readTree("""
+            [{"symbol":"SPY","id":"original","side":"sell","type":"stop","status":"new","qty":"2","stop_price":"99"}]
+            """);
+        var after = MAPPER.readTree("""
+            [{"symbol":"SPY","side":"sell","type":"stop","status":"partially_filled","qty":"2","filled_qty":"1","stop_price":"101"},
+             {"symbol":"SPY","side":"sell","type":"stop","status":"new","qty":"2","stop_price":"99"},
+             {"symbol":"QQQ","side":"sell","type":"stop","status":"new","qty":"2","stop_price":"101"}]
+            """);
+        when(mockClient.getOpenOrders("SPY")).thenReturn(before, after);
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        // The live position is larger than the stale tracked quantity.
+        assertThrows(IllegalStateException.class, () -> evaluator.raiseBrokerStop("SPY", 100, 1));
+        verify(mockClient).replaceOrder(eq("original"), isNull(), isNull(), eq(100.0));
+        verify(mockClient, never()).cancelOrder(anyString());
     }
 
     @Test void unknownBrokerQuantityPreventsCancellationOfStops() throws Exception {

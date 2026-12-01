@@ -106,6 +106,9 @@ def prepare():
     drained=execute(token,machine,maintenance_source('prepare',deployment_id))
     if drained.get('entries_drained') is not True:
         fail('Entry cycle drain not confirmed')
+    maintenance_id=drained.get('maintenance_id','')
+    if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
+        fail('Maintenance ownership not confirmed')
     # Re-read broker state only AFTER all old entry cycles drained.
     require_health(execute(token, machine, source), flat=True)
     backup_source = '''import json,os,sqlite3,time
@@ -131,7 +134,7 @@ print(json.dumps({'completed':True,'backup_ok':ok}))
     if execute(token, machine, backup_source).get("backup_ok") is not True:
         fail("SQLite backup was not verified")
     STATE.write_text(json.dumps({"sha": sha, "machine": machine["id"], "volume": volume,
-                                "deployment_id":deployment_id}))
+                                "deployment_id":maintenance_id}))
     STATE.chmod(0o600)
     # GitHub masks these pre-existing secret values; write them only to the runner's env file.
     with open(os.environ["GITHUB_ENV"], "a") as file:

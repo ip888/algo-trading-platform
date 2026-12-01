@@ -62,6 +62,7 @@ try:
     result["alpaca_live_read_access"] = isinstance(account, dict) and account.get("status") == "ACTIVE"
     result["positions_response_valid"] = isinstance(positions, list)
     result["orders_response_complete"] = isinstance(orders, list) and len(orders) < 500
+    result["account_flat"] = positions == [] and orders == []
 except Exception:
     result["alpaca_live_read_access"] = False
 

@@ -18,6 +18,7 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.head_ref == 'ops/github-runner-readonly-probe')
     runs-on: ubuntu-latest
+    environment: production
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4

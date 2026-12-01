@@ -6,6 +6,7 @@ import com.trading.websocket.TradingWebSocketHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -196,10 +197,14 @@ public final class PositionProtectionAuditor {
                 : "limit".equals(type);
             if (!correctType) continue;
             try {
-                double qty = Double.parseDouble(order.path("qty").asText("NaN"));
-                double filledQty = Double.parseDouble(order.path("filled_qty").asText("0"));
-                if (Double.isFinite(qty) && Double.isFinite(filledQty)
-                    && qty - filledQty + 0.0000001 >= positionQty) return true;
+                BigDecimal qty = new BigDecimal(order.path("qty").asText(""));
+                boolean partial = "partially_filled".equals(status);
+                // A new order has no fill yet. A partial order must report its cumulative fill.
+                String fill = !partial && !order.has("filled_qty") ? "0" : order.path("filled_qty").asText("");
+                BigDecimal filled = new BigDecimal(fill);
+                if (qty.signum() <= 0 || filled.signum() < 0 || (partial && filled.signum() == 0)
+                        || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) continue;
+                if (qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty)) >= 0) return true;
             } catch (NumberFormatException e) {
                 // Unknown quantity cannot prove protection.
             }

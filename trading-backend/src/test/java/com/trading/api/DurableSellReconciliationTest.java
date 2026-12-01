@@ -14,6 +14,29 @@ class DurableSellReconciliationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
+    void excessFillCannotBeConsumedOrBookedAndNeverResubmits(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("excess-fill.db").toString())) {
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "atp_sell_excess", 2.0));
+            BrokerClient broker = mock(BrokerClient.class,
+                withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getOrderByClientOrderId("atp_sell_excess"))
+                .thenReturn(JSON.readTree("""
+                    {"status":"filled","filled_qty":"3","filled_avg_price":"490.00"}
+                    """));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            for (int attempt = 0; attempt < 2; attempt++) {
+                assertThrows(IllegalStateException.class, () ->
+                    client.placeOrder("SPY", 2.0, "sell", "market", "day", null));
+                assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
+                assertNotEquals("CONSUMED", db.getBrokerExitIntent("alpaca", "SPY").state());
+            }
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                anyString(), anyString(), any(), anyString());
+        }
+    }
+
+    @Test
     void ambiguousTimeoutNeverSubmitsSecondSellAcrossRestart(@TempDir Path dir) throws Exception {
         String dbPath = dir.resolve("sell.db").toString();
         BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));

@@ -86,6 +86,9 @@ class EntryEvaluatorBrokerSafetyTest {
             """);
         assertTrue(EntryEvaluator.canReleaseFilledExitIntent(filled, 2.0));
         assertFalse(EntryEvaluator.canReleaseFilledExitIntent(filled, 2.5));
+        assertFalse(EntryEvaluator.canReleaseFilledExitIntent(filled, 1.0));
+        assertFalse(EntryEvaluator.canReleaseFilledExitIntent(filled, Double.NaN));
+        assertFalse(EntryEvaluator.canReleaseFilledExitIntent(filled, 0.0));
         assertFalse(EntryEvaluator.canReleaseFilledExitIntent(JSON.readTree("""
             {"status":"partially_filled","filled_qty":"2"}
             """), 2.0));

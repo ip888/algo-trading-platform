@@ -113,7 +113,10 @@ final class EntryEvaluator {
             || !Double.isFinite(intendedQty) || intendedQty <= 0.0) return false;
         try {
             double filledQty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
-            return Double.isFinite(filledQty) && filledQty + 0.0000001 >= intendedQty;
+            // Excess fills are a reconciliation discrepancy, not proof that
+            // the tracked exit can be released and another entry allowed.
+            return Double.isFinite(filledQty) && filledQty > 0.0
+                && Math.abs(filledQty - intendedQty) <= 0.0000001;
         } catch (NumberFormatException e) {
             return false;
         }

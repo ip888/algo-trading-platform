@@ -76,7 +76,8 @@ public class ResilientBrokerClient {
         try {
             double qty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
             double price = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
-            if (!Double.isFinite(qty) || qty + 0.0000001 < intent.quantity()
+            if (!Double.isFinite(qty) || qty <= 0.0
+                || Math.abs(qty - intent.quantity()) > 0.0000001
                 || !Double.isFinite(price) || price <= 0.0) {
                 throw new IllegalStateException("Incomplete broker SELL fill for " + symbol);
             }
@@ -163,8 +164,8 @@ public class ResilientBrokerClient {
         } catch (NumberFormatException e) {
             throw new IllegalStateException("SELL fill quantity unavailable, keep intent locked", e);
         }
-        if ("filled".equals(status) && Double.isFinite(filled)
-                && filled + 0.0000001 >= intent.quantity()) {
+        if ("filled".equals(status) && Double.isFinite(filled) && filled > 0.0
+                && Math.abs(filled - intent.quantity()) <= 0.0000001) {
             // A broker fill may satisfy exactly ONE caller. Do not release the
             // lock until a later broker-flat reconciliation; otherwise another
             // exit path can accidentally reuse this historical execution.

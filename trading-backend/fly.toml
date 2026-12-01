@@ -40,10 +40,10 @@ primary_region = "iad"  # Ashburn, Virginia (US East)
     soft_limit = 200
 
 [[http_service.checks]]
-  grace_period = "30s"
+  grace_period = "90s"
   interval = "30s"
   method = "GET"
-  path = "/health"
+  path = "/api/health"
   timeout = "10s"
 
 [[vm]]
@@ -54,3 +54,8 @@ primary_region = "iad"  # Ashburn, Virginia (US East)
 [[mounts]]
   source = "trading_data"
   destination = "/data"
+
+# Fly restarts the Java main process independently of GitHub or an open chat.
+[[restart]]
+  policy = "always"
+  processes = ["app"]

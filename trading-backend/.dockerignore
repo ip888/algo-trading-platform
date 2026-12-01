@@ -1,0 +1,15 @@
+target
+dashboard/node_modules
+dashboard/dist
+sidecar/.venv
+**/__pycache__
+.git
+.secrets
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.log
+*.key
+*.pem

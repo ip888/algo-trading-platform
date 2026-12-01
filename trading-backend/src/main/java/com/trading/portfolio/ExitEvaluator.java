@@ -11,6 +11,7 @@ import com.trading.exits.TimeDecayExitManager;
 import com.trading.exits.TrailingTargetManager;
 import com.trading.execution.SmartOrderTypeSelector;
 import com.trading.execution.SmartOrderTypeSelector.OrderContext;
+import com.trading.monitoring.PositionProtectionAuditor;
 import com.trading.persistence.TradeDatabase;
 import com.trading.risk.CircuitBreakerState;
 import com.trading.risk.RiskManager;
@@ -187,14 +188,16 @@ final class ExitEvaluator {
     }
 
     /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
-    void raiseBrokerStop(String symbol,double stopPrice) {
+    void raiseBrokerStop(String symbol, double stopPrice, double trackedQty) {
+        if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
         var orders=client.getOpenOrders(symbol);
         if (orders==null || !orders.isArray()) throw new IllegalStateException("Broker stop state unknown");
         boolean found=false;
         for (var order:orders) {
             String type=order.path("type").asText("");
             String status=order.path("status").asText("");
-            if ("sell".equals(order.path("side").asText(""))
+            if (symbol.equalsIgnoreCase(order.path("symbol").asText(""))
+                && "sell".equals(order.path("side").asText(""))
                 && ("stop".equals(type)||"stop_limit".equals(type))
                 && ("new".equals(status)||"partially_filled".equals(status))) {
                 String id=order.path("id").asText("");
@@ -207,19 +210,11 @@ final class ExitEvaluator {
             }
         }
         if (!found) throw new IllegalStateException("No confirmed working broker stop to raise");
-        var after=client.getOpenOrders(symbol);
-        boolean confirmed=false;
-        if (after!=null && after.isArray()) {
-            for(var order:after) {
-                String type=order.path("type").asText("");
-                String status=order.path("status").asText("");
-                if ("sell".equals(order.path("side").asText(""))
-                    && ("stop".equals(type)||"stop_limit".equals(type))
-                    && ("new".equals(status)||"partially_filled".equals(status))
-                    && order.path("stop_price").asDouble(Double.NaN)>=stopPrice) confirmed=true;
-            }
+        double positionQty = sellableQuantity(symbol, trackedQty);
+        var after = client.getOpenOrders(symbol);
+        if (!PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(after, symbol, positionQty, stopPrice)) {
+            throw new IllegalStateException("Broker stop replacement pending verification");
         }
-        if(!confirmed) throw new IllegalStateException("Broker stop replacement pending verification");
     }
 
     /**
@@ -513,7 +508,7 @@ final class ExitEvaluator {
             // still on Alpaca → next pullback to entry-1% triggers the stale order, exiting
             // at a loss despite the in-memory trailing stop being at entry (breakeven).
             try {
-                raiseBrokerStop(symbol, updatedPosition.stopLoss());
+                raiseBrokerStop(symbol, updatedPosition.stopLoss(), position.quantity());
                 logger.info("{} {}: Broker stop replaced at ${} (trailing update)",
                     profilePrefix, symbol, String.format("%.2f", updatedPosition.stopLoss()));
             } catch (Exception stopEx) {
@@ -1316,7 +1311,7 @@ final class ExitEvaluator {
                 profilePrefix, symbol, String.format("%.2f", pnlPercent), triggerPercent);
 
             try {
-                raiseBrokerStop(symbol, entryPrice);
+                raiseBrokerStop(symbol, entryPrice, qty);
                 breakevenStopsActive.add(symbol);
 
                 logger.info("{} ✅ Breakeven GTC stop placed for {} at ${} (entry price)",

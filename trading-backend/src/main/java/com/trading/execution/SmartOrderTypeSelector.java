@@ -102,7 +102,9 @@ public final class SmartOrderTypeSelector {
             return limitOrder(ctx, "Mean-reversion/RSI entry in favorable conditions");
         }
 
-        // Rule 6b: Fractional orders (either side) must use MARKET to guarantee a full fill.
+        // Rule 6b: Fractional orders (either side) prefer MARKET to reduce resting-limit risk.
+        // Market orders can still partially fill, be rejected or remain unexecuted;
+        // only broker lifecycle reconciliation confirms actual filled quantity.
         // Alpaca fractional limit orders can partially fill — or, for exits, simply sit unfilled
         // for minutes — if price moves through/away from the limit before the order completes.
         // For buys this leaves the position tracker out of sync with actual shares held
@@ -124,7 +126,7 @@ public final class SmartOrderTypeSelector {
         boolean isFractionalOrder = ctx.qty() > 0
             && Math.abs(ctx.qty() - Math.floor(ctx.qty())) > 0.0001;
         if (isFractionalOrder) {
-            return marketOrder(ctx, "Fractional " + ctx.side() + ": market order guarantees full fill (partial-fill/stuck-order risk on limit)");
+            return marketOrder(ctx, "Fractional " + ctx.side() + ": market order reduces resting-limit risk; confirmed fill still required");
         }
 
         // Rule 7: Small accounts (<$2K) prefer limit orders to minimize slippage cost

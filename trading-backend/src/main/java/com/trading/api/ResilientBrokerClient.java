@@ -16,7 +16,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
-import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -379,11 +378,6 @@ public class ResilientBrokerClient {
     }
 
     // Delegate methods with resilience
-
-    /** Reporting requests must not trip the execution circuit breaker. */
-    public JsonNode getMarketCalendar(LocalDate date) throws Exception {
-        return delegate.getMarketCalendar(date);
-    }
 
     public JsonNode getAccount() {
         return executeResilient("getAccount", () -> {

@@ -1,0 +1,97 @@
+# Read-only market observation and decision provenance
+
+Run `python3 ops/github-runner-probe/private_market_observation.py` on a trusted runner
+with the existing protected Fly credential. It reads the existing Machine using
+the fixed exec endpoint and performs GET/SELECT only. No production history,
+report, cache, pause or order is written.
+
+Set `MONITOR_ENCRYPTED_OUTPUT` to a new runner-local artifact path. Only the
+RSA-OAEP/AES-GCM envelope is saved; stdout then contains allowlisted status
+booleans only. Without a path, the legacy encrypted-envelope log convention is
+used. Encryption failures never fall back to plaintext. Artifacts remain
+sensitive ciphertext; their private key must stay outside the public repository.
+
+`MONITOR_ONLY_SESSION=true` skips holidays and times more than 30 minutes before
+the broker calendar open or after its close. The post-close window includes the
+existing 16:10 ET reconciliation. Calendar boundaries use America/New_York,
+including DST and early closes. Unknown calendar data is not a known holiday.
+
+## Evidence and limits
+
+The private payload includes account equity, positions, open nested orders,
+bounded account activities/fills, broker portfolio history, health, pause state,
+behavior and active-Alpaca SQLite trades/intents/current-session blocked entries.
+Legacy TRADIER rows are not repaired or included. A 500-order or 100-activity
+response is explicitly incomplete, not zero exposure. Full pagination and
+cross-run event continuity remain additional work for high-volume sessions.
+
+SPY and QQQ are predeclared price benchmarks. Five-minute bars are bounded to
+the same ET regular session. Forming bars, missing opening baselines, gaps,
+stale/missing data and pagination are explicit. Default IEX is one exchange, not
+consolidated NBBO; there is no silent paid-SIP fallback. The selected feed is
+recorded. Returns exclude dividends. No execution slippage is inferred from a
+five-minute benchmark: that requires the independent decision-time quote.
+
+The portfolio series is actual marked broker equity rather than cumulative
+closed-trade P&L. Raw observed drawdown is labeled unadjusted. Cash transfers
+must be classified before calling it strategy drawdown or excess return.
+Fees, slippage and adjusted performance return remain unknown when absent.
+Raw account activities are retained encrypted for later reconciliation; their
+broker date filter must be checked against ET timestamps before attribution.
+
+Working stops are checked against observed positions using remaining quantities,
+nested-order deduplication and order identity consistency. Held and
+pending-cancel/pending-replace orders are not certified. An observed stop is not
+an execution guarantee. Missing or conflicting fields produce unknown states.
+
+The observer does not promise profitable trades/days or establish causal signal
+correctness from a short observation. Current status field
+`full_signal_order_correlation_available` remains false: existing blocked entries,
+broker intents/CIDs and fills provide only partial provenance.
+
+## Concrete full-decision journal follow-up
+
+An append-only decision_events table needs the following fields:
+
+| Fields | Purpose |
+|---|---|
+| event_id, decision_id, parent_event_id | Unique event and stable causal chain |
+| observed_at_utc, market_event_at_utc | Separate decision/receive time from source event time |
+| broker, profile, symbol, strategy_id, strategy_version | Execution identity and reproducible signal implementation |
+| release_sha, config_hash, risk_policy_version | Evaluated code/configuration provenance |
+| feed, reference_kind, bid, ask, quote_at_utc | Explicit source, reference price and age |
+| bar_end_utc, feature_asof_utc, feature_hash | Prevent dependence on future bars/revised history |
+| event_type, reason_code, reason_detail | SIGNAL, GATE_BLOCK, INTENT_RESERVED, SUBMIT_RESULT, FILL, PROTECTION, CLOSE |
+| requested_qty, accepted_qty, filled_qty, remaining_qty | Quantity-aware partial execution |
+| client_order_id, broker_order_id, broker_group_id | Durable linkage to acknowledgement and protective legs |
+| status, uncertainty_code | Definitive vs pending, ambiguous, rejected and unavailable |
+
+StrategyManager emits evaluated signals. EntryEvaluator emits gate decisions
+against the decision_id. ProfileManager passes it to the durable gateway.
+The gateway appends intent/acknowledgement/fill/protection events; ExitEvaluator
+and DB lot closes reference the same chain. This requires coordinated runtime
+changes in shared files; it is not falsely represented as implemented here.
+
+No extra broker mutation is needed for journaling. Missing recording marks
+monitoring incomplete rather than fabricating success. Mandatory execution
+intents retain fail-closed semantics. Never persist bearer tokens or entire
+HTTP bodies. Validate finite numbers and offset-aware UTC timestamps.
+
+For the 1 GB volume, use an explicit byte/event budget, compact old noncritical
+per-symbol HOLD events, retain order/uncertainty transitions, export encrypted
+daily batches off-volume, and enforce retention transactionally. Never prune
+unresolved intents or recovery evidence. Acceptance includes restart/replay,
+duplicate events, clock skew, partial fills, stale quotes, counterfactual
+separation, disk-full behavior and deterministic event ordering.
+
+## Primary sources checked
+
+- https://docs.alpaca.markets/us/reference/getaccountportfoliohistory-1
+- https://docs.alpaca.markets/us/reference/stockbars
+- https://docs.alpaca.markets/us/reference/stocksnapshotsingle
+- https://docs.alpaca.markets/us/docs/orders-at-alpaca
+
+Portfolio-history documentation distinguishes intraday reporting, daily reset
+and cash-flow inclusion. Stock-data documentation identifies feeds/pagination.
+Order documentation states that bracket children activate after full parent
+fill and may also appear independently of their nested representation.

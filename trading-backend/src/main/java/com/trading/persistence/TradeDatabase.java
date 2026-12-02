@@ -73,6 +73,15 @@ public class TradeDatabase implements AutoCloseable {
         try (var stmt = connection.createStatement()) {
             stmt.execute(createSql);
             stmt.execute("""
+                CREATE TABLE IF NOT EXISTS evaluation_buckets (
+                    bucket_start INTEGER NOT NULL, broker TEXT NOT NULL, profile TEXT NOT NULL,
+                    completed INTEGER NOT NULL, failed INTEGER NOT NULL, evaluated INTEGER NOT NULL,
+                    holds INTEGER NOT NULL, data_skips INTEGER NOT NULL, stale_bars INTEGER NOT NULL,
+                    symbol_errors INTEGER NOT NULL, last_completed_ms INTEGER,
+                    PRIMARY KEY (bucket_start, broker, profile)
+                ) WITHOUT ROWID
+                """);
+            stmt.execute("""
                 CREATE INDEX IF NOT EXISTS idx_symbol_status
                 ON trades(symbol, status)
                 """);
@@ -1517,6 +1526,87 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     // ── bot_state persistence ────────────────────────────────────────────────
+
+    /** Counts reflect the end time of a profile cycle, including early returns before a scan. */
+    public record EvaluationBucket(Instant bucketStart, String broker, String profile, int completedCycles,
+            int failedCycles, int evaluated, int holds, int dataSkips, int staleBars, int symbolErrors,
+            Instant lastCompleted) {}
+
+    private long lastTelemetryPruneDay = Long.MIN_VALUE;
+
+    public void recordEvaluationCycle(String broker, String profile, Instant end, boolean completed,
+            int evaluated, int holds, int dataSkips, int staleBars, int symbolErrors) {
+        long seconds = end.getEpochSecond();
+        long bucket = Math.floorDiv(seconds, 300) * 300;
+        long day = Math.floorDiv(seconds, 86400);
+        long stamp = lock.writeLock();
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO evaluation_buckets
+                    (bucket_start,broker,profile,completed,failed,evaluated,holds,data_skips,stale_bars,symbol_errors,last_completed_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(bucket_start,broker,profile) DO UPDATE SET
+                    completed=completed+excluded.completed, failed=failed+excluded.failed,
+                    evaluated=evaluated+excluded.evaluated, holds=holds+excluded.holds,
+                    data_skips=data_skips+excluded.data_skips, stale_bars=stale_bars+excluded.stale_bars,
+                    symbol_errors=symbol_errors+excluded.symbol_errors,
+                    last_completed_ms=CASE WHEN excluded.last_completed_ms IS NULL THEN last_completed_ms
+                        WHEN last_completed_ms IS NULL THEN excluded.last_completed_ms
+                        ELSE MAX(last_completed_ms,excluded.last_completed_ms) END
+                """)) {
+            insert.setLong(1, bucket);
+            insert.setString(2, broker);
+            insert.setString(3, profile);
+            insert.setInt(4, completed ? 1 : 0);
+            insert.setInt(5, completed ? 0 : 1);
+            insert.setInt(6, evaluated);
+            insert.setInt(7, holds);
+            insert.setInt(8, dataSkips);
+            insert.setInt(9, staleBars);
+            insert.setInt(10, symbolErrors);
+            if (completed) insert.setLong(11, end.toEpochMilli());
+            else insert.setNull(11, Types.BIGINT);
+            insert.executeUpdate();
+            if (day != lastTelemetryPruneDay) {
+                try (var prune = connection.prepareStatement("DELETE FROM evaluation_buckets WHERE bucket_start < ?")) {
+                    prune.setLong(1, (day - 90) * 86400);
+                    prune.executeUpdate();
+                    lastTelemetryPruneDay = day;
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Unable to persist evaluation counts", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    public java.util.List<EvaluationBucket> loadEvaluationBuckets(Instant fromInclusive, Instant toExclusive) {
+        long stamp = lock.readLock();
+        try (var query = connection.prepareStatement("""
+                SELECT bucket_start,broker,profile,completed,failed,evaluated,holds,data_skips,stale_bars,
+                       symbol_errors,last_completed_ms
+                FROM evaluation_buckets WHERE bucket_start >= ? AND bucket_start < ?
+                ORDER BY bucket_start,broker,profile
+                """)) {
+            query.setLong(1, fromInclusive.getEpochSecond() + (fromInclusive.getNano() == 0 ? 0 : 1));
+            query.setLong(2, toExclusive.getEpochSecond() + (toExclusive.getNano() == 0 ? 0 : 1));
+            var result = new java.util.ArrayList<EvaluationBucket>();
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    long millis = rows.getLong(11);
+                    Instant last = rows.wasNull() ? null : Instant.ofEpochMilli(millis);
+                    result.add(new EvaluationBucket(Instant.ofEpochSecond(rows.getLong(1)), rows.getString(2),
+                            rows.getString(3), rows.getInt(4), rows.getInt(5), rows.getInt(6),
+                            rows.getInt(7), rows.getInt(8), rows.getInt(9), rows.getInt(10), last));
+                }
+            }
+            return result;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Unable to read evaluation counts", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
 
     /** Upsert a single key into bot_state. Value is JSON or a plain number string. */
     public void saveBotState(String key, String value) {

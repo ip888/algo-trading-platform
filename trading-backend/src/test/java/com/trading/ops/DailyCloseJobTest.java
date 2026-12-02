@@ -14,7 +14,9 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -27,6 +29,7 @@ class DailyCloseJobTest {
     private static final ZoneId ET = ZoneId.of("America/New_York");
     private static final LocalDate DAY = LocalDate.now(ET); // 'today' so the broker comparison applies
 
+    private List<TradeDatabase.EvaluationBucket> buckets = new ArrayList<>();
     private TradeDatabase db;
     private BrokerClient client;
     private Config cfg;
@@ -35,11 +38,26 @@ class DailyCloseJobTest {
     @BeforeEach
     void setUp() throws Exception {
         new File(DB).delete();
-        db = new TradeDatabase(DB);
+        db = new TradeDatabase(DB) {
+            @Override public List<EvaluationBucket> loadEvaluationBuckets(Instant from, Instant to) {
+                return buckets.stream().filter(b -> !b.bucketStart().isBefore(from) && b.bucketStart().isBefore(to)).toList();
+            }
+        };
         client = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         cfg = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(cfg.getDigestGapAlertUsd()).thenReturn(1.0);
         when(client.getPositions()).thenReturn(List.of());
+        when(client.getMarketCalendar(any())).thenAnswer(call -> {
+            LocalDate date = call.getArgument(0);
+            return M.readTree("[{\"date\":\"" + date + "\",\"open\":\"09:30\",\"close\":\"16:00\"}]");
+        });
+        when(cfg.isNoTradeOpenWindowEnabled()).thenReturn(true);
+        when(cfg.getNoTradeOpenWindowMinutes()).thenReturn(45);
+        Instant first = DAY.atTime(10, 15).atZone(ET).toInstant();
+        for (int i = 0; i < 69; i++) {
+            Instant t = first.plusSeconds(i * 300L);
+            buckets.add(new TradeDatabase.EvaluationBucket(t, "alpaca", "ALPACA", 5, 0, 9, 9, 0, 0, 0, t.plusSeconds(250)));
+        }
         job = new DailyCloseJob(db, client, cfg, "alpaca");
     }
 
@@ -139,34 +157,80 @@ class DailyCloseJobTest {
         assertTrue(((List<?>) d.get("notes")).isEmpty());
     }
 
-    @Test
-    @DisplayName("zero trades AND zero blocked attempts on a non-blackout day raises an alert")
-    void unexpectedSilence_alerts() throws Exception {
+    private Map<String, Object> zeroTradeDigest() throws Exception {
         when(client.getOrderHistory(null, 500)).thenReturn(M.readTree("[]"));
-        account(1000.0, 1000.0); // flat day, no trades, no blocked entries, no open positions
+        account(1000.0, 1000.0);
+        return job.runFor(DAY);
+    }
 
-        var d = job.runFor(DAY);
-
-        var alerts = (List<?>) d.get("alerts");
-        assertEquals(1, alerts.size());
-        assertTrue(alerts.get(0).toString().contains("evaluation loop may not have run"));
+    private Map<?, ?> coverage(Map<String, Object> digest) {
+        return (Map<?, ?>) digest.get("evaluationCoverage");
     }
 
     @Test
-    @DisplayName("zero trades AND a near-zero (but not literally zero) blocked count still alerts")
-    void unexpectedSilence_alertsEvenWithAFewBlocks() throws Exception {
-        // Reproduces the exact 2026-11-16 miss: 1 blocked entry all day slipped past the original
-        // blocked.isEmpty() check. A handful of blocks is just as strong a silence signal as zero --
-        // a healthy day's gates fire dozens of times from normal operation alone.
-        when(client.getOrderHistory(null, 500)).thenReturn(M.readTree("[]"));
-        account(1000.0, 1000.0);
-        db.saveBlockedEntry("AAPL", "MAIN", "opening-window block: first 45min", 357.19, "RANGE_BOUND", 10.96);
+    void fourBlocksWithHealthyCoverage_doNotRaiseAnOutageAlert() throws Exception {
+        for (int i = 0; i < 4; i++) db.saveBlockedEntry("AMD", "MAIN", "intraday downtrend", 500, "WEAK_BULL", 10);
+        var digest = zeroTradeDigest();
+        assertTrue(((List<?>) digest.get("alerts")).isEmpty());
+        assertEquals("covered", coverage(digest).get("status"));
+        assertEquals(69, coverage(digest).get("coveredBuckets"));
+        assertEquals(621, coverage(digest).get("holds"));
+    }
 
-        var d = job.runFor(DAY);
+    @Test
+    void missingMiddleAndTrailingBuckets_reportLongestGapAndLastCompletion() throws Exception {
+        buckets.removeLast();
+        buckets.subList(4, 7).clear();
+        var digest = zeroTradeDigest();
+        var coverage = coverage(digest);
+        assertEquals("missing_cycle_evidence", coverage.get("status"));
+        assertEquals(15, coverage.get("longestUncoveredMinutes"));
+        assertEquals(buckets.getLast().lastCompleted().toString(), coverage.get("lastCompleted"));
+        assertEquals(1, ((List<?>) digest.get("alerts")).size());
+    }
 
-        var alerts = (List<?>) d.get("alerts");
-        assertEquals(1, alerts.size());
-        assertTrue(alerts.get(0).toString().contains("1 blocked-entry attempt"));
+    @Test
+    void noEvidence_reportsUnknown() throws Exception {
+        buckets.clear();
+        assertEquals("telemetry_unavailable", coverage(zeroTradeDigest()).get("status"));
+    }
+
+    @Test
+    void staleDataAndSymbolErrors_degradeCoveredSession() throws Exception {
+        var b = buckets.removeFirst();
+        buckets.add(new TradeDatabase.EvaluationBucket(b.bucketStart(), "alpaca", "ALPACA", 5, 0, 2, 1, 1, 2, 1, b.lastCompleted()));
+        var report = coverage(zeroTradeDigest());
+        assertEquals("degraded", report.get("status"));
+        assertEquals(2, report.get("staleBars"));
+    }
+
+    @Test
+    void confirmedHoliday_skipsScheduledJobAndHistoricalCoverage() throws Exception {
+        var day = LocalDate.of(2026, 11, 26);
+        when(client.getMarketCalendar(day)).thenReturn(M.readTree("[]"));
+        job.tick(day.atTime(17, 0).atZone(ET));
+        assertNull(job.loadDigest(day.toString()));
+        assertEquals("market_closed", coverage(job.runFor(day)).get("status"));
+    }
+
+    @Test
+    void earlyClose_usesBrokerSessionAndConfiguredOpeningWindow() throws Exception {
+        var day = LocalDate.of(2026, 11, 27);
+        when(client.getMarketCalendar(day)).thenReturn(M.readTree(
+            "[{\"date\":\"2026-11-27\",\"open\":\"09:30\",\"close\":\"13:00\"}]"));
+        job.tick(day.atTime(13, 9).atZone(ET));
+        assertNull(job.loadDigest(day.toString()));
+        job.tick(day.atTime(13, 10).atZone(ET));
+        var coverage = M.readTree(job.loadDigest(day.toString())).get("evaluationCoverage");
+        assertEquals(33, coverage.path("expectedBuckets").asInt());
+        assertEquals(day.atTime(10, 15).atZone(ET).toInstant().toString(), coverage.path("windowStart").asText());
+    }
+
+    @Test
+    void unexpectedCalendarDate_isUnknown() throws Exception {
+        when(client.getMarketCalendar(DAY)).thenReturn(M.readTree(
+            "[{\"date\":\"1999-01-01\",\"open\":\"09:30\",\"close\":\"16:00\"}]"));
+        assertEquals("calendar_unknown", coverage(zeroTradeDigest()).get("status"));
     }
 
     @Test

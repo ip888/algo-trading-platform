@@ -1,0 +1,146 @@
+package com.trading.portfolio;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.trading.api.BrokerClient;
+import com.trading.api.ResilientBrokerClient;
+import com.trading.persistence.TradeDatabase;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
+    @Test void urgentRetryMustNotStrandLongAcrossRestart(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        var stopWorking = new AtomicBoolean(true);
+        JsonNode stop = MAPPER.readTree("""
+            [{"id":"stop-1","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
+              "type":"stop","status":"new","stop_price":"99"}]
+            """);
+        when(broker.getPositions()).thenReturn(List.of(brokerPos("SPY", 2, 100, 100)));
+        when(broker.getOpenOrders("SPY")).thenAnswer(i -> stopWorking.get() ? stop : MAPPER.createArrayNode());
+        doAnswer(i -> { stopWorking.set(false); return null; }).when(broker).cancelOrder("stop-1");
+        when(broker.getOrderById("stop-1")).thenReturn(MAPPER.readTree("""
+            {"id":"stop-1","status":"canceled","filled_qty":"0"}
+            """));
+        // The POST never reached the broker. From the caller's perspective this
+        // timeout is indistinguishable from an accepted order with a lost response.
+        doThrow(new IllegalStateException("transport timeout"))
+            .when(broker).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        when(broker.getOrderByClientOrderId(anyString())).thenReturn(MAPPER.createObjectNode());
+        doAnswer(i -> { stopWorking.set(true); return null; }).when(broker).placeNativeStopOrder(eq("SPY"), eq(2d), anyDouble());
+
+        String dbPath = directory.resolve("restart.db").toString();
+        for (int process = 0; process < 2; process++) {
+            try (var db = new TradeDatabase(dbPath)) {
+                var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+                client.enableDurableSellSafety(db, "alpaca");
+                var gate = new RiskGate();
+                // Queue again explicitly to exercise even the best case after process loss.
+                gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
+                        "urgent full exit", System.currentTimeMillis()));
+                var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                        null, null, null, null, null, null, null, 1000, null, null, null, null);
+                evaluator.drainUrgentExitQueue("[MAIN]");
+                assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
+                assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+                if (process == 1) {
+                    when(broker.getPositions()).thenReturn(List.of());
+                    when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+                    assertFalse(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+                    assertTrue(db.unresolvedUrgentExits("alpaca").isEmpty());
+                }
+            }
+        }
+        verify(broker, never()).cancelOrder(anyString());
+        verify(broker, never()).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        assertTrue(stopWorking.get(), "Broker still holds 2 shares with no active protective stop after restart");
+    }
+
+    @Test void lostSellWithoutPriorStopLeavesDurableIncidentAndOneSubmission(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(broker.getPositions()).thenReturn(List.of(brokerPos("SPY", 2, 100, 100)));
+        when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+        doThrow(new IllegalStateException("lost response"))
+                .when(broker).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        when(broker.getOrderByClientOrderId(anyString())).thenReturn(MAPPER.createObjectNode());
+        String path = directory.resolve("unprotected.db").toString();
+        for (int process = 0; process < 2; process++) {
+            try (var db = new TradeDatabase(path)) {
+                var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+                client.enableDurableSellSafety(db, "alpaca");
+                var gate = new RiskGate();
+                var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                        null, null, null, null, null, null, null, 1000, null, null, null, null);
+                if (process == 1) {
+                    assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                    evaluator.reportOutstandingUrgentExits("[MAIN]");
+                    assertTrue(gate.urgentExitQueue().isEmpty(), "Historical incident cannot authorize a new SELL");
+                }
+                gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
+                        "fresh urgent exit", System.currentTimeMillis()));
+                evaluator.drainUrgentExitQueue("[MAIN]");
+                assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
+                if (process == 1) {
+                    when(broker.getPositions()).thenReturn(List.of());
+                    assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"), "Flat alone cannot resolve an unknown SELL");
+                }
+            }
+        }
+        verify(broker).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        verify(broker, never()).cancelOrder(anyString());
+        verify(broker, never()).placeNativeStopOrder(anyString(), anyDouble(), anyDouble());
+    }
+
+    @Test void processLossAfterAcceptedCancelLeavesEvidenceBeforeAnySellIntent(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        JsonNode stop = MAPPER.readTree("""
+            [{"id":"native-stop","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
+              "type":"stop","status":"new","stop_price":"99"}]
+            """);
+        when(broker.getPositions()).thenReturn(List.of(brokerPos("SPY", 2, 100, 100)));
+        when(broker.getOpenOrders("SPY")).thenReturn(stop);
+        doAnswer(i -> {
+            when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+            throw new SimulatedProcessLoss();
+        }).when(broker).cancelOrder("native-stop");
+        String path = directory.resolve("pre-sell.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            assertThrows(SimulatedProcessLoss.class, () -> evaluator.cancelExistingOrders("[MAIN]", "SPY"));
+        }
+
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            when(broker.getPositions()).thenReturn(List.of());
+            db.claimBrokerEntryIntent("alpaca", "SPY", "prior-buy", 2, 99, 101);
+            when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.createObjectNode());
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.readTree("""
+                {"symbol":"SPY","side":"buy","client_order_id":"prior-buy","status":"filled","filled_qty":"2"}
+                """));
+            assertFalse(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+        }
+        verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(), anyString(),
+                anyString(), any(), anyString());
+    }
+
+    private static final class SimulatedProcessLoss extends Error {}
+}

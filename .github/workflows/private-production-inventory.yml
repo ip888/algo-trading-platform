@@ -18,13 +18,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
-      - name: Revoke credentials from the known exposed historical config
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-          FLY_ACCESS_TOKEN: ${{ secrets.FLY_ACCESS_TOKEN }}
-          FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
-          FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
-        run: python3 ops/github-runner-probe/revoke_exposed_fly.py
       - name: Read and encrypt production inventory
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

@@ -74,3 +74,19 @@ secrets; absent usable protected access requires account-owner setup.
 The release requires exact-head green CI and an observed successful production
 job. Real broker edge-case acceptance remains a follow-up; do not claim it was
 completed by unit tests or read-only health probes.
+
+### Recovery of an interrupted release
+
+Record the running platform image digest and source revision from the encrypted
+inventory before promotion. Verify the previous image is still retrievable.
+Keep the original Machine, volume, maintenance owner and verified backup path
+in the private release record. If verification fails, retain the maintenance
+marker and reconcile broker positions, orders and durable intents.
+
+For a software rollback, revert the authorized release on main through the
+guarded workflow after confirming the previous application can safely read the
+current schema and all outstanding intents. Re-run the flat preflight, backup
+and post-deployment verification. If outstanding broker mutations or a schema
+incompatibility prevent that path, retain maintenance and reconcile privately.
+Restoring an older database can lose fills or pending intents recorded since
+the backup and requires separate recovery authorization.

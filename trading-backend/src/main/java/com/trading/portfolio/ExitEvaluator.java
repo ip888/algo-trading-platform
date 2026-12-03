@@ -1233,25 +1233,21 @@ final class ExitEvaluator {
                         logger.info("{} Calling client.placeOrder({}, {}, sell, {}, {}, {})", profilePrefix, symbol, qty,
                             tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
                         client.placeOrder(symbol, qty, "sell", tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
-                            currentPrice = filledExitPrice(symbol, currentPrice);
+                        double fillPrice = filledExitPrice(symbol, currentPrice);
                         TradingWebSocketHandler.broadcastOrderUpdate(
-                            profile.name(), symbol, qty, "sell", tpDecision.orderType(), "filled", currentPrice);
+                            profile.name(), symbol, qty, "sell", tpDecision.orderType(), "filled", fillPrice);
                         logger.info("{} ✅ Order API call completed for {}", profilePrefix, symbol);
 
                         // Calculate actual P&L in dollars
-                        double pnlDollars = (currentPrice - entryPrice) * qty;
+                        double pnlDollars = (fillPrice - entryPrice) * qty;
+                        double realizedPercent = (fillPrice - entryPrice) / entryPrice * 100.0;
 
                         // Record trade close
                         // Set cooldown BEFORE clearing position to close race window between
                         // MAIN and EXPERIMENTAL profiles (position cleared → cooldown set gap = re-buy risk)
-                        riskGate.stopLossCooldowns().put(symbol, System.currentTimeMillis() + config.getStopLossCooldownMs());
-                        riskGate.consecutiveStopLosses().remove(symbol);
-                        riskGate.lastExitPrices().remove(symbol);
-                        if (riskGate.postLossCooldown() != null) riskGate.postLossCooldown().recordWin(symbol);
-                        CircuitBreakerState cbTp = riskGate.circuitBreakers().get(brokerName);
-                        if (cbTp != null) cbTp.recordTrade(pnlDollars);
+                        applyPostExitCooldown(symbol, fillPrice, pnlDollars, profilePrefix, "take_profit");
 
-                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnlDollars, brokerName, "take_profit");
+                        database.closeTrade(symbol, Instant.now(), fillPrice, pnlDollars, brokerName, "take_profit");
                         portfolio.setPosition(symbol, Optional.empty());
                         clearPositionTracking(symbol);
 
@@ -1259,9 +1255,9 @@ final class ExitEvaluator {
                         riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
 
                         TradingWebSocketHandler.broadcastActivity(
-                            String.format("[%s] ✅ TAKE PROFIT: %s sold @ $%.2f (+%.2f%%, $%.2f profit)",
-                                profile.name(), symbol, currentPrice, pnlPercent, pnlDollars),
-                            "SUCCESS"
+                            String.format("[%s] ✅ TAKE PROFIT: %s sold @ $%.2f (%+.2f%%, P&L $%.2f)",
+                                profile.name(), symbol, fillPrice, realizedPercent, pnlDollars),
+                            pnlDollars < 0 ? "WARN" : "SUCCESS"
                         );
 
                         logger.info("{} ✅ Take profit exit order placed for {}", profilePrefix, symbol);

@@ -453,4 +453,22 @@ class ProfileManagerPDTAndCooldownTest {
         assertFalse(lastExitPrices.containsKey("DIA"),
             "lastExitPrices gate should be cleared after take-profit (price improved, no re-entry block needed)");
     }
+
+    @Test
+    void takeProfitTriggerWithLosingFillRetainsLossGateAndUsesOneExecutionPrice() throws Exception {
+        var position = new Position("DIA", 2.0, 1_008.0, 480.0, 48.0);
+        when(mockClient.getPositions()).thenReturn(List.of(position));
+        when(mockClient.getOpenOrders("DIA")).thenReturn(MAPPER.createArrayNode());
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getConfirmedSellFillPrice("DIA")).thenReturn(479.0);
+
+        invokeOnExitEvaluator("checkAllPositionsForProfitTargets", new Class<?>[]{String.class}, "[MAIN]");
+
+        verify(mockClient).getConfirmedSellFillPrice("DIA");
+        verify(mockDatabase).closeTrade(eq("DIA"), any(), eq(479.0), eq(-2.0), eq("alpaca"), eq("take_profit"));
+        ConcurrentHashMap<String, Double> lastExits = getField("lastExitPrices");
+        assertEquals(479.0, lastExits.get("DIA").doubleValue());
+        ConcurrentHashMap<String, Integer> losses = getField("consecutiveStopLosses");
+        assertEquals(1, losses.get("DIA").intValue());
+    }
 }

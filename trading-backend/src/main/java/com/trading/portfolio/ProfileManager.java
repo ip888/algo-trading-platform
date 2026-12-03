@@ -1696,7 +1696,10 @@ public class ProfileManager implements Runnable {
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
-                    var fill = FlatExitReconciliation.linkedFill(client, lot, Instant.now());
+                    var amendment = database.getExitAmendment(lot.id());
+                    var fill = amendment == null ? FlatExitReconciliation.linkedFill(client, lot, Instant.now())
+                            : FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
+                                    amendment.stopId(), amendment.clientId(), amendment.replacementId());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
                     if (!database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())) continue;

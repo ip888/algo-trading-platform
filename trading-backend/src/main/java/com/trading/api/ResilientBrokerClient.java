@@ -546,6 +546,14 @@ public class ResilientBrokerClient {
     }
 
     /** Request a broker-native modification without canceling the working stop. */
+    public JsonNode latestExitQuote(String symbol) {
+        return executeResilient("latestExitQuote", () -> delegate.latestExitQuote(symbol));
+    }
+
+    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price));
+    }
+
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {
         if (orderId == null || orderId.isBlank() || stopPrice == null || !Double.isFinite(stopPrice) || stopPrice<=0) {
             throw new IllegalArgumentException("Invalid native stop replacement");

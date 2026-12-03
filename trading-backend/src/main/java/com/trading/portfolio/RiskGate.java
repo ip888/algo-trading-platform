@@ -67,7 +67,12 @@ final class RiskGate {
     // Urgent exit queue — symbols whose protective sell failed due to API error.
     private final ConcurrentHashMap<String, UrgentExit> urgentExitQueue = new ConcurrentHashMap<>();
 
-    record UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt) {}
+    record UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt,
+                      Double strategyStop) {
+        UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt) {
+            this(broker, symbol, quantity, reason, firstFailedAt, null);
+        }
+    }
 
     static String urgentKey(String broker, String symbol) { return broker + ":" + symbol; }
 

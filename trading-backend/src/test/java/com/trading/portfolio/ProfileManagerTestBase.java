@@ -160,6 +160,7 @@ abstract class ProfileManagerTestBase {
         setField("config", mockConfig);
         setField("database", mockDatabase);
         setField("portfolio", portfolio);
+        setField("reportedNonLongPositions", new java.util.HashSet<String>());
         setField("exitStrategyManager", exitStrategyManager);
         setField("phase2ExitStrategies", phase2ExitStrategies);
         setField("trailingTargetManager", trailingTargetManager);

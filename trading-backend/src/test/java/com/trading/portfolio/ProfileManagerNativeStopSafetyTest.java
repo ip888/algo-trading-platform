@@ -106,14 +106,26 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
         var bracket = MAPPER.readTree("""
-            [{"id":"working-stop","side":"sell","type":"stop","order_class":"bracket"}]
+            [{"id":"working-stop","symbol":"SPY","side":"sell","type":"stop","qty":"2","filled_qty":"0",
+              "status":"new","stop_price":"99","order_class":"bracket"}]
             """);
         var empty = MAPPER.createArrayNode();
-        when(mockClient.getOpenOrders("SPY")).thenReturn(bracket, empty, bracket, empty, empty);
+        when(mockClient.getOpenOrders("SPY")).thenReturn(bracket, bracket, empty, bracket, empty, empty);
         var evaluator = (ExitEvaluator) getField("exitEvaluator");
         assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
         assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
         assertTrue(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void limitOrderAloneCannotBeReportedAsTimedExitProtection() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree("""
+            [{"id":"tp","symbol":"SPY","side":"sell","type":"limit","qty":"2","limit_price":"105","status":"new"}]
+            """));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertThrows(IllegalStateException.class, () -> evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
         verify(mockClient, never()).cancelOrder(anyString());
     }
 

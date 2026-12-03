@@ -203,19 +203,22 @@ final class ExitEvaluator {
         }
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
-        if (!orders.isEmpty()) {
-            logger.warn("{} {} time-decay exit deferred while existing broker orders are reconciled",
-                profilePrefix, symbol);
-            return false;
-        }
         var liveQuantity = sellableQuantity(symbol, expectedQuantity);
         if (!Double.isFinite(expectedQuantity) || expectedQuantity <= 0 || liveQuantity != expectedQuantity) {
             throw new IllegalStateException("Time-decay exit quantity changed; re-evaluate next cycle");
         }
-        // A stop can fill or be installed during the position read. Never cancel a newly seen order.
+        // Do not consume a held position on the basis of a stale empty order snapshot.
         var after = client.getOpenOrders(symbol);
         if (after == null || !after.isArray()) throw new IllegalStateException("Unknown broker order state");
-        return after.isEmpty();
+        if (orders.isEmpty() && after.isEmpty()) return true;
+        if (!PositionProtectionAuditor.hasMatchingStopMarket(after, symbol, liveQuantity, Double.MIN_VALUE)) {
+            throw new IllegalStateException("Timed exit unresolved: broker stop-market coverage unavailable");
+        }
+        String message = String.format("[%s] %s time-decay exit deferred to preserve the working broker stop; "
+            + "position remains open beyond the strategy deadline", profile.name(), symbol);
+        logger.warn("{} {}", profilePrefix, message);
+        TradingWebSocketHandler.broadcastActivity(message, "WARN");
+        return false;
     }
 
     /** Only terminal no-fill cancellation permits a replacement SELL. */
@@ -766,6 +769,9 @@ final class ExitEvaluator {
                             }
                         } catch (Exception e) {
                             logger.error("{} Time-decay exit failed for {}: {}", profilePrefix, symbol, e.getMessage());
+                            TradingWebSocketHandler.broadcastActivity(
+                                String.format("[%s] %s time-decay exit unresolved; verify broker position and orders",
+                                    profile.name(), symbol), "ERROR");
                         }
                     }
 

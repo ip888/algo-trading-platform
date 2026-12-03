@@ -2098,33 +2098,24 @@ public class ProfileManager implements Runnable {
      * TODO: Implement proper correlation calculation when API available
      */
     private double getMaxCorrelation(String newSymbol) {
-        // Real correlation via CorrelationCalculator (same instance the Tier 2.4 entry-cap
-        // gate above uses) — reuses its 20-day Pearson-correlation matrix rather than the
-        // old hardcoded 0.1 stub, which silently defeated adjustForCorrelation() whenever
-        // Phase 3 adaptive sizing was enabled.
-        try {
-            java.util.List<String> openSymbols = new java.util.ArrayList<>(portfolio.getActiveStoredSymbols());
-            if (openSymbols.isEmpty()) {
-                return 0.0;
+        String candidate = newSymbol.toUpperCase(java.util.Locale.ROOT);
+        java.util.List<String> held = portfolio.getActiveStoredSymbols().stream()
+            .map(value -> value.toUpperCase(java.util.Locale.ROOT))
+            .filter(value -> !value.equals(candidate)).distinct().toList();
+        if (held.isEmpty()) return 0.0; // No other exposure is genuinely zero pairwise risk.
+        java.util.List<String> probe = new java.util.ArrayList<>(held);
+        probe.add(candidate);
+        var row = correlationCalculator.analyzePortfolio(probe).correlationMatrix().get(candidate);
+        if (row == null) throw new IllegalStateException("Correlation exposure coverage unavailable");
+        double max = 0;
+        for (String symbol : held) {
+            Double value = row.get(symbol);
+            if (value == null || !Double.isFinite(value)) {
+                throw new IllegalStateException("Correlation exposure coverage unavailable");
             }
-            if (!openSymbols.contains(newSymbol)) {
-                openSymbols.add(newSymbol);
-            }
-            var analysis = correlationCalculator.analyzePortfolio(openSymbols);
-            var row = analysis.correlationMatrix().get(newSymbol);
-            if (row == null) {
-                return 0.0;
-            }
-            double max = 0.0;
-            for (var entry : row.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(newSymbol)) continue; // skip self-correlation (1.0)
-                max = Math.max(max, Math.abs(entry.getValue()));
-            }
-            return max;
-        } catch (Exception e) {
-            logger.debug("getMaxCorrelation failed for {}: {}", newSymbol, e.getMessage());
-            return 0.0;
+            max = Math.max(max, Math.abs(value));
         }
+        return max;
     }
 
     /**

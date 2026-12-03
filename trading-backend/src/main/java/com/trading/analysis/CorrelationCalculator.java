@@ -6,7 +6,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.*;
-import java.util.stream.Collectors;
+import java.time.LocalDate;
+import java.time.ZoneId;
 
 /**
  * Correlation Calculator - Analyzes correlation between positions.
@@ -52,178 +53,130 @@ public class CorrelationCalculator {
         double diversificationScore  // 0.0 (highly correlated) to 1.0 (well diversified)
     ) {}
     
-    /**
-     * Calculate correlation matrix for a list of symbols.
-     */
-    public PortfolioCorrelation analyzePortfolio(List<String> symbols) {
-        if (symbols.size() < 2) {
-            return new PortfolioCorrelation(
-                Map.of(), List.of(), 0.0, 1.0
-            );
-        }
-        
-        // Fetch historical data for all symbols
-        Map<String, List<Double>> returns = new HashMap<>();
-        for (String symbol : symbols) {
-            try {
-                List<Double> symbolReturns = calculateReturns(symbol);
-                if (!symbolReturns.isEmpty()) {
-                    returns.put(symbol, symbolReturns);
-                }
-            } catch (Exception e) {
-                logger.warn("Could not fetch data for {}: {}", symbol, e.getMessage());
-            }
-        }
-        
-        // Build correlation matrix
-        Map<String, Map<String, Double>> correlationMatrix = new HashMap<>();
-        List<CorrelationResult> highCorrelations = new ArrayList<>();
-        double totalCorrelation = 0.0;
-        int correlationCount = 0;
-        
-        List<String> validSymbols = new ArrayList<>(returns.keySet());
-        
-        for (int i = 0; i < validSymbols.size(); i++) {
-            String symbol1 = validSymbols.get(i);
-            correlationMatrix.putIfAbsent(symbol1, new HashMap<>());
-            
-            for (int j = i + 1; j < validSymbols.size(); j++) {
-                String symbol2 = validSymbols.get(j);
-                
-                double corr = calculateCorrelation(
-                    returns.get(symbol1), 
-                    returns.get(symbol2)
-                );
-                
-                // Store in matrix (both directions)
-                correlationMatrix.get(symbol1).put(symbol2, corr);
-                correlationMatrix.putIfAbsent(symbol2, new HashMap<>());
-                correlationMatrix.get(symbol2).put(symbol1, corr);
-                
-                // Track high correlations
-                if (Math.abs(corr) >= HIGH_CORRELATION_THRESHOLD) {
-                    highCorrelations.add(new CorrelationResult(
-                        symbol1, symbol2, corr, true
-                    ));
-                }
-                
-                totalCorrelation += Math.abs(corr);
-                correlationCount++;
-            }
-            
-            // Self-correlation is 1.0
-            correlationMatrix.get(symbol1).put(symbol1, 1.0);
-        }
-        
-        double avgCorrelation = correlationCount > 0 ? totalCorrelation / correlationCount : 0.0;
-        
-        // Diversification score: 1.0 - average correlation
-        // Higher score = better diversification
-        double diversificationScore = 1.0 - avgCorrelation;
-        
-        logger.debug("Portfolio correlation analysis: {} symbols, avg correlation: {}, diversification: {}",
-            validSymbols.size(), String.format("%.2f", avgCorrelation), String.format("%.2f", diversificationScore));
+    // Coverage floor only; ten observations do not establish statistical confidence.
+    private static final int MIN_COMMON_RETURNS = 10;
+    private static final double MIN_OVERLAP = 0.8;
+    private static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
 
-        if (!highCorrelations.isEmpty()) {
-            logger.debug("Found {} highly correlated pairs (>{}%):",
-                highCorrelations.size(), String.format("%.0f", HIGH_CORRELATION_THRESHOLD * 100));
-            for (var pair : highCorrelations) {
-                logger.debug("  {} ↔ {}: {}", pair.symbol1(), pair.symbol2(), String.format("%.2f", pair.correlation()));
+    private record ReturnInterval(LocalDate from, LocalDate to) {}
+
+    /** Unknown exposure must reach the entry gate, never disappear from its matrix. */
+    public PortfolioCorrelation analyzePortfolio(List<String> symbols) {
+        if (symbols == null) throw unavailable("Symbol coverage missing");
+        List<String> unique = new ArrayList<>();
+        for (String symbol : symbols) {
+            if (symbol == null || symbol.isBlank()) throw unavailable("Invalid symbol");
+            String normalized = symbol.trim().toUpperCase(Locale.ROOT);
+            if (!unique.contains(normalized)) unique.add(normalized);
+        }
+        if (unique.size() < 2) {
+            return new PortfolioCorrelation(Map.of(), List.of(), 0.0, 1.0);
+        }
+        Map<String, Map<ReturnInterval, Double>> returns = new LinkedHashMap<>();
+        for (String symbol : unique) returns.put(symbol, calculateReturns(symbol));
+        Map<String, Map<String, Double>> matrix = new LinkedHashMap<>();
+        List<CorrelationResult> high = new ArrayList<>();
+        double total = 0;
+        int count = 0;
+        for (String symbol : unique) {
+            matrix.put(symbol, new LinkedHashMap<>());
+            matrix.get(symbol).put(symbol, 1.0);
+        }
+        for (int i = 0; i < unique.size(); i++) {
+            for (int j = i + 1; j < unique.size(); j++) {
+                String first = unique.get(i), second = unique.get(j);
+                double correlation = calculateCorrelation(returns.get(first), returns.get(second));
+                matrix.get(first).put(second, correlation);
+                matrix.get(second).put(first, correlation);
+                if (Math.abs(correlation) >= HIGH_CORRELATION_THRESHOLD) {
+                    high.add(new CorrelationResult(first, second, correlation, true));
+                }
+                total += Math.abs(correlation);
+                count++;
             }
         }
-        
-        return new PortfolioCorrelation(
-            correlationMatrix,
-            highCorrelations,
-            avgCorrelation,
-            diversificationScore
-        );
+        double average = total / count;
+        return new PortfolioCorrelation(matrix, List.copyOf(high), average, 1.0 - average);
     }
-    
-    /**
-     * Calculate daily returns for a symbol.
-     */
-    private List<Double> calculateReturns(String symbol) throws Exception {
-        List<Bar> bars = client.getMarketHistory(symbol, CORRELATION_PERIOD + 1);
-        
-        if (bars.size() < 2) {
-            return List.of();
-        }
-        
-        List<Double> returns = new ArrayList<>();
-        for (int i = 1; i < bars.size(); i++) {
-            double prevClose = bars.get(i - 1).close();
-            double currClose = bars.get(i).close();
-            double dailyReturn = (currClose - prevClose) / prevClose;
-            returns.add(dailyReturn);
-        }
-        
-        return returns;
-    }
-    
-    /**
-     * Calculate Pearson correlation coefficient between two return series.
-     */
-    private double calculateCorrelation(List<Double> returns1, List<Double> returns2) {
-        if (returns1.size() != returns2.size() || returns1.isEmpty()) {
-            return 0.0;
-        }
-        
-        int n = returns1.size();
-        
-        // Calculate means
-        double mean1 = returns1.stream().mapToDouble(Double::doubleValue).average().orElse(0.0);
-        double mean2 = returns2.stream().mapToDouble(Double::doubleValue).average().orElse(0.0);
-        
-        // Calculate covariance and standard deviations
-        double covariance = 0.0;
-        double variance1 = 0.0;
-        double variance2 = 0.0;
-        
-        for (int i = 0; i < n; i++) {
-            double diff1 = returns1.get(i) - mean1;
-            double diff2 = returns2.get(i) - mean2;
-            
-            covariance += diff1 * diff2;
-            variance1 += diff1 * diff1;
-            variance2 += diff2 * diff2;
-        }
-        
-        covariance /= n;
-        variance1 /= n;
-        variance2 /= n;
-        
-        double stdDev1 = Math.sqrt(variance1);
-        double stdDev2 = Math.sqrt(variance2);
-        
-        if (stdDev1 == 0.0 || stdDev2 == 0.0) {
-            return 0.0;
-        }
-        
-        return covariance / (stdDev1 * stdDev2);
-    }
-    
-    /**
-     * Check if two symbols are highly correlated.
-     */
-    public boolean areHighlyCorrelated(String symbol1, String symbol2) {
+
+    /** Pair exact NY session intervals, not differently dated returns at the same index. */
+    private Map<ReturnInterval, Double> calculateReturns(String symbol) {
+        final List<Bar> bars;
         try {
-            List<Double> returns1 = calculateReturns(symbol1);
-            List<Double> returns2 = calculateReturns(symbol2);
-            
-            if (returns1.isEmpty() || returns2.isEmpty()) {
-                return false;
-            }
-            
-            double corr = calculateCorrelation(returns1, returns2);
-            return Math.abs(corr) >= HIGH_CORRELATION_THRESHOLD;
-            
-        } catch (Exception e) {
-            logger.debug("Could not calculate correlation for {} and {}", symbol1, symbol2);
-            return false;
+            bars = client.getMarketHistory(symbol, CORRELATION_PERIOD + 1);
+        } catch (Exception error) {
+            throw new IllegalStateException("Correlation history unavailable for " + symbol, error);
         }
+        if (bars == null) throw unavailable("Correlation history missing for " + symbol);
+        NavigableMap<LocalDate, Double> closes = new TreeMap<>();
+        for (Bar bar : bars) {
+            if (bar == null || bar.timestamp() == null || !Double.isFinite(bar.close()) || bar.close() <= 0) {
+                throw unavailable("Invalid correlation bar for " + symbol);
+            }
+            LocalDate day = bar.timestamp().atZone(NEW_YORK).toLocalDate();
+            if (closes.putIfAbsent(day, bar.close()) != null) {
+                throw unavailable("Duplicate correlation session for " + symbol);
+            }
+        }
+        if (closes.size() <= MIN_COMMON_RETURNS) {
+            throw unavailable("Insufficient correlation history for " + symbol);
+        }
+        while (closes.size() > CORRELATION_PERIOD + 1) closes.pollFirstEntry();
+        Map<ReturnInterval, Double> result = new LinkedHashMap<>();
+        Map.Entry<LocalDate, Double> previous = null;
+        for (var current : closes.entrySet()) {
+            if (previous != null) {
+                double value = current.getValue() / previous.getValue() - 1.0;
+                if (!Double.isFinite(value)) throw unavailable("Invalid correlation return for " + symbol);
+                result.put(new ReturnInterval(previous.getKey(), current.getKey()), value);
+            }
+            previous = current;
+        }
+        return result;
     }
-    
+
+    private double calculateCorrelation(Map<ReturnInterval, Double> first, Map<ReturnInterval, Double> second) {
+        List<Double> left = new ArrayList<>(), right = new ArrayList<>();
+        for (var entry : first.entrySet()) {
+            Double paired = second.get(entry.getKey());
+            if (paired != null) {
+                left.add(entry.getValue());
+                right.add(paired);
+            }
+        }
+        int n = left.size();
+        if (n < MIN_COMMON_RETURNS || n < Math.ceil(MIN_OVERLAP * Math.max(first.size(), second.size()))) {
+            throw unavailable("Insufficient aligned correlation coverage");
+        }
+        double meanLeft = left.stream().mapToDouble(Double::doubleValue).average().orElseThrow();
+        double meanRight = right.stream().mapToDouble(Double::doubleValue).average().orElseThrow();
+        double covariance = 0, varianceLeft = 0, varianceRight = 0;
+        for (int i = 0; i < n; i++) {
+            double x = left.get(i) - meanLeft, y = right.get(i) - meanRight;
+            covariance += x * y;
+            varianceLeft += x * x;
+            varianceRight += y * y;
+        }
+        if (varianceLeft <= 0 || varianceRight <= 0) {
+            throw unavailable("Zero-variance correlation is unknown");
+        }
+        double value = covariance / (Math.sqrt(varianceLeft) * Math.sqrt(varianceRight));
+        if (!Double.isFinite(value) || Math.abs(value) > 1.0 + 1e-9) {
+            throw unavailable("Non-finite correlation is unknown");
+        }
+        return Math.max(-1.0, Math.min(1.0, value));
+    }
+
+    private static IllegalStateException unavailable(String reason) {
+        return new IllegalStateException(reason);
+    }
+
+    /** Unknown propagates, rather than falsely declaring that the pair is uncorrelated. */
+    public boolean areHighlyCorrelated(String symbol1, String symbol2) {
+        double correlation = calculateCorrelation(calculateReturns(symbol1), calculateReturns(symbol2));
+        return Math.abs(correlation) >= HIGH_CORRELATION_THRESHOLD;
+    }
+
     /**
      * Get diversification suggestions based on current portfolio.
      */

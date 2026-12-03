@@ -72,6 +72,22 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         verify(mockClient,never()).cancelOrder(anyString());
     }
 
+    @Test void invalidSecondOrderPreservesFirstWorkingStop() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        for (String second : java.util.List.of(
+                "{\"id\":\"take-profit\",\"filled_qty\":\"1\"}",
+                "{\"id\":\"take-profit\",\"filled_qty\":false}",
+                "{\"id\":\"stop\",\"filled_qty\":0}",
+                "{\"filled_qty\":0}")) {
+            var orders = MAPPER.readTree("[{\"id\":\"stop\",\"filled_qty\":\"0\"}," + second + "]");
+            when(mockClient.getOpenOrders("SPY")).thenReturn(orders);
+            assertThrows(IllegalStateException.class, () -> evaluator.cancelExistingOrders("[MAIN]", "SPY"));
+        }
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void fullPositionExitUsesLiveQuantityAndUnknownStateDoesNotFallBack() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",2,100,99)));

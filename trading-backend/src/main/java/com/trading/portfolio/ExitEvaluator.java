@@ -144,15 +144,22 @@ final class ExitEvaluator {
             if (openOrders == null || !openOrders.isArray()) {
                 throw new IllegalStateException("Invalid broker open orders response");
             }
+            // Validate the entire snapshot before removing even the first working stop.
+            var orderIds = new java.util.LinkedHashSet<String>();
             for (var order : openOrders) {
-                String orderId = order.path("id").asText("");
-                if (orderId.isBlank()) throw new IllegalStateException("Open order has no broker ID");
+                String orderId = order.path("id").textValue();
+                if (orderId == null || orderId.isBlank() || !orderIds.add(orderId)) {
+                    throw new IllegalStateException("Missing or duplicate broker order ID");
+                }
                 if(client.hasDurableSellSafety()) {
-                    double filled=order.path("filled_qty").asDouble(Double.NaN);
-                    if(!Double.isFinite(filled)||filled!=0.0) {
+                    var quantity = order.path("filled_qty");
+                    if ((!quantity.isNumber() && !quantity.isTextual())
+                            || new java.math.BigDecimal(quantity.asText()).signum() != 0) {
                         throw new IllegalStateException("Partially filled or unknown protective order; do not cancel it");
                     }
                 }
+            }
+            for (String orderId : orderIds) {
                 client.cancelOrder(orderId);
                 // A DELETE response and absence from an open-order listing are
                 // not proof of cancellation: this order may be filling right now.

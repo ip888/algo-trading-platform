@@ -100,7 +100,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         verify(broker, never()).placeNativeStopOrder(anyString(), anyDouble(), anyDouble());
     }
 
-    @Test void processLossAfterAcceptedCancelLeavesEvidenceBeforeAnySellIntent(@TempDir Path directory) throws Exception {
+    @Test void urgentExitRetainsStopAndBlocksEntriesAcrossRestart(@TempDir Path directory) throws Exception {
         var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         JsonNode stop = MAPPER.readTree("""
             [{"id":"native-stop","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
@@ -119,7 +119,8 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
             client.enableDurableSellSafety(db, "alpaca");
             var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
                     null, null, null, null, null, null, null, 1000, null, null, null, null);
-            assertThrows(SimulatedProcessLoss.class, () -> evaluator.cancelExistingOrders("[MAIN]", "SPY"));
+            assertThrows(IllegalStateException.class, () -> evaluator.requireUrgentExitReady("[MAIN]", "SPY", 2));
+            verify(broker, never()).cancelOrder(anyString());
         }
 
         try (var db = new TradeDatabase(path)) {
@@ -131,6 +132,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
             assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             when(broker.getPositions()).thenReturn(List.of());
+            when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
             when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.createObjectNode());
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.readTree("""

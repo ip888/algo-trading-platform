@@ -73,6 +73,12 @@ public class TradeDatabase implements AutoCloseable {
         try (var stmt = connection.createStatement()) {
             stmt.execute(createSql);
             stmt.execute("""
+                CREATE TABLE IF NOT EXISTS urgent_exit_incidents (
+                    broker TEXT NOT NULL, symbol TEXT NOT NULL, first_failed_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL, PRIMARY KEY (broker, symbol)
+                )
+                """);
+            stmt.execute("""
                 CREATE TABLE IF NOT EXISTS evaluation_buckets (
                     bucket_start INTEGER NOT NULL, broker TEXT NOT NULL, profile TEXT NOT NULL,
                     completed INTEGER NOT NULL, failed INTEGER NOT NULL, evaluated INTEGER NOT NULL,
@@ -1449,6 +1455,54 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     /** Durable unfilled SELL submission; never send twice after timeout. */
+    /** Operator reconciliation evidence. These rows never authorize a new SELL after restart. */
+    public void rememberUrgentExit(String broker, String symbol, long firstFailedMs, String reason) {
+        long stamp = lock.writeLock();
+        try (var ps = connection.prepareStatement("""
+                INSERT INTO urgent_exit_incidents(broker,symbol,first_failed_ms,reason) VALUES(?,?,?,?)
+                ON CONFLICT(broker,symbol) DO NOTHING
+                """)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            ps.setLong(3, firstFailedMs);
+            ps.setString(4, reason);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot journal urgent exit", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    public java.util.List<String> unresolvedUrgentExits(String broker) {
+        long stamp = lock.readLock();
+        try (var ps = connection.prepareStatement("SELECT symbol FROM urgent_exit_incidents WHERE broker=?")) {
+            ps.setString(1, broker);
+            var symbols = new java.util.ArrayList<String>();
+            try (var rows = ps.executeQuery()) {
+                while (rows.next()) symbols.add(rows.getString(1));
+            }
+            return symbols;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read urgent exit journal", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    public void resolveUrgentExit(String broker, String symbol) {
+        long stamp = lock.writeLock();
+        try (var ps = connection.prepareStatement("DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=?")) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot resolve urgent exit journal", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
 
     public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity) {

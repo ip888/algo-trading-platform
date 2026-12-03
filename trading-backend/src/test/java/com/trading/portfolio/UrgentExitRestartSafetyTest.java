@@ -17,7 +17,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
-    @Test void lostSellAfterConfirmedCancelMustNotStrandLongAcrossRestart(@TempDir Path directory) throws Exception {
+    @Test void urgentRetryMustNotStrandLongAcrossRestart(@TempDir Path directory) throws Exception {
         var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         var stopWorking = new AtomicBoolean(true);
         JsonNode stop = MAPPER.readTree("""
@@ -49,10 +49,54 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                 var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
                         null, null, null, null, null, null, null, 1000, null, null, null, null);
                 evaluator.drainUrgentExitQueue("[MAIN]");
-                if (!stopWorking.get()) assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
+                assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
+                assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+                if (process == 1) {
+                    when(broker.getPositions()).thenReturn(List.of());
+                    when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+                    assertFalse(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+                    assertTrue(db.unresolvedUrgentExits("alpaca").isEmpty());
+                }
             }
         }
-        verify(broker, atMostOnce()).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        verify(broker, never()).cancelOrder(anyString());
+        verify(broker, never()).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
         assertTrue(stopWorking.get(), "Broker still holds 2 shares with no active protective stop after restart");
+    }
+
+    @Test void lostSellWithoutPriorStopLeavesDurableIncidentAndOneSubmission(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(broker.getPositions()).thenReturn(List.of(brokerPos("SPY", 2, 100, 100)));
+        when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+        doThrow(new IllegalStateException("lost response"))
+                .when(broker).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        when(broker.getOrderByClientOrderId(anyString())).thenReturn(MAPPER.createObjectNode());
+        String path = directory.resolve("unprotected.db").toString();
+        for (int process = 0; process < 2; process++) {
+            try (var db = new TradeDatabase(path)) {
+                var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+                client.enableDurableSellSafety(db, "alpaca");
+                var gate = new RiskGate();
+                var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                        null, null, null, null, null, null, null, 1000, null, null, null, null);
+                if (process == 1) {
+                    assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                    evaluator.reportOutstandingUrgentExits("[MAIN]");
+                    assertTrue(gate.urgentExitQueue().isEmpty(), "Historical incident cannot authorize a new SELL");
+                }
+                gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
+                        "fresh urgent exit", System.currentTimeMillis()));
+                evaluator.drainUrgentExitQueue("[MAIN]");
+                assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
+                if (process == 1) {
+                    when(broker.getPositions()).thenReturn(List.of());
+                    assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"), "Flat alone cannot resolve an unknown SELL");
+                }
+            }
+        }
+        verify(broker).placeOrderTracked(eq("SPY"), eq(2d), eq("sell"), eq("market"), eq("day"), isNull(), anyString());
+        verify(broker, never()).cancelOrder(anyString());
+        verify(broker, never()).placeNativeStopOrder(anyString(), anyDouble(), anyDouble());
     }
 }

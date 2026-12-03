@@ -99,4 +99,48 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         verify(broker, never()).cancelOrder(anyString());
         verify(broker, never()).placeNativeStopOrder(anyString(), anyDouble(), anyDouble());
     }
+
+    @Test void processLossAfterAcceptedCancelLeavesEvidenceBeforeAnySellIntent(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        JsonNode stop = MAPPER.readTree("""
+            [{"id":"native-stop","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
+              "type":"stop","status":"new","stop_price":"99"}]
+            """);
+        when(broker.getPositions()).thenReturn(List.of(brokerPos("SPY", 2, 100, 100)));
+        when(broker.getOpenOrders("SPY")).thenReturn(stop);
+        doAnswer(i -> {
+            when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+            throw new SimulatedProcessLoss();
+        }).when(broker).cancelOrder("native-stop");
+        String path = directory.resolve("pre-sell.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            assertThrows(SimulatedProcessLoss.class, () -> evaluator.cancelExistingOrders("[MAIN]", "SPY"));
+        }
+
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            when(broker.getPositions()).thenReturn(List.of());
+            db.claimBrokerEntryIntent("alpaca", "SPY", "prior-buy", 2, 99, 101);
+            when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.createObjectNode());
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.readTree("""
+                {"symbol":"SPY","side":"buy","client_order_id":"prior-buy","status":"filled","filled_qty":"2"}
+                """));
+            assertFalse(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+        }
+        verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(), anyString(),
+                anyString(), any(), anyString());
+    }
+
+    private static final class SimulatedProcessLoss extends Error {}
 }

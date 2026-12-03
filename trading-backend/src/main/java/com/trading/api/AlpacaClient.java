@@ -344,6 +344,31 @@ public final class AlpacaClient implements BrokerClient {
      * Replace an existing order with updated parameters.
      * Useful for trailing stops or adjusting limit prices.
      */
+    @Override
+    public JsonNode latestExitQuote(String symbol) {
+        if (!symbol.matches("[A-Z][A-Z0-9.-]{0,15}")) throw new IllegalArgumentException("Invalid quote symbol");
+        try {
+            return objectMapper.readTree(sendRequest("https://data.alpaca.markets/v2/stocks/" + symbol
+                    + "/quotes/latest?feed=iex", "GET"));
+        } catch (Exception failure) {
+            throw new IllegalStateException("Latest exit quote unavailable", failure);
+        }
+    }
+
+    @Override
+    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+        if (!orderId.matches("[A-Za-z0-9-]{1,64}") || !clientId.matches("[A-Za-z0-9_-]{1,48}")
+                || price.signum() <= 0) throw new IllegalArgumentException("Invalid exit amendment");
+        try {
+            var patch = objectMapper.createObjectNode().put("client_order_id", clientId)
+                    .put("limit_price", price.toPlainString());
+            return objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/" + orderId,
+                    "PATCH", objectMapper.writeValueAsString(patch)));
+        } catch (Exception failure) {
+            throw new IllegalStateException("Exit amendment outcome unknown", failure);
+        }
+    }
+
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {
         try {
             var params = objectMapper.createObjectNode();

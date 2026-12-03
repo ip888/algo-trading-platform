@@ -1,0 +1,54 @@
+name: Production market observation
+
+on:
+  schedule:
+    - cron: '*/15 13-22 * * 1-5'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/production-market-observer.yml'
+      - 'ops/github-runner-probe/**'
+
+permissions:
+  contents: read
+
+jobs:
+  privacy-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify diagnostic privacy and read-only request boundaries
+        run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
+
+  observe:
+    needs: privacy-tests
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.head_ref == 'ops/market-observer-validation')
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    concurrency:
+      group: readonly-market-observation-trading-bot-igor-waw
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect read-only broker, bot and market observations privately
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_ACCESS_TOKEN: ${{ secrets.FLY_ACCESS_TOKEN }}
+          FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
+          FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
+          MONITOR_ONLY_SESSION: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
+          MONITOR_ENCRYPTED_OUTPUT: ${{ runner.temp }}/encrypted-market-observation.json
+        run: python3 ops/github-runner-probe/private_market_observation.py
+      - name: Retain encrypted observations for independent evaluation
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/encrypted-market-observation.json
+          retention-days: 90
+          if-no-files-found: ignore

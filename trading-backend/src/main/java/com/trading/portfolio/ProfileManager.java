@@ -669,7 +669,14 @@ public class ProfileManager implements Runnable {
             CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
             if (cb != null) {
                 cb.rolloverIfNewDay(accountEquity);
-                cb.updateEquity(accountEquity);
+                if ("alpaca".equalsIgnoreCase(brokerName)) {
+                    try {
+                        cb.syncSessionTrip(database, brokerName, account.path("id").textValue());
+                    } catch (RuntimeException failure) {
+                        logger.error("{} Session trip recovery unavailable; skipping entries", profilePrefix, failure);
+                        return;
+                    }
+                }
                 if (cb.shouldHaltEntries()) {
                     logger.warn("{} 🚨 CIRCUIT BREAKER {} — halting new entries (consec losses={}, dd={}%)",
                         profilePrefix, cb.tripReason(), cb.getConsecutiveLosses(),

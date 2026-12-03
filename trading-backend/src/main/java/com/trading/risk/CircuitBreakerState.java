@@ -151,6 +151,17 @@ public final class CircuitBreakerState {
         return Double.isFinite(value) && value > 0.0;
     }
 
+    /** Read the account-specific latch before allowing entries and persist any trip seen in this cycle. */
+    public void syncSessionTrip(com.trading.persistence.TradeDatabase database, String broker, String accountId) {
+        lock.lock();
+        try {
+            var stored = database.syncSessionTrip(broker, accountId, sessionDate, tripped);
+            if (stored.isPresent()) tripped = stored.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public boolean shouldHaltEntries() {
         lock.lock();
         try {

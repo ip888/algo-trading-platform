@@ -1,6 +1,7 @@
 package com.trading.persistence;
 
 import com.trading.config.TradingConfig;
+import com.trading.risk.CircuitBreakerState.TripReason;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,6 +48,23 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
     
+    /** Store a newly observed trip and return this account's first committed trip for the session. */
+    public java.util.Optional<TripReason> syncSessionTrip(String broker, String accountId,
+            java.time.LocalDate date, TripReason current) {
+        var session = new SessionTripStore.Session(broker.toLowerCase(java.util.Locale.ROOT), accountId, date);
+        long stamp = lock.writeLock();
+        try {
+            if (current != null && current != TripReason.EQUITY_UNAVAILABLE) {
+                SessionTripStore.latch(connection, session, new SessionTripStore.Trip(current, Instant.now()));
+            }
+            return SessionTripStore.load(connection, session).map(SessionTripStore.Trip::reason);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Session trip persistence unavailable", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     private void createTables() throws SQLException {
         String createSql = """
             CREATE TABLE IF NOT EXISTS trades (
@@ -72,6 +90,7 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.writeLock();
         try (var stmt = connection.createStatement()) {
             stmt.execute(createSql);
+            SessionTripStore.initialize(connection);
             stmt.execute("""
                 CREATE TABLE IF NOT EXISTS evaluation_buckets (
                     bucket_start INTEGER NOT NULL, broker TEXT NOT NULL, profile TEXT NOT NULL,

@@ -114,6 +114,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         }).when(broker).cancelOrder("native-stop");
         String path = directory.resolve("pre-sell.db").toString();
         try (var db = new TradeDatabase(path)) {
+            assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", "prior-buy", 2, 99, 101));
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
             var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
@@ -130,7 +131,6 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
             assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             when(broker.getPositions()).thenReturn(List.of());
-            db.claimBrokerEntryIntent("alpaca", "SPY", "prior-buy", 2, 99, 101);
             when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.createObjectNode());
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.readTree("""

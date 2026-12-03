@@ -8,6 +8,18 @@ class PositionProtectionAuditorSafetyTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
+    void deferringAnExitRequiresAStringOrderIdAndNumericStopPrice() {
+        var orders = JSON.createArrayNode();
+        var stop = orders.addObject().put("symbol", "SPY").put("side", "sell").put("type", "stop")
+            .put("status", "new").put("qty", "1").put("stop_price", "0.95").put("id", false);
+        assertFalse(PositionProtectionAuditor.hasMatchingStopMarket(orders, "SPY", 1, 0.95));
+        stop.put("id", "working-stop").put("stop_price", true);
+        assertFalse(PositionProtectionAuditor.hasMatchingStopMarket(orders, "SPY", 1, 0.95));
+        stop.put("stop_price", "0.95");
+        assertTrue(PositionProtectionAuditor.hasMatchingStopMarket(orders, "SPY", 1, 0.95));
+    }
+
+    @Test
     void stopMustBeActiveSellCoveringActualQuantity() throws Exception {
         var orders = JSON.readTree("""
             [

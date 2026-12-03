@@ -173,22 +173,28 @@ public final class PositionProtectionAuditor {
 
     public static boolean hasSufficientBrokerStop(com.fasterxml.jackson.databind.JsonNode orders,
                                            String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, true, 0.0);
+        return hasCoveringOrder(orders, symbol, positionQty, true, 0.0, false);
     }
 
     public static boolean hasCoveringBrokerStopAtPrice(com.fasterxml.jackson.databind.JsonNode orders,
                                                        String symbol, double positionQty, double stopPrice) {
         return Double.isFinite(stopPrice) && stopPrice > 0
-            && hasCoveringOrder(orders, symbol, positionQty, true, stopPrice);
+            && hasCoveringOrder(orders, symbol, positionQty, true, stopPrice, false);
+    }
+
+    public static boolean hasMatchingStopMarket(com.fasterxml.jackson.databind.JsonNode orders,
+                                                String symbol, double positionQty, double stopPrice) {
+        return Double.isFinite(stopPrice) && stopPrice > 0
+            && hasCoveringOrder(orders, symbol, positionQty, true, stopPrice, true);
     }
 
     static boolean hasSufficientTakeProfit(com.fasterxml.jackson.databind.JsonNode orders,
                                           String symbol, double positionQty) {
-        return hasCoveringOrder(orders, symbol, positionQty, false, 0.0);
+        return hasCoveringOrder(orders, symbol, positionQty, false, 0.0, false);
     }
 
     private static boolean hasCoveringOrder(com.fasterxml.jackson.databind.JsonNode orders,
-                                            String symbol, double positionQty, boolean stop, double minimumStopPrice) {
+                                            String symbol, double positionQty, boolean stop, double minimumStopPrice, boolean exactStopMarket) {
         if (orders == null || !orders.isArray() || !Double.isFinite(positionQty) || positionQty <= 0) return false;
         for (var order : orders) {
             if (!symbol.equalsIgnoreCase(order.path("symbol").asText("")) ||
@@ -198,6 +204,7 @@ public final class PositionProtectionAuditor {
             // order fills. ACCEPTED may not yet be a working stop either.
             if (!("new".equals(status) || "partially_filled".equals(status))) continue;
             String type = order.path("type").asText("");
+            if (exactStopMarket && (!"stop".equals(type) || order.path("id").asText("").isBlank())) continue;
             boolean correctType = stop
                 ? ("stop".equals(type) || "stop_limit".equals(type) || "trailing_stop".equals(type))
                 : "limit".equals(type);
@@ -214,7 +221,8 @@ public final class PositionProtectionAuditor {
                 BigDecimal filled = new BigDecimal(fill);
                 if (qty.signum() <= 0 || filled.signum() < 0 || (partial && filled.signum() == 0)
                         || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) continue;
-                if (qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty)) >= 0) return true;
+                int coverage = qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty));
+                if (exactStopMarket ? coverage == 0 : coverage >= 0) return true;
             } catch (NumberFormatException e) {
                 // Unknown quantity cannot prove protection.
             }

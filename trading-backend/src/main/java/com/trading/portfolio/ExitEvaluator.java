@@ -129,20 +129,35 @@ final class ExitEvaluator {
      * Cancel all existing orders for a symbol to free up held shares before placing a new sell order.
      */
     void cancelExistingOrders(String profilePrefix, String symbol) {
+        prepareReplacementExit(profilePrefix, symbol, null);
+    }
+
+    /** False means the broker already has a full-size stop-market at the strategy threshold. */
+    boolean prepareReplacementExit(String profilePrefix, String symbol, Double strategyStop) {
         // A cancellation acknowledgement is NOT terminal cancellation: a stop can
         // fill while a replacement SELL is being prepared. Abort unless a fresh
         // broker lookup confirms no open orders remain for this symbol.
         try {
+            double liveQuantity = Double.NaN;
             if (client.hasDurableSellSafety()) {
                 var positions=client.getPositions();
-                if (positions==null || positions.stream().noneMatch(p -> symbol.equalsIgnoreCase(p.symbol())
-                        && Double.isFinite(p.quantity()) && p.quantity()>0.0)) {
+                if (positions != null) {
+                    liveQuantity = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol()))
+                        .mapToDouble(p -> p.quantity()).findFirst().orElse(Double.NaN);
+                }
+                if (!Double.isFinite(liveQuantity) || liveQuantity <= 0) {
                     throw new IllegalStateException("Broker long position unavailable; keep protective orders");
                 }
             }
             var openOrders = client.getOpenOrders(symbol);
             if (openOrders == null || !openOrders.isArray()) {
                 throw new IllegalStateException("Invalid broker open orders response");
+            }
+            if (strategyStop != null && PositionProtectionAuditor.hasMatchingStopMarket(
+                    openOrders, symbol, liveQuantity, strategyStop)) {
+                logger.warn("{} {} strategy stop reached; awaiting broker stop-market execution and reconciliation",
+                    profilePrefix, symbol);
+                return false;
             }
             // Validate the entire snapshot before removing even the first working stop.
             var orderIds = new java.util.LinkedHashSet<String>();
@@ -172,6 +187,7 @@ final class ExitEvaluator {
             if (afterCancel == null || !afterCancel.isArray() || !afterCancel.isEmpty()) {
                 throw new IllegalStateException("Cancellation remains pending at broker");
             }
+            return true;
         } catch (Exception e) {
             logger.error("{} {}: cannot confirm terminal cancellation; replacement SELL blocked",
                 profilePrefix, symbol, e);
@@ -790,8 +806,12 @@ final class ExitEvaluator {
                         logger.info("{} 🎯 ENHANCED EXIT: {} - {}",
                             profilePrefix, symbol, exitDecision.reason());
 
+                        Double stopThreshold = exitDecision.type() == ExitStrategyManager.ExitType.STOP_LOSS
+                            ? position.stopLoss() : null;
                         try {
-                            cancelExistingOrders(profilePrefix, symbol);
+                            if (!prepareReplacementExit(profilePrefix, symbol, stopThreshold)) {
+                                continue;
+                            }
                             // Use direct order for risk exits (bypass circuit breaker - critical protective exit)
                             client.placeOrderDirect(symbol, qtyToExit, "sell", "market", "day", null);
                             currentPrice = filledExitPrice(symbol, currentPrice);
@@ -865,7 +885,7 @@ final class ExitEvaluator {
                         } catch (Exception e) {
                             logger.error("{} Failed to place enhanced exit order for {}",
                                 profilePrefix, symbol, e);
-                            riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol), new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis()));
+                            riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol), new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis(), stopThreshold));
                             TradingWebSocketHandler.broadcastActivity(
                                 String.format("[%s] ⚠️ EXIT FAILED, QUEUED FOR RETRY: %s (%s)",
                                     profile.name(), symbol, exitDecision.reason()),
@@ -1371,7 +1391,9 @@ final class ExitEvaluator {
                         profilePrefix, symbol, String.format("%.4f", exit.quantity()), String.format("%.4f", liveQty));
                 }
 
-                cancelExistingOrders(profilePrefix, symbol);
+                if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) {
+                    continue;
+                }
                 client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
                 double exitPrice=filledExitPrice(symbol,Math.abs(livePos.get().marketValue()/liveQty));
                 double exitPnl=(exitPrice-livePos.get().avgEntryPrice())*liveQty;

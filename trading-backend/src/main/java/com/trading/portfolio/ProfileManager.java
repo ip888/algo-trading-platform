@@ -598,6 +598,16 @@ public class ProfileManager implements Runnable {
         var account = funds.account();
         var accountEquity = funds.equity();
         var buyingPower = funds.buyingPower();
+        if (config.isCircuitBreakerEnabled() && "alpaca".equalsIgnoreCase(brokerName)) {
+            var breaker = riskGate.circuitBreakers().get(brokerName);
+            if (breaker != null) {
+                try {
+                    breaker.observeLiveSession(database, account.path("id").textValue(), accountEquity);
+                } catch (RuntimeException failure) {
+                    logger.error("{} Session risk recovery failed; entries blocked for the session", profilePrefix, failure);
+                }
+            }
+        }
 
         // Sync PDT day trade count from Alpaca server to prevent local DB divergence.
         // Only do this for Alpaca — other brokers don't report daytrade_count and must
@@ -668,15 +678,7 @@ public class ProfileManager implements Runnable {
         if (config.isCircuitBreakerEnabled()) {
             CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
             if (cb != null) {
-                cb.rolloverIfNewDay(accountEquity);
-                if ("alpaca".equalsIgnoreCase(brokerName)) {
-                    try {
-                        cb.syncSessionTrip(database, brokerName, account.path("id").textValue());
-                    } catch (RuntimeException failure) {
-                        logger.error("{} Session trip recovery unavailable; skipping entries", profilePrefix, failure);
-                        return;
-                    }
-                }
+                if (!"alpaca".equalsIgnoreCase(brokerName)) cb.rolloverIfNewDay(accountEquity);
                 if (cb.shouldHaltEntries()) {
                     logger.warn("{} 🚨 CIRCUIT BREAKER {} — halting new entries (consec losses={}, dd={}%)",
                         profilePrefix, cb.tripReason(), cb.getConsecutiveLosses(),

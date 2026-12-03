@@ -128,9 +128,13 @@ public class ResilientBrokerClient {
             if (brokerPositions == null) {
                 throw new IllegalStateException("Broker positions unavailable before SELL");
             }
-            double brokerQty = brokerPositions.stream()
+            var matchingPositions = brokerPositions.stream()
                 .filter(p -> symbol.equalsIgnoreCase(p.symbol()))
-                .mapToDouble(Position::quantity).sum();
+                .toList();
+            if (matchingPositions.size() != 1 || !matchingPositions.getFirst().isConfirmedLong()) {
+                throw new IllegalStateException("SELL blocked: broker long position unconfirmed for " + symbol);
+            }
+            double brokerQty = matchingPositions.getFirst().quantity();
             if (!Double.isFinite(qty) || qty <= 0 || !Double.isFinite(brokerQty)
                     || Math.abs(brokerQty - qty) > 0.0000001) {
                 // P0 containment: auto partial exits need a dedicated durable

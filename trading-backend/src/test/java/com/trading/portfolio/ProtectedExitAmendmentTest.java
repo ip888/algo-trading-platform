@@ -52,14 +52,14 @@ class ProtectedExitAmendmentTest {
     @Test void linkedLimitAmendedOnceStopUntouchedAndLotStillOpen() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             var orders = setup(db);
-            when(broker.amendExitLimit(eq("tp"), anyString(), eq(new BigDecimal("100.00"))))
+            when(broker.amendExitLimit(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class)))
                     .thenAnswer(call -> leg("replacement", "limit").put("replaces", "tp")
                             .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100"));
             ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders);
             var lot = db.openReconciliationLots("alpaca").getFirst();
             assertEquals("replacement", db.getExitAmendment(lot.id()).replacementId());
             assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "other", 2));
-            verify(broker).amendExitLimit(eq("tp"), anyString(), eq(new BigDecimal("100.00")));
+            verify(broker).amendExitLimit(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class));
         }
     }
 
@@ -68,15 +68,31 @@ class ProtectedExitAmendmentTest {
         ArrayNode orders;
         try (var db = new TradeDatabase(path)) {
             orders = setup(db);
-            when(broker.amendExitLimit(anyString(), anyString(), any())).thenThrow(new IllegalStateException("timeout"));
+            when(broker.amendExitLimit(anyString(), anyString(), any(), any())).thenThrow(new IllegalStateException("timeout"));
             assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders));
         }
         try (var db = new TradeDatabase(path)) {
             assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
             assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders));
             assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "duplicate", 2));
-            verify(broker, times(1)).amendExitLimit(anyString(), anyString(), any());
+            verify(broker, times(1)).amendExitLimit(anyString(), anyString(), any(), any());
         }
+    }
+
+    @Test void staleCrossedOrStopCrossingQuotesCannotMoveTheLimit() {
+        var now = Instant.now();
+        var quote = json.createObjectNode().put("t", now.toString()).put("bp", "100")
+                .put("ap", "100.01").put("bs", "1").put("as", "1");
+        var stop = new BigDecimal("99");
+        var oldLimit = new BigDecimal("102");
+        assertThrows(IllegalStateException.class, () ->
+                ProtectedExitAmendment.targetPrice(quote, stop, oldLimit, now.plusSeconds(2)));
+        quote.put("ap", "99.99");
+        assertThrows(IllegalStateException.class, () ->
+                ProtectedExitAmendment.targetPrice(quote, stop, oldLimit, now));
+        quote.put("bp", "99.005");
+        assertThrows(IllegalStateException.class, () ->
+                ProtectedExitAmendment.targetPrice(quote, stop, oldLimit, now));
     }
 
     @Test void unrelatedOrNonWorkingLegPreventsAmendment() {
@@ -88,7 +104,7 @@ class ProtectedExitAmendmentTest {
             target.put("id", "tp").put("status","pending_replace");
             assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders));
             assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
-            verify(broker, never()).amendExitLimit(anyString(), anyString(), any());
+            verify(broker, never()).amendExitLimit(anyString(), anyString(), any(), any());
         }
     }
 }

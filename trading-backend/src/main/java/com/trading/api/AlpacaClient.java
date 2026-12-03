@@ -356,14 +356,14 @@ public final class AlpacaClient implements BrokerClient {
     }
 
     @Override
-    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price, java.time.Instant quoteDeadline) {
         if (!orderId.matches("[A-Za-z0-9-]{1,64}") || !clientId.matches("[A-Za-z0-9_-]{1,48}")
-                || price.signum() <= 0) throw new IllegalArgumentException("Invalid exit amendment");
+                || price.signum() <= 0 || quoteDeadline == null) throw new IllegalArgumentException("Invalid exit amendment");
         try {
             var patch = objectMapper.createObjectNode().put("client_order_id", clientId)
                     .put("limit_price", price.toPlainString());
             return objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/" + orderId,
-                    "PATCH", objectMapper.writeValueAsString(patch)));
+                    "PATCH", objectMapper.writeValueAsString(patch), quoteDeadline));
         } catch (Exception failure) {
             throw new IllegalStateException("Exit amendment outcome unknown", failure);
         }
@@ -788,6 +788,10 @@ public final class AlpacaClient implements BrokerClient {
     }
 
     private String sendRequest(String url, String method, String body) throws Exception {
+        return sendRequest(url, method, body, null);
+    }
+
+    private String sendRequest(String url, String method, String body, java.time.Instant quoteDeadline) throws Exception {
         // Apply rate limiting before making request
         rateLimiter.waitIfNeeded();
         
@@ -806,6 +810,9 @@ public final class AlpacaClient implements BrokerClient {
             default -> throw new IllegalArgumentException(String.format("Unsupported HTTP method: %s", method));
         };
 
+        if (quoteDeadline != null && !java.time.Instant.now().isBefore(quoteDeadline)) {
+            throw new IllegalStateException("Exit quote expired before broker dispatch");
+        }
         var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
         if (response.statusCode() >= 200 && response.statusCode() < 300) {

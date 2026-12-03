@@ -546,8 +546,8 @@ public class ResilientBrokerClient {
         return executeResilient("latestExitQuote", () -> delegate.latestExitQuote(symbol));
     }
 
-    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
-        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price));
+    public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price, java.time.Instant quoteDeadline) {
+        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price, quoteDeadline));
     }
 
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {

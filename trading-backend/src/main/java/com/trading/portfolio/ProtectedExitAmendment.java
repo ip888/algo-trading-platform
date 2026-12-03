@@ -13,6 +13,8 @@ import java.util.UUID;
 
 /** Requests one limit-price amendment to the two exits of the lot's original filled BUY bracket. */
 final class ProtectedExitAmendment {
+    private static final Duration MAX_QUOTE_AGE = Duration.ofSeconds(2);
+
     private ProtectedExitAmendment() {}
 
     static void request(ResilientBrokerClient client, TradeDatabase database, String broker,
@@ -61,7 +63,8 @@ final class ProtectedExitAmendment {
         var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null);
         require(database.claimExitAmendment(intent, broker, symbol, lot.entryClientId(), limit.toPlainString()),
                 "Another exit owns the lot");
-        var replacement = client.amendExitLimit(tpId, clientId, limit);
+        var deadline = Instant.parse(quote.path("quote").path("t").asText()).plus(MAX_QUOTE_AGE);
+        var replacement = client.amendExitLimit(tpId, clientId, limit, deadline);
         String replacementId = id(replacement);
         require(!replacementId.equals(tpId) && tpId.equals(replacement.path("replaces").textValue())
                 && clientId.equals(replacement.path("client_order_id").textValue())
@@ -75,7 +78,7 @@ final class ProtectedExitAmendment {
 
     static BigDecimal targetPrice(JsonNode quote, BigDecimal stop, BigDecimal oldLimit, Instant now) {
         var age = Duration.between(Instant.parse(quote.path("t").asText()), now);
-        require(!age.isNegative() && age.compareTo(Duration.ofSeconds(2)) <= 0, "Stale exit quote");
+        require(!age.isNegative() && age.compareTo(MAX_QUOTE_AGE) < 0, "Stale exit quote");
         var bid = value(quote,"bp");
         require(bid.signum() > 0 && value(quote,"ap").compareTo(bid) >= 0
                 && value(quote,"bs").signum() > 0 && value(quote,"as").signum() > 0, "Invalid exit quote");

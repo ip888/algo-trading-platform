@@ -54,7 +54,7 @@ public interface BrokerClient {
         throw new UnsupportedOperationException("Exit quote unavailable");
     }
 
-    default JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+    default JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price, java.time.Instant quoteDeadline) {
         throw new UnsupportedOperationException("Tracked exit amendment unavailable");
     }
 

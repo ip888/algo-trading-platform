@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
 from unittest.mock import patch
 import market_observation as market
 import private_market_observation as runner
@@ -61,6 +62,46 @@ class SessionObservationTest(unittest.TestCase):
         self.assertFalse(result['activities_complete'])
         self.assertEqual('unknown_order_or_position_coverage',result['protection']['status'])
         self.assertIsNone(result['cash_flow_evidence']['net_external_cash_flow'])
+
+
+class ActivityPaginationTest(unittest.TestCase):
+    def first_page(self):
+        return [{'activity_type': 'FILL', 'id': f'activity::{index}'} for index in range(100)]
+
+    def test_boundaries_and_encoded_cursor_preserve_date_filter(self):
+        first = self.first_page()
+        first[-1]['id'] = 'cursor::with+reserved&characters'
+        for final in ([], [{'activity_type': 'JNLC', 'id': 'journal'}]):
+            calls = []
+            pages = iter([first, final])
+            def fetch(url):
+                calls.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
+                return next(pages)
+            result = market.account_activity_pages(fetch, '2026-12-02')
+            self.assertEqual({'status': 'ok', 'value': first + final}, result)
+            self.assertEqual(dict(calls[0], page_token=[first[-1]['id']]), calls[1])
+
+    def test_second_page_failure_retains_known_rows_and_marks_incomplete(self):
+        first = self.first_page()
+        for second in (None, {}, [first[0]], [{'id': ' '}], TimeoutError()):
+            def fetch(url):
+                if 'page_token' not in url:
+                    return first
+                if isinstance(second, Exception):
+                    raise second
+                return second
+            result = market.account_activity_pages(fetch, '2026-12-02')
+            self.assertNotEqual('ok', result['status'])
+            self.assertEqual(first, result['value'])
+
+    def test_page_limit_is_explicit(self):
+        starts = iter(range(0, 500, 100))
+        def fetch(url):
+            start = next(starts)
+            return [{'id': str(start + i)} for i in range(100)]
+        result = market.account_activity_pages(fetch, '2026-12-02')
+        self.assertEqual('page_limit', result['status'])
+        self.assertEqual(500, len(result['value']))
 
 
 class ProtectionObservationTest(unittest.TestCase):

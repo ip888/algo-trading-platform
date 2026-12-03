@@ -73,6 +73,30 @@ def value(observation,key,expected):
     return data if isinstance(data,expected) else None
 
 
+def account_activity_pages(fetch, day):
+    """Enumerate the broker date filter. Late bookings can change later observations."""
+    rows = []
+    seen = set()
+    query = {'date': day, 'direction': 'asc', 'page_size': 100}
+    for _ in range(5):
+        page = attempt(fetch, TRADING + '/v2/account/activities?' + urllib.parse.urlencode(query))
+        if page['status'] != 'ok':
+            return {**page, 'value': rows}
+        records = page['value']
+        if not isinstance(records, list) or len(records) > query['page_size']:
+            return {'status': 'invalid_page', 'value': rows}
+        for record in records:
+            activity_id = record.get('id') if isinstance(record, dict) else None
+            if not isinstance(activity_id, str) or not activity_id.strip() or activity_id in seen:
+                return {'status': 'invalid_activity_identity', 'value': rows}
+            seen.add(activity_id)
+            rows.append(record)
+        if len(records) < query['page_size']:
+            return {'status': 'ok', 'value': rows}
+        query['page_token'] = records[-1]['id']
+    return {'status': 'page_limit', 'value': rows}
+
+
 def session(calendar,now,window_minutes):
     if not isinstance(calendar,list):return {'status':'unknown_calendar'}
     day=now.astimezone(ET).date().isoformat()
@@ -241,8 +265,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
         result['completed']=True
         return result
     for key,path in (('account','/v2/account'),('positions','/v2/positions'),
-                     ('orders','/v2/orders?status=open&nested=true&limit=500'),
-                     ('activities','/v2/account/activities?date='+day+'&direction=asc&page_size=100')):
+                     ('orders','/v2/orders?status=open&nested=true&limit=500')):
         result[key]=attempt(fetch,TRADING+path)
     for key,path in (('health','/api/health'),('heartbeat','/api/heartbeat'),('paused','/api/trading/paused'),('behavior','/api/bot/behavior')):
         result[key]=attempt(fetch,'http://127.0.0.1:8080'+path)
@@ -259,11 +282,12 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
         result['market_bars']={'status':'not_requested_outside_observable_session'}
     orders=value(result,'orders',list);positions=value(result,'positions',list)
     result['orders_complete']=orders is not None and len(orders)<500
-    activities=value(result,'activities',list)
-    result['activities_complete']=activities is not None and len(activities)<100
+    result['activities'] = account_activity_pages(fetch, day)
+    activities = result['activities']['value']
+    result['activities_complete'] = result['activities']['status'] == 'ok'
     result['fills']=[a for a in activities or [] if isinstance(a,dict) and a.get('activity_type')=='FILL']
     result['cash_flow_evidence']={'status':'unclassified_account_activities' if result['activities_complete'] else 'unknown_or_truncated',
-                                  'net_external_cash_flow':None,'scope':'broker_date_filter_verify_ET_attribution_from_timestamps'}
+                                  'net_external_cash_flow':None,'posting_finality':'unknown','scope':'broker_date_filter_verify_ET_attribution_from_timestamps'}
     result['protection']=protection(positions,orders,result['orders_complete'])
     result['market_summary']=market_summary(value(result,'market_bars',dict),info,now,feed)
     result['equity_summary']=equity_summary(value(result,'portfolio_history',dict) or {},info,now)

@@ -63,6 +63,35 @@ class ReleaseGatesTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             release.require_health(result, flat=True)
 
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_exposure_or_unavailable_broker_blocks_maintenance(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for field in ("account_flat", "alpaca_live_read_access", "orders_response_complete"):
+            with self.subTest(field=field), patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                    patch.object(release, "execute", return_value={**healthy, field: False}) as execute, \
+                    patch.object(release, "maintenance_source") as maintenance:
+                with self.assertRaisesRegex(RuntimeError, "Release health gate failed"):
+                    release.prepare()
+                execute.assert_called_once()
+                maintenance.assert_not_called()
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_exposure_during_drain_blocks_backup(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
+        with patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, "account_flat": False}]) as execute:
+            with self.assertRaisesRegex(RuntimeError, "Release health gate failed"):
+                release.prepare()
+            self.assertEqual(3, execute.call_count)
+            first, maintenance, second = [call.args[2] for call in execute.call_args_list]
+            self.assertEqual(first, second)
+            self.assertNotEqual(first, maintenance)
+
     def test_missing_completion_nonzero_exit_and_signal_are_rejected(self):
         for reply in ({"stdout": "{}"}, {"stdout": '{"completed":true}', "exit_code": 1},
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):

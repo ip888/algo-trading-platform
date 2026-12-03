@@ -1,5 +1,7 @@
 package com.trading.risk;
 
+import com.trading.persistence.SessionRiskCheckpoint;
+import com.trading.persistence.TradeDatabase;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -17,7 +19,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * is called (typically at NY session open). All counters auto-reset on a new NY trading date.
  * Until a finite positive equity observation arrives, new entries are halted. The first valid
  * observation after startup arms the baseline even when the NY date has not changed.
- * State remains in memory: this does not reconstruct losses or a trip from before a restart.
+ * Live Alpaca observations persist a session checkpoint. Recovered checkpoints need broker
+ * reconciliation before the process can authorize new entries in that session.
  *
  * Thread-safe: a single {@link ReentrantLock} guards all mutable state. Reads acquire the lock
  * to publish a consistent snapshot.
@@ -38,8 +41,15 @@ public final class CircuitBreakerState {
     private LocalDate sessionDate;
     private boolean equityUnavailable = true;
     private TripReason tripped = null;
+    private final String checkpointWriter = java.util.UUID.randomUUID().toString();
+    private TradeDatabase sessionDatabase;
+    private String checkpointAccount;
+    private LocalDate checkpointDate;
+    private LocalDate recoveryBlockedDate;
+    private LocalDate unboundTradeDate;
 
-    public enum TripReason { CONSECUTIVE_LOSSES, SESSION_DRAWDOWN, EQUITY_UNAVAILABLE, TRADE_OUTCOME_UNAVAILABLE }
+
+    public enum TripReason { CONSECUTIVE_LOSSES, SESSION_DRAWDOWN, EQUITY_UNAVAILABLE, TRADE_OUTCOME_UNAVAILABLE, SESSION_HISTORY_UNVERIFIED }
 
     public CircuitBreakerState(int maxConsecutiveLosses, double maxDrawdownPct) {
         this(maxConsecutiveLosses, maxDrawdownPct, Clock.system(NY));
@@ -111,6 +121,27 @@ public final class CircuitBreakerState {
                 consecutiveLosses = 0;
             }
         } finally {
+            if (sessionDatabase == null) {
+                unboundTradeDate = LocalDate.now(clock);
+            } else {
+                LocalDate today = LocalDate.now(clock);
+                if (!today.equals(checkpointDate)) {
+                    recoveryBlockedDate = today;
+                } else {
+                    try {
+                        if (today.equals(recoveryBlockedDate)) {
+                            // Other profile managers sharing the account must also fail closed
+                            // if a recovered process observes a trade outside their checkpoint.
+                            sessionDatabase.syncSessionTrip("alpaca", checkpointAccount, today,
+                                    tripped == null ? TripReason.SESSION_HISTORY_UNVERIFIED : tripped);
+                        } else {
+                            persistObservedRisk();
+                        }
+                    } catch (RuntimeException failure) {
+                        recoveryBlockedDate = today;
+                    }
+                }
+            }
             lock.unlock();
         }
     }
@@ -162,10 +193,64 @@ public final class CircuitBreakerState {
         }
     }
 
+    /** Bind the live Alpaca account before evaluating exits. A checkpoint alone cannot prove which
+     * fills or cash movements occurred while this process was down. Never resume that session
+     * from the checkpoint until a complete broker reconciliation exists. */
+    public void observeLiveSession(TradeDatabase database, String account, double equity) {
+        lock.lock();
+        try {
+            LocalDate today = LocalDate.now(clock);
+            if (account == null || account.isBlank() || !validEquity(equity)) {
+                recoveryBlockedDate = today;
+                return;
+            }
+            if (!today.equals(checkpointDate)) {
+                var previous = database.loadRiskCheckpoint("alpaca", account, today);
+                rolloverIfNewDay(equity);
+                sessionDatabase = database;
+                checkpointAccount = account;
+                checkpointDate = today;
+                if (today.equals(unboundTradeDate)) recoveryBlockedDate = today;
+                if (previous.isPresent()) {
+                    var state = previous.get();
+                    sessionStartEquity = state.baseline();
+                    sessionLowEquity = state.low();
+                    consecutiveLosses = state.losses();
+                    recoveryBlockedDate = today;
+                } else if (!java.time.LocalTime.now(clock).isBefore(java.time.LocalTime.of(9, 30))) {
+                    // Missing history on first deployment or startup during regular trading hours.
+                    recoveryBlockedDate = today;
+                }
+            }
+            if (!account.equals(checkpointAccount)) {
+                recoveryBlockedDate = today;
+                return;
+            }
+            observeEquity(equity);
+            syncSessionTrip(database, "alpaca", account);
+            if (!today.equals(recoveryBlockedDate)) saveCheckpoint();
+        } catch (RuntimeException failure) {
+            recoveryBlockedDate = LocalDate.now(clock);
+            throw failure;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void persistObservedRisk() {
+        if (tripped != null) syncSessionTrip(sessionDatabase, "alpaca", checkpointAccount);
+        saveCheckpoint();
+    }
+
+    private void saveCheckpoint() {
+        sessionDatabase.saveRiskCheckpoint("alpaca", checkpointAccount, checkpointDate, checkpointWriter,
+                new SessionRiskCheckpoint(sessionStartEquity, sessionLowEquity, consecutiveLosses));
+    }
+
     public boolean shouldHaltEntries() {
         lock.lock();
         try {
-            return tripped != null || equityUnavailable;
+            return tripped != null || equityUnavailable || LocalDate.now(clock).equals(recoveryBlockedDate);
         } finally {
             lock.unlock();
         }
@@ -174,7 +259,9 @@ public final class CircuitBreakerState {
     public TripReason tripReason() {
         lock.lock();
         try {
-            return tripped != null ? tripped : (equityUnavailable ? TripReason.EQUITY_UNAVAILABLE : null);
+            if (tripped != null) return tripped;
+            if (LocalDate.now(clock).equals(recoveryBlockedDate)) return TripReason.SESSION_HISTORY_UNVERIFIED;
+            return equityUnavailable ? TripReason.EQUITY_UNAVAILABLE : null;
         } finally {
             lock.unlock();
         }

@@ -65,6 +65,50 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public java.util.Optional<SessionRiskCheckpoint> loadRiskCheckpoint(String broker, String account,
+            java.time.LocalDate date) {
+        long stamp = lock.readLock();
+        try (var stmt = connection.prepareStatement("""
+                SELECT baseline, low, losses FROM session_risk_checkpoints
+                WHERE broker = ? AND account = ? AND day = ?
+                """)) {
+            stmt.setString(1, broker);
+            stmt.setString(2, account);
+            stmt.setString(3, date.toString());
+            try (var rows = stmt.executeQuery()) {
+                if (!rows.next()) return java.util.Optional.empty();
+                return java.util.Optional.of(new SessionRiskCheckpoint(rows.getDouble(1), rows.getDouble(2), rows.getInt(3)));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read session risk checkpoint", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    public void saveRiskCheckpoint(String broker, String account, java.time.LocalDate date, String writer, SessionRiskCheckpoint state) {
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                INSERT INTO session_risk_checkpoints (broker, account, day, baseline, low, losses, writer)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(broker, account, day) DO UPDATE SET low = min(low, excluded.low), losses = excluded.losses
+                WHERE baseline = excluded.baseline AND writer = excluded.writer
+                """)) {
+            stmt.setString(1, broker);
+            stmt.setString(2, account);
+            stmt.setString(3, date.toString());
+            stmt.setDouble(4, state.baseline());
+            stmt.setDouble(5, state.low());
+            stmt.setInt(6, state.losses());
+            stmt.setString(7, writer);
+            if (stmt.executeUpdate() != 1) throw new IllegalStateException("Session baseline or checkpoint owner changed");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot save session risk checkpoint", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     private void createTables() throws SQLException {
         String createSql = """
             CREATE TABLE IF NOT EXISTS trades (
@@ -91,6 +135,13 @@ public class TradeDatabase implements AutoCloseable {
         try (var stmt = connection.createStatement()) {
             stmt.execute(createSql);
             SessionTripStore.initialize(connection);
+            stmt.execute("""
+                CREATE TABLE IF NOT EXISTS session_risk_checkpoints (
+                    broker TEXT NOT NULL, account TEXT NOT NULL, day TEXT NOT NULL,
+                    baseline REAL NOT NULL CHECK(baseline > 0), low REAL NOT NULL CHECK(low > 0 AND low <= baseline),
+                    losses INTEGER NOT NULL CHECK(losses >= 0), writer TEXT NOT NULL, PRIMARY KEY(broker, account, day)
+                ) STRICT
+                """);
             stmt.execute("""
                 CREATE TABLE IF NOT EXISTS evaluation_buckets (
                     bucket_start INTEGER NOT NULL, broker TEXT NOT NULL, profile TEXT NOT NULL,

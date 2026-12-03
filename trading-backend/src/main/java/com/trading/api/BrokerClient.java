@@ -50,6 +50,14 @@ public interface BrokerClient {
     void placeOrder(String symbol, double qty, String side, String type,
                     String timeInForce, Double limitPrice);
 
+    default JsonNode latestExitQuote(String symbol) {
+        throw new UnsupportedOperationException("Exit quote unavailable");
+    }
+
+    default JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+        throw new UnsupportedOperationException("Tracked exit amendment unavailable");
+    }
+
     void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice);
 
     void placeNativeStopOrder(String symbol, double qty, double stopPrice) throws Exception;

@@ -143,6 +143,12 @@ public class TradeDatabase implements AutoCloseable {
                 ) STRICT
                 """);
             stmt.execute("""
+                CREATE TABLE IF NOT EXISTS protected_exit_amendments (
+                    lot_id INTEGER PRIMARY KEY, parent_id TEXT NOT NULL, take_profit_id TEXT NOT NULL,
+                    stop_id TEXT NOT NULL, client_id TEXT NOT NULL UNIQUE, replacement_id TEXT,
+                    target_price TEXT NOT NULL)
+                """);
+            stmt.execute("""
                 CREATE TABLE IF NOT EXISTS urgent_exit_incidents (
                     broker TEXT NOT NULL, symbol TEXT NOT NULL, first_failed_ms INTEGER NOT NULL,
                     reason TEXT NOT NULL, PRIMARY KEY (broker, symbol)
@@ -1618,6 +1624,69 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public record ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
+                                String clientId, String replacementId) {}
+
+    public ExitAmendment getExitAmendment(long lotId) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("SELECT * FROM protected_exit_amendments WHERE lot_id=?")) {
+            q.setLong(1, lotId);
+            try (var r = q.executeQuery()) {
+                return r.next() ? new ExitAmendment(lotId, r.getString("parent_id"), r.getString("take_profit_id"),
+                    r.getString("stop_id"), r.getString("client_id"), r.getString("replacement_id")) : null;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Exit amendment lookup unavailable", e);
+        } finally { lock.unlockRead(stamp); }
+    }
+
+    public boolean hasPendingExitAmendment(String broker, String symbol) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("""
+                SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
+                WHERE t.status='OPEN' AND t.broker=? AND t.symbol=?
+                """)) {
+            q.setString(1, broker);
+            q.setString(2, symbol);
+            try (var r = q.executeQuery()) { return r.next(); }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Pending exit amendment lookup unavailable", e);
+        } finally { lock.unlockRead(stamp); }
+    }
+
+    public boolean claimExitAmendment(ExitAmendment amendment, String broker, String symbol,
+                                      String entryClientId, String targetPrice) {
+        long stamp = lock.writeLock();
+        try (var q = connection.prepareStatement("""
+                INSERT INTO protected_exit_amendments(lot_id,parent_id,take_profit_id,stop_id,client_id,target_price)
+                SELECT id,?,?,?,?,? FROM trades t WHERE id=? AND status='OPEN' AND broker=? AND symbol=?
+                  AND entry_client_order_id=? AND coalesce(partial_qty_sold,0)=0
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=t.broker AND x.symbol=t.symbol)
+                ON CONFLICT(lot_id) DO NOTHING
+                """)) {
+            q.setString(1, amendment.parentId()); q.setString(2, amendment.takeProfitId());
+            q.setString(3, amendment.stopId()); q.setString(4, amendment.clientId());
+            q.setString(5, targetPrice); q.setLong(6, amendment.lotId());
+            q.setString(7, broker); q.setString(8, symbol); q.setString(9, entryClientId);
+            return q.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot journal exit amendment", e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
+    public void acknowledgeExitAmendment(long lotId, String clientId, String replacementId) {
+        long stamp = lock.writeLock();
+        try (var q = connection.prepareStatement("""
+                UPDATE protected_exit_amendments SET replacement_id=?
+                WHERE lot_id=? AND client_id=? AND replacement_id IS NULL
+                """)) {
+            q.setString(1, replacementId); q.setLong(2, lotId); q.setString(3, clientId);
+            if (q.executeUpdate() != 1) throw new IllegalStateException("Amendment ownership changed");
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot persist exit amendment acknowledgement", e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
     public record ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
                                     double alreadySold, String entryClientId, String exitClientId) {}
 
@@ -1675,8 +1744,10 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
             INSERT OR IGNORE INTO broker_exit_intents(broker,symbol,client_order_id,quantity,state,trade_id)
-            VALUES (?,?,?,?, 'SUBMITTING', (SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM trades
-                    WHERE broker=? AND symbol=? AND status='OPEN'))
+            SELECT ?,?,?,?, 'SUBMITTING', (SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM trades
+                    WHERE broker=? AND symbol=? AND status='OPEN')
+            WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
+                              WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
@@ -1684,6 +1755,8 @@ public class TradeDatabase implements AutoCloseable {
             ps.setDouble(4, quantity);
             ps.setString(5, broker);
             ps.setString(6, symbol);
+            ps.setString(7, broker);
+            ps.setString(8, symbol);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist SELL intent, refusing broker order", e);

@@ -166,6 +166,8 @@ public class TradeDatabase implements AutoCloseable {
         }
 
         // Additive migrations — safe to re-run on existing DBs (duplicate-column errors ignored)
+        runMigration("ALTER TABLE urgent_exit_incidents ADD COLUMN generation TEXT NOT NULL DEFAULT ''",
+            "Add generation to urgent exit incidents");
         runMigration("ALTER TABLE trades ADD COLUMN profile TEXT",
             "Schema migration: Added 'profile' column");
         runMigration("ALTER TABLE trades ADD COLUMN broker TEXT DEFAULT 'alpaca'",
@@ -1553,8 +1555,9 @@ public class TradeDatabase implements AutoCloseable {
     public void rememberUrgentExit(String broker, String symbol, long firstFailedMs, String reason) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
-                INSERT INTO urgent_exit_incidents(broker,symbol,first_failed_ms,reason) VALUES(?,?,?,?)
-                ON CONFLICT(broker,symbol) DO NOTHING
+                INSERT INTO urgent_exit_incidents(broker,symbol,first_failed_ms,reason,generation)
+                VALUES(?,?,?,?,lower(hex(randomblob(16))))
+                ON CONFLICT(broker,symbol) DO UPDATE SET generation=excluded.generation
                 """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
@@ -1568,15 +1571,17 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
-    public java.util.List<String> unresolvedUrgentExits(String broker) {
+    public record UrgentExitIncident(String broker, String symbol, String generation) {}
+
+    public java.util.List<UrgentExitIncident> unresolvedUrgentExits(String broker) {
         long stamp = lock.readLock();
-        try (var ps = connection.prepareStatement("SELECT symbol FROM urgent_exit_incidents WHERE broker=?")) {
+        try (var ps = connection.prepareStatement("SELECT broker,symbol,generation FROM urgent_exit_incidents WHERE broker=?")) {
             ps.setString(1, broker);
-            var symbols = new java.util.ArrayList<String>();
+            var incidents = new java.util.ArrayList<UrgentExitIncident>();
             try (var rows = ps.executeQuery()) {
-                while (rows.next()) symbols.add(rows.getString(1));
+                while (rows.next()) incidents.add(new UrgentExitIncident(rows.getString(1), rows.getString(2), rows.getString(3)));
             }
-            return symbols;
+            return incidents;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot read urgent exit journal", e);
         } finally {
@@ -1584,12 +1589,14 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
-    public void resolveUrgentExit(String broker, String symbol) {
+    /** A repeated journal write invalidates any older broker snapshot, including after delete/reinsert. */
+    public boolean resolveUrgentExit(UrgentExitIncident sampled) {
         long stamp = lock.writeLock();
-        try (var ps = connection.prepareStatement("DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=?")) {
-            ps.setString(1, broker);
-            ps.setString(2, symbol);
-            ps.executeUpdate();
+        try (var ps = connection.prepareStatement("DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?")) {
+            ps.setString(1, sampled.broker());
+            ps.setString(2, sampled.symbol());
+            ps.setString(3, sampled.generation());
+            return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot resolve urgent exit journal", e);
         } finally {

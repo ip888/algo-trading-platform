@@ -49,7 +49,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                 var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
                         null, null, null, null, null, null, null, 1000, null, null, null, null);
                 evaluator.drainUrgentExitQueue("[MAIN]");
-                assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
                 assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
                 assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
                 if (process == 1) {
@@ -81,7 +81,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                 var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
                         null, null, null, null, null, null, null, 1000, null, null, null, null);
                 if (process == 1) {
-                    assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+                    assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
                     evaluator.reportOutstandingUrgentExits("[MAIN]");
                     assertTrue(gate.urgentExitQueue().isEmpty(), "Historical incident cannot authorize a new SELL");
                 }
@@ -128,7 +128,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
             var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
                     null, null, null, null, null, null, null, 1000, null, null, null, null);
             assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
-            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca"));
+            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             when(broker.getPositions()).thenReturn(List.of());
             when(broker.getOrderByClientOrderId("prior-buy")).thenReturn(MAPPER.createObjectNode());

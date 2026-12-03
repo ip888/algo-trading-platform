@@ -1392,8 +1392,8 @@ final class ExitEvaluator {
     /** Restore operator visibility without selling a newly acquired position based on a stale symbol. */
     void reportOutstandingUrgentExits(String profilePrefix) {
         if (journalChecked || !profile.isMainProfile() || !client.hasDurableSellSafety()) return;
-        for (String symbol : database.unresolvedUrgentExits(brokerName)) {
-            String message = profilePrefix + " " + symbol
+        for (var incident : database.unresolvedUrgentExits(brokerName)) {
+            String message = profilePrefix + " " + incident.symbol()
                     + ": unresolved urgent exit from a prior process; reconcile broker position, orders and fills";
             logger.error("{}", message);
             TradingWebSocketHandler.broadcastActivity(message, "ERROR");
@@ -1410,7 +1410,8 @@ final class ExitEvaluator {
             var positions = client.getPositions();
             if (positions == null) throw new IllegalStateException("Broker positions unavailable");
             boolean unresolved = false;
-            for (String symbol : incidents) {
+            for (var incident : incidents) {
+                String symbol = incident.symbol();
                 var intent = database.getBrokerExitIntent(brokerName, symbol);
                 boolean held = positions.stream().anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()));
                 var orders = client.getOpenOrders(symbol);
@@ -1418,8 +1419,8 @@ final class ExitEvaluator {
                         || (intent != null && !"CONSUMED".equals(intent.state()))
                         || !entryIntentIsTerminal(symbol)) {
                     unresolved = true;
-                } else {
-                    database.resolveUrgentExit(brokerName, symbol);
+                } else if (!database.resolveUrgentExit(incident)) {
+                    unresolved = true;
                 }
             }
             return unresolved;

@@ -28,7 +28,7 @@ final class FlatExitReconciliation {
         if (!identified(parent, lot.entryClientId()) || !entry.path("id").equals(parent.path("id"))
                 || !"bracket".equals(parent.path("order_class").asText()) || !"buy".equals(parent.path("side").asText())
                 || !"filled".equals(parent.path("status").asText()) || !lot.symbol().equals(parent.path("symbol").asText())
-                || !quantityMatches(parent, lot.quantity())) return Optional.empty();
+                || !quantityMatches(parent, "qty", lot.quantity()) || !quantityMatches(parent, "filled_qty", lot.quantity())) return Optional.empty();
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2
                 || legs.get(0).path("id").equals(legs.get(1).path("id"))) return Optional.empty();
@@ -36,7 +36,7 @@ final class FlatExitReconciliation {
         for (var leg : legs) {
             if (!lot.symbol().equals(leg.path("symbol").asText()) || !"sell".equals(leg.path("side").asText())
                     || leg.path("id").asText("").isBlank()) return Optional.empty();
-            if (ResilientBrokerClient.isConfirmedNoFillCancellation(leg) && quantityMatches(leg, 0)) continue;
+            if (ResilientBrokerClient.isConfirmedNoFillCancellation(leg) && quantityMatches(leg, "filled_qty", 0)) continue;
             var candidate = fill(leg, lot, now);
             if (candidate.isEmpty() || result != null) return Optional.empty();
             result = candidate.get();
@@ -49,9 +49,9 @@ final class FlatExitReconciliation {
                 && clientId.equals(order.path("client_order_id").asText()) && !order.path("id").asText("").isBlank();
     }
 
-    private static boolean quantityMatches(JsonNode order, double quantity) {
+    private static boolean quantityMatches(JsonNode order, String field, double quantity) {
         try {
-            return new BigDecimal(order.path("filled_qty").asText()).compareTo(BigDecimal.valueOf(quantity)) == 0;
+            return new BigDecimal(order.path(field).asText()).compareTo(BigDecimal.valueOf(quantity)) == 0;
         } catch (NumberFormatException invalid) {
             return false;
         }
@@ -59,7 +59,8 @@ final class FlatExitReconciliation {
 
     private static Optional<Fill> fill(JsonNode order, ReconciliationLot lot, Instant now) {
         if (!lot.symbol().equals(order.path("symbol").asText()) || !"sell".equals(order.path("side").asText())
-                || !"filled".equals(order.path("status").asText()) || !quantityMatches(order, lot.quantity()))
+                || !"filled".equals(order.path("status").asText()) || !quantityMatches(order, "qty", lot.quantity())
+                || !quantityMatches(order, "filled_qty", lot.quantity()))
             return Optional.empty();
         try {
             Instant time = Instant.parse(order.path("filled_at").asText());

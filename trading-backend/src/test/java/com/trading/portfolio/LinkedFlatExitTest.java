@@ -25,7 +25,7 @@ class LinkedFlatExitTest {
 
     private ObjectNode sale() {
         return mapper.createObjectNode().put("status","filled").put("symbol","SPY").put("side","sell")
-                .put("id","broker-sale").put("client_order_id","exit").put("filled_qty","2")
+                .put("id","broker-sale").put("client_order_id","exit").put("qty","2").put("filled_qty","2")
                 .put("filled_at",sold.toString()).put("filled_avg_price","99");
     }
 
@@ -36,7 +36,7 @@ class LinkedFlatExitTest {
 
     @Test void matchedIntentRequiresExactFillSizeTimestampAndIdentity() {
         for (var invalid : java.util.List.of(sale().put("client_order_id","unrelated"),
-                sale().put("filled_qty","1"), sale().put("status","partially_filled"),
+                sale().put("filled_qty","1"), sale().put("qty","3"), sale().put("status","partially_filled"),
                 sale().put("filled_at",opened.minusSeconds(1).toString()), sale().put("filled_at",""),
                 sale().put("filled_avg_price","NaN"), sale().put("symbol","QQQ"))) {
             when(broker.getOrderByClientOrderId("exit")).thenReturn(invalid);
@@ -50,7 +50,7 @@ class LinkedFlatExitTest {
     @Test void linkedBracketRequiresTerminalUnfilledSibling() {
         var parent = mapper.createObjectNode().put("id","parent").put("client_order_id","entry")
                 .put("side","buy").put("order_class","bracket").put("status","filled")
-                .put("symbol","SPY").put("filled_qty","2");
+                .put("symbol","SPY").put("qty","2").put("filled_qty","2");
         var legs = parent.putArray("legs");
         legs.add(sale());
         var sibling = legs.addObject().put("id","tp").put("symbol","SPY").put("side","sell")

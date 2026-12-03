@@ -73,7 +73,7 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
         when(mockClient.getOrderByClientOrderId("tracked")).thenReturn(MAPPER.readTree("""
                 {"id":"broker","client_order_id":"tracked","side":"sell","symbol":"AAPL","status":"filled",
-                 "filled_at":"2026-01-01T15:00:00Z","filled_qty":"1","filled_avg_price":"99"}
+                 "filled_at":"2026-01-01T15:00:00Z","qty":"1","filled_qty":"1","filled_avg_price":"99"}
                 """));
         when(mockDatabase.closeReconciledLot(eq("alpaca"),eq(lot),any(),eq(99d))).thenReturn(true);
         assertTrue(invokeReconcile());

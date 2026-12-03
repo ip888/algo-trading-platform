@@ -174,6 +174,10 @@ final class ExitEvaluator {
                     }
                 }
             }
+            if (client.hasDurableSellSafety() && !orderIds.isEmpty()) {
+                // A crash after DELETE can precede creation of the tracked replacement SELL.
+                database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "broker cancellation before replacement exit");
+            }
             for (String orderId : orderIds) {
                 client.cancelOrder(orderId);
                 // A DELETE response and absence from an open-order listing are
@@ -1411,7 +1415,8 @@ final class ExitEvaluator {
                 boolean held = positions.stream().anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()));
                 var orders = client.getOpenOrders(symbol);
                 if (held || orders == null || !orders.isArray() || !orders.isEmpty()
-                        || (intent != null && !"CONSUMED".equals(intent.state()))) {
+                        || (intent != null && !"CONSUMED".equals(intent.state()))
+                        || !entryIntentIsTerminal(symbol)) {
                     unresolved = true;
                 } else {
                     database.resolveUrgentExit(brokerName, symbol);
@@ -1422,6 +1427,19 @@ final class ExitEvaluator {
             logger.error("{} Cannot verify unresolved urgent exits; new entries blocked", profilePrefix, unavailable);
             return true;
         }
+    }
+
+    private boolean entryIntentIsTerminal(String symbol) {
+        var intent = database.getBrokerEntryIntent(brokerName, symbol);
+        if (intent == null) return true;
+        var order = client.getOrderByClientOrderId(intent.clientOrderId());
+        if (order == null || !intent.clientOrderId().equals(order.path("client_order_id").asText())
+                || !symbol.equalsIgnoreCase(order.path("symbol").asText())
+                || !"buy".equalsIgnoreCase(order.path("side").asText())) return false;
+        if (isTerminalCancelWithoutFill(order)) return true;
+        double filled = order.path("filled_qty").asDouble(Double.NaN);
+        return "filled".equals(order.path("status").asText())
+                && Double.isFinite(filled) && filled > 0 && filled == intent.intendedQty();
     }
 
     /**
@@ -1494,7 +1512,7 @@ final class ExitEvaluator {
                 applyPostExitCooldown(symbol,exitPrice,exitPnl,profilePrefix,"URGENT_EXIT");
                 portfolio.setPosition(symbol,Optional.empty());
                 clearPositionTracking(symbol);
-                if (client.hasDurableSellSafety()) database.resolveUrgentExit(brokerName, symbol);
+                // The entry gate clears the journal only after flat, clean orders and intent evidence.
 
                 riskGate.urgentExitQueue().remove(key);
                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());

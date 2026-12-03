@@ -29,6 +29,8 @@ jobs:
         working-directory: trading-backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -54,6 +56,8 @@ jobs:
         working-directory: trading-backend/dashboard
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -77,10 +81,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Test operational scripts
         run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
       - name: Build the release image without broker credentials
-        run: docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t "trading-backend:$GITHUB_SHA" trading-backend
+        env:
+          TESTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: docker build --platform linux/amd64 --label org.opencontainers.image.revision="$TESTED_SHA" -t "trading-backend:$TESTED_SHA" trading-backend
       - name: Save the exact tested image for production release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save "trading-backend:$GITHUB_SHA" | gzip > "$RUNNER_TEMP/release-image.tar.gz"

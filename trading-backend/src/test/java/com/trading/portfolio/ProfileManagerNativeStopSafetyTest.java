@@ -102,6 +102,62 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         verify(mockClient, never()).cancelOrder(anyString());
     }
 
+    @Test void timedExitPreservesAnExistingOrNewlyObservedBracket() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        var bracket = MAPPER.readTree("""
+            [{"id":"working-stop","symbol":"SPY","side":"sell","type":"stop","qty":"2","filled_qty":"0",
+              "status":"new","stop_price":"99","order_class":"bracket"}]
+            """);
+        var empty = MAPPER.createArrayNode();
+        when(mockClient.getOpenOrders("SPY")).thenReturn(bracket, bracket, empty, bracket, empty, empty);
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2, 99.0));
+        assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2, 99.0));
+        assertTrue(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2, 99.0));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void limitOrderAloneCannotBeReportedAsTimedExitProtection() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree("""
+            [{"id":"tp","symbol":"SPY","side":"sell","type":"limit","qty":"2","limit_price":"105","status":"new"}]
+            """));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertThrows(IllegalStateException.class, () -> evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2, 99.0));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void timedExitReadFailureCannotCancelAWorkingOrder() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("SPY")).thenThrow(new IllegalStateException("unavailable"));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertThrows(IllegalStateException.class, () -> evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2, 99.0));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void deferredTimeDecayStillEvaluatesCatastrophicExit() throws Exception {
+        when(mockConfig.isTimeDecayExits()).thenReturn(true);
+        when(mockConfig.getFlatPositionThreshold()).thenReturn(3.0);
+        when(mockConfig.isCatastrophicLossExitEnabled()).thenReturn(true);
+        when(mockConfig.getCatastrophicLossPercent()).thenReturn(1.0);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 98)));
+        portfolio.setPosition("SPY", java.util.Optional.of(new com.trading.risk.TradePosition(
+            "SPY", 100, 2, 97, 104, java.time.Instant.now().minusSeconds(7200))));
+        var stop = MAPPER.readTree("""
+            [{"id":"stop","symbol":"SPY","side":"sell","type":"stop","qty":"2","filled_qty":"0",
+              "status":"new","stop_price":"97"}]
+            """);
+        var empty = MAPPER.createArrayNode();
+        when(mockClient.getOpenOrders("SPY")).thenReturn(stop, stop, empty, empty);
+        invokeRiskExits();
+        verify(mockConfig).isCatastrophicLossExitEnabled();
+        verify(mockClient).placeOrderDirect("SPY", 2, "sell", "market", "day", null);
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void fullPositionExitUsesLiveQuantityAndUnknownStateDoesNotFallBack() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",2,100,99)));

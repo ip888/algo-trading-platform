@@ -1,0 +1,78 @@
+package com.trading.portfolio;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.trading.api.ResilientBrokerClient;
+import com.trading.persistence.TradeDatabase;
+import com.trading.persistence.TradeDatabase.ReconciliationLot;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.nio.file.Path;
+import java.time.Instant;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class LinkedFlatExitTest {
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final ResilientBrokerClient broker = mock(ResilientBrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+    private final Instant opened = Instant.parse("2026-12-02T15:30:00Z");
+    private final Instant sold = opened.plusSeconds(60);
+    private final Instant observed = sold.plusSeconds(10);
+
+    private ReconciliationLot lot(String entry, String exit) {
+        return new ReconciliationLot(1, "SPY", opened, 100, 2, 0, entry, exit);
+    }
+
+    private ObjectNode sale() {
+        return mapper.createObjectNode().put("status","filled").put("symbol","SPY").put("side","sell")
+                .put("id","broker-sale").put("client_order_id","exit").put("filled_qty","2")
+                .put("filled_at",sold.toString()).put("filled_avg_price","99");
+    }
+
+    @Test void rejectsUnlinkedHistoricalSalesWithoutReadingSymbolHistory() {
+        assertTrue(FlatExitReconciliation.linkedFill(broker, lot(null,null), observed).isEmpty());
+        verifyNoInteractions(broker);
+    }
+
+    @Test void matchedIntentRequiresExactFillSizeTimestampAndIdentity() {
+        for (var invalid : java.util.List.of(sale().put("client_order_id","unrelated"),
+                sale().put("filled_qty","1"), sale().put("status","partially_filled"),
+                sale().put("filled_at",opened.minusSeconds(1).toString()), sale().put("filled_at",""),
+                sale().put("filled_avg_price","NaN"), sale().put("symbol","QQQ"))) {
+            when(broker.getOrderByClientOrderId("exit")).thenReturn(invalid);
+            assertTrue(FlatExitReconciliation.linkedFill(broker, lot(null,"exit"), observed).isEmpty());
+        }
+        when(broker.getOrderByClientOrderId("exit")).thenReturn(sale());
+        assertEquals(new FlatExitReconciliation.Fill(sold,99),
+                FlatExitReconciliation.linkedFill(broker,lot(null,"exit"),observed).orElseThrow());
+    }
+
+    @Test void linkedBracketRequiresTerminalUnfilledSibling() {
+        var parent = mapper.createObjectNode().put("id","parent").put("client_order_id","entry")
+                .put("side","buy").put("order_class","bracket").put("status","filled")
+                .put("symbol","SPY").put("filled_qty","2");
+        var legs = parent.putArray("legs");
+        legs.add(sale());
+        var sibling = legs.addObject().put("id","tp").put("symbol","SPY").put("side","sell")
+                .put("status","pending_cancel").put("filled_qty","0");
+        when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
+        when(broker.getOrderById("parent")).thenReturn(parent);
+        assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
+        sibling.put("status","canceled");
+        assertEquals(99,FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).orElseThrow().price());
+    }
+
+    @Test void exitIntentIsBoundToTheExactOpenLotAndBookingIsIdempotent(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            db.recordTradeWithContext("SPY","buy","MAIN","alpaca",opened,100,2,99,102,"UNKNOWN",10,50,"entry");
+            assertTrue(db.claimBrokerExitIntent("alpaca","SPY","exit",2));
+            var trade = db.openReconciliationLots("alpaca").getFirst();
+            assertEquals("entry",trade.entryClientId());
+            assertEquals("exit",trade.exitClientId());
+            assertTrue(db.closeReconciledLot("alpaca",trade,sold,99));
+            assertFalse(db.closeReconciledLot("alpaca",trade,sold,99));
+            db.recordTrade("SPY","buy","MAIN","alpaca",observed,99,2,98,101);
+            assertNull(db.openReconciliationLots("alpaca").getFirst().exitClientId());
+        }
+    }
+}

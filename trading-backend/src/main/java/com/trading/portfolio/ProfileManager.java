@@ -504,7 +504,7 @@ public class ProfileManager implements Runnable {
         cleanupExpiredCooldowns();
 
         // Reconcile internal portfolio state with Alpaca positions
-        reconcilePortfolioWithBroker(profilePrefix);
+        boolean reconciliationReady = reconcilePortfolioWithBroker(profilePrefix);
 
         try {
             exitEvaluator.reportOutstandingUrgentExits(profilePrefix);
@@ -667,6 +667,8 @@ public class ProfileManager implements Runnable {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
             return;
         }
+
+        if (!reconciliationReady) return; // Existing-position exits above stay reachable.
 
         // ========== EMERGENCY / PAUSE GUARD ==========
         // Risk exits above already ran. Skip all new entries if emergency or paused.
@@ -1601,7 +1603,7 @@ public class ProfileManager implements Runnable {
             takeProfit,
             regime != null ? regime.name() : "UNKNOWN",
             currentVix,
-            marketBreadthAnalyzer.getCurrentBreadth()
+            marketBreadthAnalyzer.getCurrentBreadth(), submittedClientOrderId
         );
         // Stamp entry_reason: strategy tag + VIX + regime so post-analysis can filter by conditions.
         // The `strategy` column carries only profile.strategyType() ("MACD") for every non-scalp
@@ -1658,7 +1660,7 @@ public class ProfileManager implements Runnable {
      * This prevents stale state from blocking new entries after external sells,
      * stop-loss fills, or other exit paths that may miss portfolio cleanup.
      */
-    private void reconcilePortfolioWithBroker(String profilePrefix) {
+    private boolean reconcilePortfolioWithBroker(String profilePrefix) {
         try {
             var brokerPositions = client.getPositions();
             var brokerSymbols = new java.util.HashSet<String>();
@@ -1666,6 +1668,24 @@ public class ProfileManager implements Runnable {
                 brokerSymbols.add(pos.symbol());
             }
 
+            boolean durable = client.hasDurableSellSafety();
+            var unresolved = new java.util.HashSet<String>();
+            if (durable) {
+                var lots = database.openReconciliationLots(brokerName);
+                for (var lot : lots) {
+                    if (brokerSymbols.contains(lot.symbol())) continue;
+                    unresolved.add(lot.symbol());
+                    var open = client.getOpenOrders(lot.symbol());
+                    if (open == null || !open.isArray() || !open.isEmpty()) continue;
+                    var fill = FlatExitReconciliation.linkedFill(client, lot, Instant.now());
+                    if (fill.isEmpty()) continue;
+                    var execution = fill.get();
+                    if (!database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())) continue;
+                    unresolved.remove(lot.symbol());
+                    double pnl = (execution.price() - lot.price()) * lot.quantity();
+                    exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");
+                }
+            }
             var internalSymbols = portfolio.getActiveStoredSymbols();
             int removed = 0;
             for (String symbol : internalSymbols) {
@@ -1679,7 +1699,16 @@ public class ProfileManager implements Runnable {
                     // Cancel any native stop/trailing-stop orders that survived the broker-side fill.
                     // Without this, a native stop placed by updateTrailingStop() can trigger on a flat
                     // account and create an accidental short position.
-                    exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
+                    if (durable) {
+                        if (unresolved.contains(symbol)) continue;
+                        var open = client.getOpenOrders(symbol);
+                        if (open == null || !open.isArray() || !open.isEmpty()) {
+                            unresolved.add(symbol);
+                            continue;
+                        }
+                    } else {
+                        exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
+                    }
                     portfolio.setPosition(symbol, Optional.empty());
                     exitEvaluator.clearPositionTracking(symbol);
                     removed++;
@@ -1704,6 +1733,7 @@ public class ProfileManager implements Runnable {
                 String[] parts = pendingKey.split(":", 2);
                 if (parts.length < 2 || !brokerName.equals(parts[0])) continue;
                 String symbol = parts[1];
+                if (unresolved.contains(symbol)) continue;
                 if (!brokerSymbols.contains(symbol)) {
                     riskGate.pendingExitOrders().remove(pendingKey);
                     clearedExits++;
@@ -1726,7 +1756,7 @@ public class ProfileManager implements Runnable {
             for (String key : new java.util.HashSet<>(riskGate.urgentExitQueue().keySet())) {
                 RiskGate.UrgentExit exit = riskGate.urgentExitQueue().get(key);
                 if (exit == null || !brokerName.equals(exit.broker())) continue;
-                if (!brokerSymbols.contains(exit.symbol())) {
+                if (!unresolved.contains(exit.symbol()) && !brokerSymbols.contains(exit.symbol())) {
                     riskGate.urgentExitQueue().remove(key);
                     logger.info("{} Urgent exit cleared: {} (position filled/gone from broker)",
                         profilePrefix, exit.symbol());
@@ -1738,7 +1768,7 @@ public class ProfileManager implements Runnable {
             // orphaned rows are closed with actual P&L (not CANCELLED with $0).
             // This fixes the "CANCELLED with pnl=0" problem caused by restarts or broker-side stops.
             try {
-                var orderHistory = client.getDelegate().getOrderHistory(null, 50);
+                var orderHistory = durable ? null : client.getDelegate().getOrderHistory(null, 50);
                 if (orderHistory != null && orderHistory.isArray()) {
                     // Needed to compute pnl (for the post-loss gates below) before closeTrade() marks
                     // the row CLOSED and its entry_price/quantity become historical.
@@ -1885,8 +1915,10 @@ public class ProfileManager implements Runnable {
             if (synced > 0) {
                 logger.info("{} riskGate.globalHeldSymbols() synced: {} symbol(s) registered as held", profilePrefix, synced);
             }
+            return unresolved.isEmpty();
         } catch (Exception e) {
-            logger.debug("{} Reconciliation check failed: {}", profilePrefix, e.getMessage());
+            logger.warn("{} Reconciliation incomplete; holding new entries", profilePrefix, e);
+            return !client.hasDurableSellSafety();
         }
     }
 

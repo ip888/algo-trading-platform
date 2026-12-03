@@ -34,10 +34,52 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         setUpCommon();
     }
 
-    private void invokeReconcile() throws Exception {
+    private boolean invokeReconcile() throws Exception {
         Method m = ProfileManager.class.getDeclaredMethod("reconcilePortfolioWithBroker", String.class);
         m.setAccessible(true);
-        m.invoke(profileManager, "[MAIN]");
+        return (boolean) m.invoke(profileManager, "[MAIN]");
+    }
+
+    @Test void durableFlatWithEmptyOrdersRequiresLinkedEvidenceAndNeverCancels() throws Exception {
+        setUpOrphan("AAPL", 100, 1);
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 1, 0, null, null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        assertFalse(invokeReconcile());
+        verify(mockClient, never()).cancelOrder(anyString());
+        verify(mockClient, never()).getDelegate();
+        verify(mockDatabase, never()).closeReconciledLot(anyString(),any(),any(),anyDouble());
+    }
+
+    @Test void survivingOrderOrUnreadableInventoryHoldsEntriesAndPreservesLot() throws Exception {
+        setUpOrphan("AAPL", 100, 1);
+        var lot = new TradeDatabase.ReconciliationLot(2, "AAPL", Instant.EPOCH, 100, 1, 0, null, "tracked");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(MAPPER.readTree("[{}]")).thenThrow(new IllegalStateException());
+        assertFalse(invokeReconcile());
+        assertFalse(invokeReconcile());
+        assertTrue(portfolio.getPosition("AAPL").isPresent());
+        verify(mockClient, never()).cancelOrder(anyString());
+        verify(mockClient, never()).getOrderByClientOrderId(anyString());
+    }
+
+    @Test void durableLinkedFillClearsTrackingAndAppliesPostLossGateOnce() throws Exception {
+        setUpOrphan("AAPL", 100, 1);
+        var lot = new TradeDatabase.ReconciliationLot(2, "AAPL", Instant.EPOCH, 100, 1, 0, null, "tracked");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockClient.getOrderByClientOrderId("tracked")).thenReturn(MAPPER.readTree("""
+                {"id":"broker","client_order_id":"tracked","side":"sell","symbol":"AAPL","status":"filled",
+                 "filled_at":"2026-01-01T15:00:00Z","filled_qty":"1","filled_avg_price":"99"}
+                """));
+        when(mockDatabase.closeReconciledLot(eq("alpaca"),eq(lot),any(),eq(99d))).thenReturn(true);
+        assertTrue(invokeReconcile());
+        verify(mockClient, never()).cancelOrder(anyString());
+        assertTrue(portfolio.getPosition("AAPL").isEmpty());
+        assertEquals(99.0, ((RiskGate)getField("riskGate")).lastExitPrices().get("AAPL"));
     }
 
     /** Broker no longer holds the symbol (stopped out); DB still has the OPEN row. */

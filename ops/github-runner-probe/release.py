@@ -198,14 +198,23 @@ def verify():
                 fail("Deployed image does not match the tested image digest")
             if machine.get("config", {}).get("restart", {}).get("policy") != "always":
                 fail("Always-on restart policy not applied")
+            # Bound the heartbeat observation using the start of the remote read.
+            sampled_after = time.monotonic()
             checked=execute(token,machine,source)
-            require_health(checked)
-            require_cycle_progress(checked,time.monotonic()-verifying_since)
+            require_health(checked, flat=True)
             if checked.get('admin_token_configured') is not True:
                 fail('Protected dashboard admin credential not active')
             if checked.get('maintenance_active') is not True:
                 fail('New process did not retain deployment maintenance')
-            consecutive += 1
+            # Count each completed heartbeat at most once, even if a healthy
+            # endpoint returns the same cycle throughout several polls.
+            try:
+                require_cycle_progress(checked, sampled_after - verifying_since)
+            except ReleaseGateError as error:
+                last_gate = str(error)
+            else:
+                consecutive += 1
+                verifying_since = time.monotonic()
             if consecutive >= 3:
                 finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
                 if finished.get('maintenance_released') is not True:
@@ -216,9 +225,11 @@ def verify():
         except ReleaseGateError as error:
             last_gate=str(error)
             consecutive = 0
+            verifying_since = time.monotonic()
         except RuntimeError:
             last_gate='Production verification request did not complete'
             consecutive = 0
+            verifying_since = time.monotonic()
         if attempt < 11:
             time.sleep(15)
     fail("Post-deployment verification did not obtain three consecutive healthy samples: "+last_gate)

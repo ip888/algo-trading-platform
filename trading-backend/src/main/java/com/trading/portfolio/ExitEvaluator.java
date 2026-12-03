@@ -1383,6 +1383,47 @@ final class ExitEvaluator {
         }
     }
 
+    private boolean journalChecked;
+
+    /** Restore operator visibility without selling a newly acquired position based on a stale symbol. */
+    void reportOutstandingUrgentExits(String profilePrefix) {
+        if (journalChecked || !profile.isMainProfile() || !client.hasDurableSellSafety()) return;
+        for (String symbol : database.unresolvedUrgentExits(brokerName)) {
+            String message = profilePrefix + " " + symbol
+                    + ": unresolved urgent exit from a prior process; reconcile broker position, orders and fills";
+            logger.error("{}", message);
+            TradingWebSocketHandler.broadcastActivity(message, "ERROR");
+        }
+        journalChecked = true;
+    }
+
+    /** Run after managing existing positions. Unreadable evidence must block fresh exposure. */
+    boolean urgentIncidentBlocksEntries(String profilePrefix) {
+        if (!client.hasDurableSellSafety()) return false;
+        try {
+            var incidents = database.unresolvedUrgentExits(brokerName);
+            if (incidents.isEmpty()) return false;
+            var positions = client.getPositions();
+            if (positions == null) throw new IllegalStateException("Broker positions unavailable");
+            boolean unresolved = false;
+            for (String symbol : incidents) {
+                var intent = database.getBrokerExitIntent(brokerName, symbol);
+                boolean held = positions.stream().anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()));
+                var orders = client.getOpenOrders(symbol);
+                if (held || orders == null || !orders.isArray() || !orders.isEmpty()
+                        || (intent != null && !"CONSUMED".equals(intent.state()))) {
+                    unresolved = true;
+                } else {
+                    database.resolveUrgentExit(brokerName, symbol);
+                }
+            }
+            return unresolved;
+        } catch (RuntimeException unavailable) {
+            logger.error("{} Cannot verify unresolved urgent exits; new entries blocked", profilePrefix, unavailable);
+            return true;
+        }
+    }
+
     /**
      * Retry protective exits that failed in a previous cycle (e.g., Alpaca API was down).
      * Called every cycle so failed exits are retried every ~10 seconds until they succeed.
@@ -1406,12 +1447,22 @@ final class ExitEvaluator {
                 profilePrefix, symbol, String.format("%.4f", exit.quantity()), exit.reason(), minsWaiting);
 
             try {
+                if (client.hasDurableSellSafety()) {
+                    database.rememberUrgentExit(brokerName, symbol, exit.firstFailedAt(), exit.reason());
+                }
                 // Check if position still exists — native stop may have already filled it.
                 // Always use the LIVE qty from broker, not the stale internal qty, to avoid
                 // "insufficient qty available" errors when position was partially filled externally.
                 var positions = client.getPositions();
                 var livePos = positions.stream().filter(p -> p.symbol().equals(symbol)).findFirst();
                 if (livePos.isEmpty()) {
+                    if (client.hasDurableSellSafety()) {
+                        var orders = client.getOpenOrders(symbol);
+                        if (orders == null || !orders.isArray() || !orders.isEmpty()) {
+                            throw new IllegalStateException("Flat verification incomplete; inspect open orders");
+                        }
+                        // Entry gate also requires resolved durable SELL evidence before clearing the incident.
+                    }
                     riskGate.urgentExitQueue().remove(key);
                     logger.info("{} Urgent exit cleared: {} position no longer on broker", profilePrefix, symbol);
                     continue;
@@ -1422,7 +1473,17 @@ final class ExitEvaluator {
                         profilePrefix, symbol, String.format("%.4f", exit.quantity()), String.format("%.4f", liveQty));
                 }
 
-                if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) {
+                if (client.hasDurableSellSafety()) {
+                    var orders = client.getOpenOrders(symbol);
+                    if (orders == null || !orders.isArray()) {
+                        throw new IllegalStateException("Broker order inventory unavailable; reconcile urgent exit");
+                    }
+                    if (!orders.isEmpty()) {
+                        throw new IllegalStateException("Urgent exit remains outstanding; existing broker orders retained. "
+                                + "Verify protection and reconcile the requested exit");
+                    }
+                    // An empty inventory permits tracked execution or exact-ID reconciliation only.
+                } else if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) {
                     continue;
                 }
                 client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
@@ -1433,6 +1494,7 @@ final class ExitEvaluator {
                 applyPostExitCooldown(symbol,exitPrice,exitPnl,profilePrefix,"URGENT_EXIT");
                 portfolio.setPosition(symbol,Optional.empty());
                 clearPositionTracking(symbol);
+                if (client.hasDurableSellSafety()) database.resolveUrgentExit(brokerName, symbol);
 
                 riskGate.urgentExitQueue().remove(key);
                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
@@ -1446,10 +1508,10 @@ final class ExitEvaluator {
 
             } catch (PDTRejectedException e) {
                 riskGate.setStaticPdtBlockedUntil(System.currentTimeMillis() + millisUntilMarketClose());
-                logger.warn("{} PDT rejected urgent exit for {} — blocking until market close. Positions protected by native GTC stops.",
+                logger.warn("{} PDT rejected urgent exit for {} — blocking until market close. Verify broker-side protection.",
                     profilePrefix, symbol);
                 TradingWebSocketHandler.broadcastActivity(
-                    String.format("[%s] ⛔ PDT LIMIT: Urgent exit for %s blocked — native stops protecting positions until tomorrow.",
+                    String.format("[%s] ⛔ PDT LIMIT: Urgent exit for %s blocked — verify broker position and active stop.",
                         profile.name(), symbol), "ERROR");
                 break;
             } catch (Exception e) {

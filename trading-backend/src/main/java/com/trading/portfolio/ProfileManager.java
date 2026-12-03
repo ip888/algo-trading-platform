@@ -506,6 +506,12 @@ public class ProfileManager implements Runnable {
         // Reconcile internal portfolio state with Alpaca positions
         reconcilePortfolioWithBroker(profilePrefix);
 
+        try {
+            exitEvaluator.reportOutstandingUrgentExits(profilePrefix);
+        } catch (RuntimeException e) {
+            logger.error("{} Cannot recover urgent exit incidents; verify broker protection", profilePrefix, e);
+        }
+
         // Retry any protective exits that failed in a previous cycle (e.g., API down).
         // Only drain during market hours — pre-market market orders get rejected by Alpaca
         // (extended_hours=false), which throws an exception and keeps the symbol in the queue,
@@ -656,6 +662,11 @@ public class ProfileManager implements Runnable {
             String.format("%.2f", equity));
         
         checkExistingPositionExits(profilePrefix);
+
+        if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
+            logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
+            return;
+        }
 
         // ========== EMERGENCY / PAUSE GUARD ==========
         // Risk exits above already ran. Skip all new entries if emergency or paused.

@@ -37,6 +37,26 @@ class FinalBuyAdmissionTest extends ProfileManagerTestBase {
         }
     }
 
+    @Test void urgentIncidentDuringSizingBlocksEntryRegardlessOfBreakerSetting(@TempDir Path dir) throws Exception {
+        setUpCommon();
+        var breaker = new CircuitBreakerState(1, 0.03);
+        breaker.rolloverIfNewDay(1000);
+        ((RiskGate) getField("riskGate")).circuitBreakers().put("alpaca", breaker);
+        var path = dir.resolve("incident.db").toString();
+        try (var entryDb = new TradeDatabase(path); var siblingDb = new TradeDatabase(path)) {
+            setField("database", entryDb);
+            setField("sessionRiskAccountId", "account-a");
+            assertTrue(entryDb.unresolvedUrgentExits("alpaca").isEmpty());
+            siblingDb.rememberUrgentExit("ALPACA", "QQQ", 123, "unknown exit state");
+            for (boolean enabled : new boolean[]{true, false}) {
+                when(mockConfig.isCircuitBreakerEnabled()).thenReturn(enabled);
+                assertFalse(profileManager.claimFinalBuyIntent("SPY", "refused-buy", 1, 90, 110));
+                assertNull(entryDb.getBrokerEntryIntent("alpaca", "SPY"));
+            }
+            assertTrue(entryDb.claimBrokerEntryIntent("other-broker", "SPY", "unaffected"));
+        }
+    }
+
     @Test void missingEnabledBreakerOrAccountCannotClaimIntent() throws Exception {
         setUpCommon();
         when(mockConfig.isCircuitBreakerEnabled()).thenReturn(true);

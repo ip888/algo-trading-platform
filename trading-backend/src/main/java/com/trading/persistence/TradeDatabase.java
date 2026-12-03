@@ -1461,9 +1461,10 @@ public class TradeDatabase implements AutoCloseable {
             INSERT OR IGNORE INTO broker_entry_intents(
                 broker, symbol, client_order_id, state, intended_qty, intended_stop, intended_take_profit)
             SELECT ?, ?, ?, 'SUBMITTING', ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM urgent_exit_incidents WHERE broker = ? COLLATE NOCASE)
             """;
         if (session != null) insert += """
-            WHERE NOT EXISTS (SELECT 1 FROM session_risk_trips
+            AND NOT EXISTS (SELECT 1 FROM session_risk_trips
                               WHERE broker = ? AND account_id = ? AND trading_date = ?)
             """;
         long stamp = lock.writeLock();
@@ -1474,10 +1475,11 @@ public class TradeDatabase implements AutoCloseable {
             ps.setDouble(4, quantity);
             ps.setDouble(5, stopLoss);
             ps.setDouble(6, takeProfit);
+            ps.setString(7, broker);
             if (session != null) {
-                ps.setString(7, session.broker());
-                ps.setString(8, session.accountId());
-                ps.setString(9, session.tradingDate().toString());
+                ps.setString(8, session.broker());
+                ps.setString(9, session.accountId());
+                ps.setString(10, session.tradingDate().toString());
             }
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {

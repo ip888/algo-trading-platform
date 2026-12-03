@@ -1388,18 +1388,40 @@ public class TradeDatabase implements AutoCloseable {
 
     public boolean claimBrokerEntryIntent(String broker, String symbol, String clientOrderId,
                                           double quantity, double stopLoss, double takeProfit) {
-        long stamp = lock.writeLock();
-        try (var ps = connection.prepareStatement("""
+        return insertEntryIntent(broker, symbol, clientOrderId, quantity, stopLoss, takeProfit, null);
+    }
+
+    /** Serialize a durable BUY admission against another profile committing a session trip. */
+    public boolean claimEntryIntentUnlessTripped(String broker, String accountId, java.time.LocalDate date,
+            String symbol, String clientOrderId, double quantity, double stopLoss, double takeProfit) {
+        var session = new SessionTripStore.Session(broker.toLowerCase(java.util.Locale.ROOT), accountId, date);
+        return insertEntryIntent(broker, symbol, clientOrderId, quantity, stopLoss, takeProfit, session);
+    }
+
+    private boolean insertEntryIntent(String broker, String symbol, String clientOrderId, double quantity,
+            double stopLoss, double takeProfit, SessionTripStore.Session session) {
+        String insert = """
             INSERT OR IGNORE INTO broker_entry_intents(
                 broker, symbol, client_order_id, state, intended_qty, intended_stop, intended_take_profit)
-            VALUES (?, ?, ?, 'SUBMITTING', ?, ?, ?)
-            """)) {
+            SELECT ?, ?, ?, 'SUBMITTING', ?, ?, ?
+            """;
+        if (session != null) insert += """
+            WHERE NOT EXISTS (SELECT 1 FROM session_risk_trips
+                              WHERE broker = ? AND account_id = ? AND trading_date = ?)
+            """;
+        long stamp = lock.writeLock();
+        try (var ps = connection.prepareStatement(insert)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, clientOrderId);
             ps.setDouble(4, quantity);
             ps.setDouble(5, stopLoss);
             ps.setDouble(6, takeProfit);
+            if (session != null) {
+                ps.setString(7, session.broker());
+                ps.setString(8, session.accountId());
+                ps.setString(9, session.tradingDate().toString());
+            }
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist broker entry intent; no order may be sent", e);

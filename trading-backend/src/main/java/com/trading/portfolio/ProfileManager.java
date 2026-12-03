@@ -142,6 +142,7 @@ public class ProfileManager implements Runnable {
     // Current market state (updated each cycle, used by profit target checks)
     private volatile double latestVix = 15.0;
     private volatile MarketRegime latestRegime = MarketRegime.RANGE_BOUND;
+    private String sessionRiskAccountId;
     private volatile double latestEquity = 0.0;
 
     // Hard cap: at most 1 open DB entry per symbol per broker.
@@ -596,6 +597,7 @@ public class ProfileManager implements Runnable {
             checkExistingPositionExits(profilePrefix);
         });
         var account = funds.account();
+        sessionRiskAccountId = account.path("id").textValue();
         var accountEquity = funds.equity();
         var buyingPower = funds.buyingPower();
 
@@ -667,11 +669,14 @@ public class ProfileManager implements Runnable {
         // Auto-resets at NY day rollover. Skips new entries until the next session.
         if (config.isCircuitBreakerEnabled()) {
             CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
-            if (cb != null) {
+            if (cb == null) {
+                logger.error("{} Circuit breaker unavailable; skipping entries", profilePrefix);
+                return;
+            } else {
                 cb.rolloverIfNewDay(accountEquity);
                 if ("alpaca".equalsIgnoreCase(brokerName)) {
                     try {
-                        cb.syncSessionTrip(database, brokerName, account.path("id").textValue());
+                        cb.syncSessionTrip(database, brokerName, sessionRiskAccountId);
                     } catch (RuntimeException failure) {
                         logger.error("{} Session trip recovery unavailable; skipping entries", profilePrefix, failure);
                         return;
@@ -1329,6 +1334,21 @@ public class ProfileManager implements Runnable {
         return Double.isFinite(sizedQuantity) && sizedQuantity > 0.0 ? Math.floor(sizedQuantity) : 0.0;
     }
 
+    boolean claimFinalBuyIntent(String symbol, String orderId, double quantity, double stop, double target) {
+        if (config.isCircuitBreakerEnabled()) {
+            var breaker = riskGate.circuitBreakers().get(brokerName);
+            if (breaker == null || breaker.shouldHaltEntries()) return false;
+            var session = breaker.sessionStartedAt();
+            if (!session.toLocalDate().equals(java.time.LocalDate.now(session.getZone()))) return false;
+            if ("alpaca".equalsIgnoreCase(brokerName)) {
+                if (sessionRiskAccountId == null || sessionRiskAccountId.isBlank()) return false;
+                return database.claimEntryIntentUnlessTripped(brokerName, sessionRiskAccountId,
+                    session.toLocalDate(), symbol, orderId, quantity, stop, target);
+            }
+        }
+        return database.claimBrokerEntryIntent(brokerName, symbol, orderId, quantity, stop, target);
+    }
+
     private void handleBuy(String symbol, double currentPrice, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
@@ -1460,13 +1480,12 @@ public class ProfileManager implements Runnable {
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
-            submittedClientOrderId = clientOrderId;
-            if (!database.claimBrokerEntryIntent(brokerName, symbol, clientOrderId,
-                    positionSize, stopLoss, takeProfit)) {
-                logger.error("{} {}: unresolved broker entry intent exists; refusing additional BUY",
+            if (!claimFinalBuyIntent(symbol, clientOrderId, positionSize, stopLoss, takeProfit)) {
+                logger.warn("{} {}: final risk or durable intent gate refused BUY",
                     profilePrefix, symbol);
                 return;
             }
+            submittedClientOrderId = clientOrderId;
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
 

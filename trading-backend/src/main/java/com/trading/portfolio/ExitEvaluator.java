@@ -169,6 +169,15 @@ final class ExitEvaluator {
         }
     }
 
+    private void requireFlatEodOrderBook() {
+        if (client.hasDurableSellSafety()) {
+            var orders = client.getOpenOrders(null);
+            if (orders == null || !orders.isArray() || !orders.isEmpty()) {
+                throw new IllegalStateException("End-of-day order book is pending or unknown");
+            }
+        }
+    }
+
     void requireUrgentExitReady(String prefix, String symbol, double quantity) {
         if (!client.hasDurableSellSafety()) {
             cancelExistingOrders(prefix, symbol);
@@ -181,6 +190,9 @@ final class ExitEvaluator {
         if (urgentQuantity != null) {
             database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "urgent full exit requested");
         }
+        if (database.hasPendingExitAmendment(brokerName, symbol)) {
+            throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
+        }
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
         var positions = client.getPositions();
@@ -192,6 +204,12 @@ final class ExitEvaluator {
         if (!orders.isEmpty()) {
             if (strategyStop != null && PositionProtectionAuditor.hasMatchingStopMarket(orders, symbol, quantity, strategyStop)) {
                 logger.warn("{} {} awaiting execution of working broker stop", prefix, symbol);
+                return false;
+            }
+            if (urgentQuantity != null) {
+                ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders);
+                TradingWebSocketHandler.broadcastActivity(prefix + " " + symbol
+                        + " urgent limit amendment acknowledged; awaiting broker fill", "WARN");
                 return false;
             }
             throw new IllegalStateException("Working broker orders retained; exit requires reconciliation for " + symbol);
@@ -208,6 +226,9 @@ final class ExitEvaluator {
         if (!client.hasDurableSellSafety()) {
             cancelExistingOrders(profilePrefix, symbol);
             return true;
+        }
+        if (database.hasPendingExitAmendment(brokerName, symbol)) {
+            throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
         }
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
@@ -1421,6 +1442,7 @@ final class ExitEvaluator {
                 var orders = client.getOpenOrders(symbol);
                 if (held || orders == null || !orders.isArray() || !orders.isEmpty()
                         || (intent != null && !"CONSUMED".equals(intent.state()))
+                        || database.hasPendingExitAmendment(brokerName, symbol)
                         || !entryIntentIsTerminal(symbol)) {
                     unresolved = true;
                 } else if (!database.resolveUrgentExit(incident)) {
@@ -1643,6 +1665,7 @@ final class ExitEvaluator {
             var positions = client.getPositions();
 
             if (positions.isEmpty()) {
+                requireFlatEodOrderBook();
                 eodExitExecutedDate = today;
                 logger.info("{} No positions to close for EOD", profilePrefix);
                 return;
@@ -1711,6 +1734,7 @@ final class ExitEvaluator {
             // until market closes at 16:00 (30-minute retry window).
             var remaining = client.getPositions();
             if (remaining.isEmpty()) {
+                requireFlatEodOrderBook();
                 eodExitExecutedDate = today;
                 logger.warn("{} ✅ END OF DAY EXIT COMPLETE - All positions closed", profilePrefix);
                 // Write daily summary to DB and send push notification (async, non-blocking).

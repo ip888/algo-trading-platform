@@ -665,6 +665,13 @@ public class ProfileManager implements Runnable {
         
         checkExistingPositionExits(profilePrefix);
 
+        // ========== END OF DAY EXIT (3:30 PM) ==========
+        // Close all positions before market close to avoid overnight risk
+        // Only during market hours — sell orders can't fill pre-market
+        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
+            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
+        }
+
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
             return;
@@ -760,13 +767,6 @@ public class ProfileManager implements Runnable {
         // Only during market hours — sell orders can't fill pre-market
         if (marketHoursFilter.isMarketOpen()) {
             exitEvaluator.cleanupExcessPositions(profilePrefix);
-        }
-
-        // ========== END OF DAY EXIT (3:30 PM) ==========
-        // Close all positions before market close to avoid overnight risk
-        // Only during market hours — sell orders can't fill pre-market
-        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
         }
 
         // Check market hours

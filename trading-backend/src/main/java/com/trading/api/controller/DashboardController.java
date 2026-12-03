@@ -234,41 +234,24 @@ public final class DashboardController {
                 return;
             }
 
-            // Never assume DELETE is final. A stop may fill while cancellation
-            // is pending; only a second clean broker snapshot permits a new SELL.
-            var openOrders = alpacaClient.getOpenOrders(symbol);
-            if (openOrders == null || !openOrders.isArray()) {
-                throw new IllegalStateException("Broker order state unavailable");
-            }
-            for (var order : openOrders) {
-                String id = order.path("id").asText("");
-                if (id.isBlank()) throw new IllegalStateException("Open order missing broker ID");
-                alpacaClient.cancelOrder(id);
-                // A successful DELETE is merely a cancellation request. A stop
-                // might have filled while the cancellation was in flight.
-                var canceled = alpacaClient.getOrderById(id);
-                if (!com.trading.api.ResilientBrokerClient.isConfirmedNoFillCancellation(canceled)) {
-                    ctx.status(409).json(Map.of("error",
-                        "Order " + id + " not confirmed canceled without fill; no replacement SELL"));
-                    return;
-                }
-            }
-            var remainingOrders = alpacaClient.getOpenOrders(symbol);
-            if (remainingOrders == null || !remainingOrders.isArray() || !remainingOrders.isEmpty()) {
-                ctx.status(409).json(Map.of("error", "Cancellation still pending at Alpaca; no SELL sent"));
+            if (!alpacaClient.hasDurableSellSafety()) {
+                ctx.status(503).json(Map.of("error", "Durable broker execution gateway unavailable"));
                 return;
             }
-            // Checked again after cancellation to avoid selling an already closed
-            // position. The durable gateway also verifies broker quantity.
-            var current = alpacaClient.getPositions().stream()
-                .filter(p -> p.symbol().equalsIgnoreCase(symbol))
-                .findFirst();
-            if (current.isEmpty() || current.get().quantity() <= 0) {
-                ctx.status(409).json(Map.of("error", "Broker position changed during cancellation; resync required"));
+            var open = alpacaClient.getOpenOrders(pos.symbol());
+            if (open == null || !open.isArray() || !open.isEmpty()) {
+                ctx.status(409).json(Map.of("error", "Manual exit deferred; existing broker orders require reconciliation"));
+                return;
+            }
+            var current = alpacaClient.getPositions().stream().filter(p -> p.symbol().equals(pos.symbol())).findFirst();
+            var after = alpacaClient.getOpenOrders(pos.symbol());
+            if (current.isEmpty() || !Double.isFinite(pos.quantity()) || current.get().quantity() != pos.quantity()
+                    || after == null || !after.isArray() || !after.isEmpty()) {
+                ctx.status(409).json(Map.of("error", "Broker position or order book changed; resync required"));
                 return;
             }
             // placeOrder succeeds only once the tracked sell has a confirmed full fill.
-            alpacaClient.placeOrder(symbol, current.get().quantity(), "sell", "market", "day", null);
+            alpacaClient.placeOrder(pos.symbol(), current.get().quantity(), "sell", "market", "day", null);
             // The normal reconciliation process writes the actual broker exit
             // price and timestamp to the DB; do not fabricate P&L from a quote.
             ctx.json(Map.of("success", true, "status", "broker_fill_confirmed",
@@ -904,7 +887,8 @@ public final class DashboardController {
         com.trading.bot.TradingBot.sendCriticalAlert(
             "Trading bot: EMERGENCY STOP triggered",
             "Manual panic button triggered. Reason: " + reason + "\n\n"
-                + "All orders cancelled and all positions flattened. Review via "
+                + (Boolean.TRUE.equals(result.get("success")) ? "Broker confirmed a flat account. " : "Flattening is unconfirmed. ")
+                + "Review via "
                 + "/api/emergency/status; reset with POST /api/emergency/reset once reviewed.");
 
         ctx.json(result);

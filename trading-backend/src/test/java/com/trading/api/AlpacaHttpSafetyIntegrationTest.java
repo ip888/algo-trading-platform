@@ -73,6 +73,16 @@ class AlpacaHttpSafetyIntegrationTest {
     }
 
     @Test
+    void linkedExitPatchPreservesQuantityAndStopAndUsesPersistedClientIdentity() throws Exception {
+        httpBody = "{\"id\":\"next-id\",\"replaces\":\"previous-id\"}";
+        var result = client.amendExitLimit("previous-id", "client_exit", new java.math.BigDecimal("101.25"));
+        assertEquals("PATCH /v2/orders/previous-id", method.get());
+        assertEquals(mapper.readTree("{\"limit_price\":\"101.25\",\"client_order_id\":\"client_exit\"}"),
+            mapper.readTree(body.get()));
+        assertEquals("next-id", result.path("id").textValue());
+    }
+
+    @Test
     void patchReplacementUsesPatchVerb() {
         client.replaceOrder("abc123", 2.0, null, 490.0);
         assertEquals("PATCH /v2/orders/abc123", method.get());

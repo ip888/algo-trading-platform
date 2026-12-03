@@ -247,10 +247,13 @@ public final class AlpacaClient implements BrokerClient {
         try {
             var url = config.baseUrl() + "/v2/account/activities/" + activityType + "?direction=desc&page_size=" + limit;
             var response = sendRequest(url, "GET");
-            return objectMapper.readTree(response);
+            var activities = objectMapper.readTree(response);
+            if (activities == null || !activities.isArray()) {
+                throw new IllegalArgumentException("Expected an array of broker activities");
+            }
+            return activities;
         } catch (Exception e) {
-            logger.error("Failed to get account activities", e);
-            return objectMapper.createArrayNode();
+            throw new IllegalStateException("Broker account activities unavailable", e);
         }
     }
 

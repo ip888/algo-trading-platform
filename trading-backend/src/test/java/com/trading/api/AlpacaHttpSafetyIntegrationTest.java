@@ -80,6 +80,20 @@ class AlpacaHttpSafetyIntegrationTest {
     }
 
     @Test
+    void activityHistoryDistinguishesNoFillsFromUnavailableBrokerData() {
+        httpBody = "[]";
+        assertTrue(client.getAccountActivities("FILL", 50).isEmpty());
+        assertEquals("GET /v2/account/activities/FILL", method.get());
+        for (String unavailable : new String[]{"", "null", "{}", "not-json"}) {
+            httpBody = unavailable;
+            assertThrows(IllegalStateException.class, () -> client.getAccountActivities("FILL", 50));
+        }
+        httpStatus = 503;
+        httpBody = "[]";
+        assertThrows(IllegalStateException.class, () -> client.getAccountActivities("FILL", 50));
+    }
+
+    @Test
     void openOrderServerErrorIsNotAnEmptyBook() {
         httpStatus = 500;
         httpBody = "{\"message\":\"temporary outage\"}";

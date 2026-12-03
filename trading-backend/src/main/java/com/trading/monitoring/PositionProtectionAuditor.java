@@ -204,13 +204,16 @@ public final class PositionProtectionAuditor {
             // order fills. ACCEPTED may not yet be a working stop either.
             if (!("new".equals(status) || "partially_filled".equals(status))) continue;
             String type = order.path("type").asText("");
-            if (exactStopMarket && (!"stop".equals(type) || order.path("id").asText("").isBlank())) continue;
+            if (exactStopMarket && (!"stop".equals(type) || !order.path("id").isTextual()
+                    || order.path("id").textValue().isBlank())) continue;
             boolean correctType = stop
                 ? ("stop".equals(type) || "stop_limit".equals(type) || "trailing_stop".equals(type))
                 : "limit".equals(type);
             if (!correctType) continue;
             if (minimumStopPrice > 0) {
-                double price = order.path("stop_price").asDouble(Double.NaN);
+                var stopValue = order.path("stop_price");
+                if (!stopValue.isTextual() && !stopValue.isNumber()) continue;
+                double price = stopValue.asDouble(Double.NaN);
                 if ("trailing_stop".equals(type) || !Double.isFinite(price) || price < minimumStopPrice) continue;
             }
             try {

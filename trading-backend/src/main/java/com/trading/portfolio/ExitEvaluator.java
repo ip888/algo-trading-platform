@@ -196,7 +196,7 @@ final class ExitEvaluator {
     }
 
     /** A planned capital-release exit must not tear down a working order group. */
-    boolean prepareTimeDecayExit(String profilePrefix, String symbol, double expectedQuantity) {
+    boolean prepareTimeDecayExit(String profilePrefix, String symbol, double expectedQuantity, double requiredStop) {
         if (!client.hasDurableSellSafety()) {
             cancelExistingOrders(profilePrefix, symbol);
             return true;
@@ -211,7 +211,7 @@ final class ExitEvaluator {
         var after = client.getOpenOrders(symbol);
         if (after == null || !after.isArray()) throw new IllegalStateException("Unknown broker order state");
         if (orders.isEmpty() && after.isEmpty()) return true;
-        if (!PositionProtectionAuditor.hasMatchingStopMarket(after, symbol, liveQuantity, Double.MIN_VALUE)) {
+        if (!PositionProtectionAuditor.hasMatchingStopMarket(after, symbol, liveQuantity, requiredStop)) {
             throw new IllegalStateException("Timed exit unresolved: broker stop-market coverage unavailable");
         }
         String message = String.format("[%s] %s time-decay exit deferred to preserve the working broker stop; "
@@ -753,7 +753,7 @@ final class ExitEvaluator {
                         String tdReason = timeDecayExitManager.getExitReason(position, currentPrice);
                         logger.info("{} ⏰ TIME-DECAY EXIT: {} — {}", profilePrefix, symbol, tdReason);
                         try {
-                            if (prepareTimeDecayExit(profilePrefix, symbol, qty)) {
+                            if (prepareTimeDecayExit(profilePrefix, symbol, qty, position.stopLoss())) {
                                 client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
                                 currentPrice = filledExitPrice(symbol, currentPrice);
                                 double tdPnl = (currentPrice - entryPrice) * qty;

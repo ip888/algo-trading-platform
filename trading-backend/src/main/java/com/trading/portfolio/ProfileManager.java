@@ -1,5 +1,7 @@
 package com.trading.portfolio;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.function.Supplier;
 import com.trading.ai.AnomalyDetector;
 import com.trading.ai.RiskPredictor;
 import com.trading.ai.SentimentAnalyzer;
@@ -589,9 +591,13 @@ public class ProfileManager implements Runnable {
         }
         
         // Get account equity (cash + position values) for accurate P&L calculation
-        var account = client.getAccount();
-        var accountEquity = account.get("equity").asDouble();
-        var buyingPower = account.get("buying_power").asDouble();
+        var funds = readCycleFunds(client::getAccount, () -> {
+            this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
+            checkExistingPositionExits(profilePrefix);
+        });
+        var account = funds.account();
+        var accountEquity = funds.equity();
+        var buyingPower = funds.buyingPower();
 
         // Sync PDT day trade count from Alpaca server to prevent local DB divergence.
         // Only do this for Alpaca — other brokers don't report daytrade_count and must
@@ -639,21 +645,7 @@ public class ProfileManager implements Runnable {
             String.format("%.2f", buyingPower), 
             String.format("%.2f", equity));
         
-        // ========== CHECK ALL ALPACA POSITIONS FOR RISK EXITS ==========
-        // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
-        // even when the portfolio-level stop loss has been triggered
-        // Only run during market hours — orders with extended_hours=false can't fill pre-market
-        if (marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
-
-            // ========== CHECK ALL POSITIONS FOR PROFIT TARGETS ==========
-            // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
-            // This ensures positions from previous regimes are still monitored for exits
-            // Runs before portfolio halt to guarantee protective exits always execute
-            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
-        } else {
-            logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
-        }
+        checkExistingPositionExits(profilePrefix);
 
         // ========== EMERGENCY / PAUSE GUARD ==========
         // Risk exits above already ran. Skip all new entries if emergency or paused.
@@ -889,6 +881,47 @@ public class ProfileManager implements Runnable {
         broadcastProfitTargetsData();
     }
     
+    record CycleFunds(JsonNode account, double equity, double buyingPower) {}
+
+    static CycleFunds readCycleFunds(Supplier<JsonNode> accountReader, Runnable exitsOnFailure) {
+        try {
+            var account = accountReader.get();
+            double equity = accountAmount(account, "equity");
+            double buyingPower = accountAmount(account, "buying_power");
+            if (!Double.isFinite(equity) || equity <= 0 || !Double.isFinite(buyingPower)) {
+                throw new IllegalStateException("Broker account funds unavailable for this cycle");
+            }
+            return new CycleFunds(account, equity, buyingPower);
+        } catch (RuntimeException unavailable) {
+            exitsOnFailure.run();
+            throw unavailable; // Abort the entry path and preserve the failed-cycle heartbeat semantics.
+        }
+    }
+
+    private static double accountAmount(JsonNode account, String field) {
+        var value = account == null ? null : account.get(field);
+        return value != null && (value.isNumber() || value.isTextual())
+            ? value.asDouble(Double.NaN) : Double.NaN;
+    }
+
+    private void checkExistingPositionExits(String profilePrefix) {
+        // ========== CHECK ALL ALPACA POSITIONS FOR RISK EXITS ==========
+        // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
+        // even when the portfolio-level stop loss has been triggered
+        // Only run during market hours — orders with extended_hours=false can't fill pre-market
+        if (marketHoursFilter.isMarketOpen()) {
+            exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
+
+            // ========== CHECK ALL POSITIONS FOR PROFIT TARGETS ==========
+            // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
+            // This ensures positions from previous regimes are still monitored for exits
+            // Runs before portfolio halt to guarantee protective exits always execute
+            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+        } else {
+            logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
+        }
+    }
+
     private void broadcastMarketAnalysis() {
         try {
             var analysis = marketAnalyzer.analyze(portfolio.getSymbols());

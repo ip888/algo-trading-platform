@@ -123,6 +123,7 @@ def prepare():
     token, machines = credentials()
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
+    require_health(execute(token, machine, source), flat=True)
     deployment_id=sha+'-'+secrets.token_hex(8)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
@@ -132,7 +133,7 @@ def prepare():
     maintenance_id=drained.get('maintenance_id','')
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
-    # Re-read broker state only AFTER all old entry cycles drained.
+    # An entry could fill between the initial read and the end of the drain.
     require_health(execute(token, machine, source), flat=True)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path

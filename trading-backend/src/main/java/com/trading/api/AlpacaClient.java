@@ -16,6 +16,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
@@ -109,6 +110,12 @@ public final class AlpacaClient implements BrokerClient {
 
     public JsonNode getClock() throws Exception {
         var response = sendRequest(config.baseUrl() + "/v2/clock", "GET");
+        return objectMapper.readTree(response);
+    }
+
+    @Override
+    public JsonNode getMarketCalendar(LocalDate date) throws Exception {
+        var response = sendRequest(config.baseUrl() + "/v2/calendar?start=" + date + "&end=" + date, "GET");
         return objectMapper.readTree(response);
     }
 

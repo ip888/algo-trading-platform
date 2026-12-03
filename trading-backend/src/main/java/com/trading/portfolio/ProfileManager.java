@@ -153,6 +153,29 @@ public class ProfileManager implements Runnable {
 
     private volatile boolean running = true;
     private final String brokerName;
+    // Owned by the profile thread. One aggregate DB update per cycle, never one per symbol.
+    private int evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors;
+
+    private void observeLatestBar(java.util.Optional<com.trading.api.model.Bar> bar) {
+        if (bar.isEmpty()) {
+            missingBars++;
+            return;
+        }
+        Instant timestamp = bar.get().timestamp();
+        Instant now = Instant.now();
+        if (timestamp == null || timestamp.isAfter(now) || timestamp.isBefore(now.minusSeconds(300))) {
+            staleBars++;
+        }
+    }
+
+    private void recordCycle(boolean completed) {
+        try {
+            database.recordEvaluationCycle(brokerName, profile.name(), Instant.now(), completed,
+                    evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors);
+        } catch (RuntimeException failure) {
+            logger.warn("[{}] Could not persist cycle telemetry", profile.name(), failure);
+        }
+    }
 
     // Bearish regime persistence: tracks when STRONG_BEAR/WEAK_BEAR was first confirmed
     // during market hours. Inverse ETF entries are blocked until the regime has been bearish
@@ -443,7 +466,14 @@ public class ProfileManager implements Runnable {
         
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
-                runTradingCycle();
+                evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
+                boolean completed = false;
+                try {
+                    runTradingCycle();
+                    completed = true;
+                } finally {
+                    recordCycle(completed);
+                }
                 // Send heartbeat to safety system
                 com.trading.bot.TradingBot.beat("Profile-" + profile.name());
                 Thread.sleep(sleepDuration);
@@ -767,9 +797,11 @@ public class ProfileManager implements Runnable {
             try {
                 tradeSymbol(symbol, targetSymbols, equity, buyingPower, regime, currentVix, profilePrefix);
             } catch (PDTRejectedException e) {
+                symbolErrors++;
                 riskGate.setStaticPdtBlockedUntil(System.currentTimeMillis() + exitEvaluator.millisUntilMarketClose());
                 logger.warn("{} PDT rejected for {} — blocking sell attempts until market close", profilePrefix, symbol);
             } catch (Exception e) {
+                symbolErrors++;
                 logger.error("{} Error processing {}", profilePrefix, symbol, e);
                 
                 // ========== AUTONOMOUS ERROR DETECTION & HEALING ==========
@@ -940,6 +972,7 @@ public class ProfileManager implements Runnable {
         
         // Get current price
         var bar = client.getLatestBar(symbol);
+        observeLatestBar(bar);
         var currentPrice = bar.get().close();
         
         // Get position quantity
@@ -1022,6 +1055,8 @@ public class ProfileManager implements Runnable {
 
         // Evaluate strategy using regime
         var signal = strategyManager.evaluate(symbol, currentPrice, qty, regime);
+        evaluatedSymbols++;
+        if (signal instanceof TradingSignal.Hold) holdDecisions++;
         
         // Handle signal
         if (signal instanceof TradingSignal.ScalpBuy scalpBuy && qty == 0) {
@@ -1192,12 +1227,15 @@ public class ProfileManager implements Runnable {
             if (portfolio.getActivePositionCount() >= maxPositions) break; // at capacity
             try {
                 var bar = client.getLatestBar(symbol);
+                observeLatestBar(bar);
                 if (bar.isEmpty()) continue;
                 double price = bar.get().close();
                 double qty = portfolio.getPosition(symbol).map(com.trading.risk.TradePosition::quantity).orElse(0.0);
                 if (qty > 0) continue; // already have position in this symbol
 
                 var signal = strategyManager.evaluateScalpOnly(symbol, price, qty);
+                evaluatedSymbols++;
+                if (signal instanceof TradingSignal.Hold) holdDecisions++;
                 if (!(signal instanceof TradingSignal.ScalpBuy scalpBuy)) continue;
                 if (database.hasOpenTrade(symbol, brokerName)) continue;
 
@@ -1214,6 +1252,7 @@ public class ProfileManager implements Runnable {
                 }
                 commitScalpIfExecuted(symbol);
             } catch (Exception e) {
+                symbolErrors++;
                 logger.debug("{} Scalp priority check failed for {}: {}", profilePrefix, symbol, e.getMessage());
             }
         }

@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.Optional;
 
 /**
  * End-of-day job: re-price the day's trades from real Alpaca fills, then build, persist and (if needed)
@@ -57,6 +58,35 @@ public final class DailyCloseJob {
     public static void register(DailyCloseJob job) { instance = job; }
     public static DailyCloseJob instance() { return instance; }
 
+    private record Session(Instant open, Instant close) {}
+    private LocalDate cachedDate;
+    private Optional<Session> cachedSession;
+    private Instant retryCalendarAfter = Instant.MIN;
+
+    // null means unavailable; Optional.empty() is a confirmed exchange holiday.
+    private synchronized Optional<Session> calendar(LocalDate date, Instant now) {
+        if (date.equals(cachedDate) && (cachedSession != null || now.isBefore(retryCalendarAfter))) {
+            return cachedSession;
+        }
+        cachedDate = date;
+        cachedSession = null;
+        retryCalendarAfter = now.plus(Duration.ofMinutes(5));
+        try {
+            var rows = client.getMarketCalendar(date);
+            if (rows == null || !rows.isArray()) return null;
+            if (rows.isEmpty()) return cachedSession = Optional.empty();
+            if (rows.size() != 1 || !date.toString().equals(rows.get(0).path("date").asText())) return null;
+            var row = rows.get(0);
+            var open = date.atTime(LocalTime.parse(row.path("open").asText())).atZone(ET).toInstant();
+            var close = date.atTime(LocalTime.parse(row.path("close").asText())).atZone(ET).toInstant();
+            if (!close.isAfter(open)) return null;
+            return cachedSession = Optional.of(new Session(open, close));
+        } catch (Exception e) {
+            logger.warn("Trading calendar unavailable for {} ({})", date, e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
     /** Poll once a minute; run at most once per trading date, after the close. */
     public void start() {
         Thread.ofVirtual().name("daily-close-job").start(() -> {
@@ -72,16 +102,19 @@ public final class DailyCloseJob {
                 }
             }
         });
-        logger.info("DailyCloseJob started (runs after {} ET on trading weekdays)", RUN_AFTER);
+        logger.info("DailyCloseJob started (runs ten minutes after the scheduled session close)");
     }
 
     /** Visible for testing. */
     void tick(ZonedDateTime nowEt) {
         DayOfWeek d = nowEt.getDayOfWeek();
         if (d == DayOfWeek.SATURDAY || d == DayOfWeek.SUNDAY) return;
-        if (nowEt.toLocalTime().isBefore(RUN_AFTER)) return;
         LocalDate date = nowEt.toLocalDate();
         if (database.loadBotState("digest_done:" + date) != null) return;
+        var session = calendar(date, nowEt.toInstant());
+        if (session != null && (session.isEmpty()
+                || nowEt.toInstant().isBefore(session.get().close().plus(Duration.ofMinutes(10))))) return;
+        if (session == null && nowEt.toLocalTime().isBefore(RUN_AFTER)) return;
         runFor(date);
     }
 
@@ -211,31 +244,12 @@ public final class DailyCloseJob {
                 alerts.add("New entries are currently soft-paused by a heartbeat failure — "
                     + "existing positions/exits are unaffected; this should auto-clear once health recovers");
             }
-            // 2026-11-05: generalizes the above two -- catches ANY future cause of unexpected
-            // silence, not just this specific mechanism. Zero trades AND near-zero blocked-entry
-            // attempts (gates barely fired) on a day that wasn't a deliberate blackout is the
-            // strongest signal something is structurally broken (e.g. the evaluation loop itself
-            // barely ran) -- distinct from "gates correctly blocked everything", which is already
-            // explained via `notes` above and is not itself alarming (see the 2026-09-30 breadth-
-            // filter incident, a correct block mistaken for a bug before `notes` existed).
-            //
-            // 2026-11-17: loosened from "zero blocked entries" to "fewer than MIN_DAILY_BLOCKS" --
-            // Nov 16 had exactly 1 blocked entry all day (vs 42-73 on every normal recent day) and
-            // this alert never fired because 1 isn't literally zero. A healthy day's gates (entry
-            // stagger, cooldowns, price-improvement, etc.) fire dozens of times from normal
-            // operation alone, independent of whether any trade actually happens -- so a handful
-            // is just as strong a silence signal as exactly zero.
-            final int MIN_DAILY_BLOCKS = 5;
-            int totalBlocked = blocked.values().stream().mapToInt(Integer::intValue).sum();
-            boolean isBlackoutDay = config.isEconomicCalendarBlackoutEnabled()
-                && config.getEconomicBlackoutDates().contains(date);
-            // openPositions == 0 excludes the "still open after close" case above -- that already
-            // has its own alert, and a lingering position is itself evidence the loop did run.
-            if (trades.isEmpty() && totalBlocked < MIN_DAILY_BLOCKS && openPositions == 0 && !isBlackoutDay) {
-                alerts.add(String.format("Zero trades AND only %d blocked-entry attempt%s today "
-                    + "(not a scheduled blackout date) — the evaluation loop may not have run "
-                    + "normally. Check /api/heartbeat, /api/emergency/status, and /api/system/events.",
-                    totalBlocked, totalBlocked == 1 ? "" : "s"));
+            var session = calendar(date, Instant.now());
+            var coverage = coverage(date, session);
+            digest.put("evaluationCoverage", coverage);
+            String status = (String) coverage.get("status");
+            if (!List.of("covered", "market_closed", "scheduled_blackout", "no_eligible_window").contains(status)) {
+                alerts.add("Evaluation coverage: " + status + ". " + coverage.get("detail"));
             }
             digest.put("alerts", alerts);
 
@@ -265,6 +279,82 @@ public final class DailyCloseJob {
             digest.put("error", e.getMessage());
         }
         return digest;
+    }
+
+    private Map<String, Object> coverage(LocalDate date, Optional<Session> session) {
+        if (session == null) return Map.of("status", "calendar_unknown", "detail", "Broker session hours unavailable.");
+        if (session.isEmpty()) return Map.of("status", "market_closed");
+        if (config.isEconomicCalendarBlackoutEnabled() && config.getEconomicBlackoutDates().contains(date)) {
+            return Map.of("status", "scheduled_blackout");
+        }
+        int delay = config.isNoTradeOpenWindowEnabled() ? config.getNoTradeOpenWindowMinutes() : 0;
+        if (delay < 0) return Map.of("status", "window_unknown", "detail", "Invalid opening window.");
+        Instant start = session.get().open().plus(Duration.ofMinutes(delay));
+        Instant end = session.get().close();
+        // Exclude partial five-minute buckets; evidence outside the eligible interval cannot certify it.
+        long first = Math.floorDiv(start.getEpochSecond() + 299, 300) * 300;
+        long limit = Math.floorDiv(end.getEpochSecond(), 300) * 300;
+        if (first >= limit) return Map.of("status", "no_eligible_window");
+        var report = new LinkedHashMap<String, Object>();
+        report.put("windowStart", start.toString());
+        report.put("windowEnd", end.toString());
+        report.put("bucketSeconds", 300);
+        report.put("expectedBuckets", (limit - first) / 300);
+        try {
+            var buckets = new TreeMap<Long, TradeDatabase.EvaluationBucket>();
+            for (var row : database.loadEvaluationBuckets(Instant.ofEpochSecond(first), Instant.ofEpochSecond(limit))) {
+                if (brokerName.equalsIgnoreCase(row.broker()) && brokerName.equalsIgnoreCase(row.profile())) {
+                    buckets.put(row.bucketStart().getEpochSecond(), row);
+                }
+            }
+            int covered = 0, cycles = 0, failed = 0, evaluated = 0, holds = 0, skips = 0, stale = 0, errors = 0;
+            int gap = 0, longest = 0;
+            Instant last = null;
+            for (long t = first; t < limit; t += 300) {
+                var row = buckets.get(t);
+                if (row != null) {
+                    cycles += row.completedCycles();
+                    failed += row.failedCycles();
+                    evaluated += row.evaluated();
+                    holds += row.holds();
+                    skips += row.dataSkips();
+                    stale += row.staleBars();
+                    errors += row.symbolErrors();
+                }
+                if (row == null || row.completedCycles() == 0 || row.lastCompleted() == null) {
+                    gap++;
+                    longest = Math.max(gap, longest);
+                } else {
+                    covered++;
+                    last = row.lastCompleted();
+                    gap = 0;
+                }
+            }
+            report.put("coveredBuckets", covered);
+            report.put("completedCycles", cycles);
+            report.put("failedCycles", failed);
+            report.put("symbolEvaluations", evaluated);
+            report.put("holds", holds);
+            report.put("missingBars", skips);
+            report.put("staleBars", stale);
+            report.put("symbolErrors", errors);
+            report.put("lastCompleted", last == null ? null : last.toString());
+            report.put("longestUncoveredMinutes", longest * 5);
+            String status;
+            if (buckets.isEmpty()) status = "telemetry_unavailable";
+            else if (longest > 0) status = "missing_cycle_evidence";
+            else if (failed + skips + stale + errors > 0) status = "degraded";
+            else if (evaluated == 0) status = "no_symbol_evaluations";
+            else status = "covered";
+            report.put("status", status);
+            report.put("detail", String.format("Last completed cycle: %s. Longest interval of empty completion buckets: %d min. "
+                + "Completed cycles: %d; failed: %d; symbol evaluations: %d; HOLD: %d; missing/stale bars: %d/%d; symbol errors: %d.",
+                last == null ? "unknown" : last, longest * 5, cycles, failed, evaluated, holds, skips, stale, errors));
+        } catch (RuntimeException e) {
+            report.put("status", "telemetry_unavailable");
+            report.put("detail", "Could not read session evaluation evidence.");
+        }
+        return report;
     }
 
     /** Persisted digest JSON for a date, or null. */

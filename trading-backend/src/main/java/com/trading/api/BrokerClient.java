@@ -5,6 +5,7 @@ import com.trading.api.model.Bar;
 import com.trading.api.model.BracketOrderResult;
 import com.trading.api.model.Position;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
@@ -19,6 +20,10 @@ public interface BrokerClient {
     JsonNode getAccount() throws Exception;
 
     boolean validateAccountForTrading();
+
+    default JsonNode getMarketCalendar(LocalDate date) throws Exception {
+        throw new UnsupportedOperationException("Market calendar unavailable");
+    }
 
     JsonNode getClock() throws Exception;
 

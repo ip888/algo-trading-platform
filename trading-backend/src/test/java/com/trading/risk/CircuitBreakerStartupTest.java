@@ -15,6 +15,30 @@ class CircuitBreakerStartupTest {
         return new CircuitBreakerState(3, 0.05, Clock.fixed(START, NY));
     }
 
+    @Test void nonFiniteRealizedOutcomePreservesStreakAndBlocksUntilSessionReset() {
+        for (double invalid : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            var cb = breaker();
+            cb.updateEquity(10_000);
+            cb.recordTrade(-10);
+            cb.recordTrade(invalid);
+            assertEquals(1, cb.getConsecutiveLosses());
+            cb.updateEquity(10_010);
+            cb.recordTrade(10);
+            assertTrue(cb.shouldHaltEntries());
+            assertEquals(CircuitBreakerState.TripReason.TRADE_OUTCOME_UNAVAILABLE, cb.tripReason());
+            cb.resetForNewSession(10_010);
+            assertFalse(cb.shouldHaltEntries());
+        }
+    }
+
+    @Test void invalidOutcomeCannotOverwriteAnExistingDrawdownTrip() {
+        var cb = breaker();
+        cb.updateEquity(10_000);
+        cb.updateEquity(9_400);
+        cb.recordTrade(Double.POSITIVE_INFINITY);
+        assertEquals(CircuitBreakerState.TripReason.SESSION_DRAWDOWN, cb.tripReason());
+    }
+
     @Test void productionRolloverThenUpdateSequenceArmsDrawdownOnStartupDay() {
         var cb = breaker();
         cb.rolloverIfNewDay(10_000);

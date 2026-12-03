@@ -1,0 +1,308 @@
+"""Private read-only observation. The runner must encrypt stdout before publication."""
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+UTC=dt.timezone.utc
+ET=ZoneInfo('America/New_York')
+TRADING='https://api.alpaca.markets'
+DATA='https://data.alpaca.markets'
+BENCHMARKS=('SPY','QQQ')
+ONLY_SESSION=False
+
+
+def instant(value):
+    if not isinstance(value,str):raise ValueError('Timestamp required')
+    parsed=dt.datetime.fromisoformat(value.replace('Z','+00:00'))
+    if parsed.tzinfo is None:raise ValueError('Timestamp offset required')
+    return parsed.astimezone(UTC)
+
+
+def number(value):
+    if isinstance(value,bool):raise ValueError('Numeric value required')
+    value=float(value)
+    if not math.isfinite(value):raise ValueError('Finite value required')
+    return value
+
+
+def stamp(value):return value.astimezone(UTC).isoformat().replace('+00:00','Z')
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args):raise ValueError('Redirect refused')
+
+
+class Reader:
+    """GET only. Credentials cannot leave the two fixed Alpaca origins."""
+    def __init__(self,headers,deadline_seconds=42):
+        self.headers=headers
+        self.deadline=time.monotonic()+deadline_seconds
+        self.opener=urllib.request.build_opener(NoRedirect())
+    def __call__(self,url):
+        parsed=urllib.parse.urlsplit(url)
+        origin=f'{parsed.scheme}://{parsed.netloc}'
+        if origin not in (TRADING,DATA,'http://127.0.0.1:8080') or parsed.fragment or parsed.username:
+            raise ValueError('Read destination not permitted')
+        remaining=self.deadline-time.monotonic()
+        if remaining<=0:raise TimeoutError('Observation budget exceeded')
+        headers=self.headers if origin in (TRADING,DATA) else {}
+        request=urllib.request.Request(url,headers=headers,method='GET')
+        with self.opener.open(request,timeout=min(6,remaining)) as response:
+            raw=response.read(1_000_001)
+            if len(raw)>1_000_000:raise ValueError('Response bound exceeded')
+            return json.loads(raw)
+
+
+def attempt(fetch,url):
+    try:return {'status':'ok','value':fetch(url)}
+    except urllib.error.HTTPError as error:return {'status':'unavailable','http_status':error.code}
+    except Exception as error:return {'status':'unavailable','error_type':type(error).__name__}
+
+
+def value(observation,key,expected):
+    result=observation.get(key,{})
+    data=result.get('value') if result.get('status')=='ok' else None
+    return data if isinstance(data,expected) else None
+
+
+def session(calendar,now,window_minutes):
+    if not isinstance(calendar,list):return {'status':'unknown_calendar'}
+    day=now.astimezone(ET).date().isoformat()
+    entries=[c for c in calendar if isinstance(c,dict) and c.get('date')==day]
+    if not entries:return {'status':'no_regular_session','date':day,'timezone':'America/New_York'}
+    if len(entries)!=1:return {'status':'unknown_calendar'}
+    try:
+        entry=entries[0]
+        opened=dt.datetime.fromisoformat(day+'T'+entry['open']).replace(tzinfo=ET).astimezone(UTC)
+        closed=dt.datetime.fromisoformat(day+'T'+entry['close']).replace(tzinfo=ET).astimezone(UTC)
+        if closed<=opened or not (0<=window_minutes<=390):raise ValueError('Invalid session')
+        eligible=min(opened+dt.timedelta(minutes=window_minutes),closed)
+        phase='premarket' if now<opened else 'opening_window' if now<eligible else 'regular_session' if now<closed else 'after_close'
+        return {'status':phase,'date':day,'timezone':'America/New_York','open':stamp(opened),
+                'close':stamp(closed),'entry_eligible_at':stamp(eligible),
+                'no_entry_expected':phase!='regular_session'}
+    except (ValueError,TypeError,KeyError):return {'status':'unknown_calendar'}
+
+
+def flatten_orders(orders):
+    unique={}
+    valid=True
+    fields=('symbol','side','type','status','qty','filled_qty','stop_price','trail_price','trail_percent')
+    for parent in orders:
+        if not isinstance(parent,dict):valid=False;continue
+        legs=parent.get('legs') or []
+        if not isinstance(legs,list):valid=False;continue
+        for order in [parent]+legs:
+            if not isinstance(order,dict) or not isinstance(order.get('id'),str) or not order['id']:
+                valid=False;continue
+            if order['id'] in unique and any(unique[order['id']].get(k)!=order.get(k) for k in fields):
+                valid=False
+            unique[order['id']]=order
+    return list(unique.values()),valid
+
+
+def protection(positions,orders,complete):
+    if positions is None or orders is None or not complete:return {'status':'unknown_order_or_position_coverage'}
+    flattened,valid=flatten_orders(orders)
+    if not valid:return {'status':'unknown_order_identity'}
+    findings=[]
+    for pos in positions:
+        try:
+            symbol=pos['symbol'];quantity=number(pos['qty'])
+            if quantity==0:continue
+            side='sell' if quantity>0 else 'buy'
+            required=abs(quantity)
+            stops=[]
+            for order in flattened:
+                if order.get('symbol')!=symbol or order.get('side')!=side:continue
+                if order.get('type') not in ('stop','stop_limit','trailing_stop'):continue
+                if order.get('status') not in ('new','accepted','partially_filled'):continue
+                remaining=number(order.get('qty'))-number(order.get('filled_qty'))
+                price=number(order.get('stop_price')) if order.get('type')!='trailing_stop' else None
+                if remaining<=0 or (price is not None and price<=0):continue
+                stops.append({'id':order['id'],'remaining':remaining,'type':order['type']})
+            coverage=sum(o['remaining'] for o in stops)
+            status='observed' if abs(coverage-required)<=1e-7 else 'insufficient' if coverage<required else 'excess_or_ambiguous'
+            findings.append({'symbol':symbol,'position_quantity':required,'stop_quantity':coverage,
+                             'status':status,'orders':stops})
+        except (KeyError,ValueError,TypeError):return {'status':'unknown_position_or_order_fields'}
+    return {'status':'observed' if all(p['status']=='observed' for p in findings) else 'attention_required',
+            'positions':findings,'execution_guaranteed':False}
+
+
+def market_summary(bars,session_info,now,feed):
+    summary={'feed':feed,'coverage':'single_exchange' if feed=='iex' else 'delayed_consolidated' if feed=='delayed_sip' else 'consolidated',
+             'consolidated_execution_quality_reference':feed=='sip','symbols':{}}
+    if not isinstance(bars,dict) or bars.get('next_page_token'):
+        summary['status']='unknown_or_truncated';return summary
+    data=bars.get('bars')
+    if not isinstance(data,dict):summary['status']='unknown_bars';return summary
+    try:opened=instant(session_info['open']);closed=instant(session_info['close'])
+    except (KeyError,ValueError,TypeError):summary['status']='unknown_session';return summary
+    cutoff=min(now,closed)
+    for symbol in BENCHMARKS:
+        try:
+            series=data.get(symbol)
+            if not isinstance(series,list) or not series:raise ValueError('Missing bars')
+            rows=sorted([(instant(b['t']),number(b['o']),number(b['c'])) for b in series],key=lambda r:r[0])
+            rows=[r for r in rows if opened<=r[0] and r[0]+dt.timedelta(minutes=5)<=cutoff]
+            if not rows or len({r[0] for r in rows})!=len(rows):raise ValueError('No completed unique bars')
+            if rows[0][0]!=opened or any(r[1]<=0 or r[2]<=0 for r in rows):raise ValueError('Opening baseline missing')
+            last=rows[-1]
+            age=(cutoff-(last[0]+dt.timedelta(minutes=5))).total_seconds()
+            gaps=sum(1 for i in range(len(rows)-1) if rows[i+1][0]-rows[i][0]!=dt.timedelta(minutes=5))
+            summary['symbols'][symbol]={'status':'gapped' if gaps else 'fresh' if 0<=age<=600 else 'stale',
+                'start':stamp(opened),'end':stamp(last[0]+dt.timedelta(minutes=5)),
+                'last_completed_close':last[2],'open_to_observed_return':last[2]/rows[0][1]-1,
+                'age_seconds':age,'sample_count':len(rows),'gap_count':gaps,'return_kind':'price_return_excludes_dividends'}
+        except (ValueError,TypeError,KeyError):summary['symbols'][symbol]={'status':'unknown_or_incomplete'}
+    summary['status']='available' if all(s['status']=='fresh' for s in summary['symbols'].values()) else 'incomplete'
+    return summary
+
+
+def equity_summary(history,session_info,now):
+    result={'cash_flow_adjustment':'unknown','performance_return':None,'fees':'unknown','slippage':'unknown'}
+    try:
+        timestamps=history['timestamp'];equity=history['equity']
+        if not isinstance(timestamps,list) or not isinstance(equity,list) or len(timestamps)!=len(equity):raise ValueError('Bad timeseries')
+        opened=instant(session_info['open']);closed=min(now,instant(session_info['close']))
+        points=[(dt.datetime.fromtimestamp(number(t),UTC),number(e)) for t,e in zip(timestamps,equity)]
+        points=[p for p in points if opened<=p[0]<=closed]
+        if len(points)<2 or any(e<=0 for _,e in points) or any(points[i][0]>=points[i+1][0] for i in range(len(points)-1)):
+            raise ValueError('Insufficient ordered equity')
+        peak=points[0][1];drawdown=0
+        for _,e in points:
+            peak=max(peak,e);drawdown=max(drawdown,(peak-e)/peak)
+        age=(closed-points[-1][0]).total_seconds()
+        result.update({'status':'observed_unadjusted' if age<=600 else 'stale_unadjusted','age_seconds':age,
+            'first_timestamp':stamp(points[0][0]),'last_timestamp':stamp(points[-1][0]),
+            'first_equity':points[0][1],'last_equity':points[-1][1],'sample_count':len(points),
+            'observed_unadjusted_drawdown':drawdown,
+            'interpretation':'Cash transfers can affect this raw equity series; not certified strategy drawdown.'})
+    except (ValueError,TypeError,KeyError,OverflowError):result['status']='unknown_or_insufficient'
+    return result
+
+
+def sqlite_observation(path,session_info):
+    output={'status':'unavailable','broker':'alpaca','full_signal_order_correlation':'not_available_without_persisted_correlation_ids'}
+    connection=None
+    try:
+        connection=sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=2)
+        connection.row_factory=sqlite3.Row;connection.execute('PRAGMA query_only=ON')
+        output['integrity_ok']=connection.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+        tables={r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'trades' in tables:
+            output['open_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' AND status='OPEN' LIMIT 101")]
+            output['recent_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' ORDER BY id DESC LIMIT 100")]
+        for table in ('broker_entry_intents','broker_exit_intents'):
+            if table in tables:
+                output[table]=[dict(r) for r in connection.execute("SELECT * FROM "+table+" WHERE broker='alpaca' ORDER BY rowid DESC LIMIT 101")]
+        if 'blocked_entries' in tables and 'open' in session_info:
+            output['blocked_entries']=[dict(r) for r in connection.execute(
+                "SELECT ts,symbol,profile,reason,price,regime,vix FROM blocked_entries "
+                "WHERE upper(profile) LIKE '%ALPACA%' AND julianday(ts)>=julianday(?) "
+                "AND julianday(ts)<=julianday(?) ORDER BY ts DESC LIMIT 501",(session_info['open'],session_info['close']))]
+            output['blocked_entries_complete']=len(output['blocked_entries'])<501
+        output['status']='ok' if output.get('integrity_ok') else 'integrity_failure'
+    except Exception as error:output['error_type']=type(error).__name__
+    finally:
+        if connection is not None:connection.close()
+    return output
+
+
+def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False):
+    now=(now or dt.datetime.now(UTC)).astimezone(UTC)
+    day=now.astimezone(ET).date().isoformat()
+    feed=settings.get('MONITOR_MARKET_FEED','iex') or 'iex'
+    if feed not in ('iex','sip','delayed_sip'):raise ValueError('Unsupported observation feed')
+    window=int(settings.get('NO_TRADE_OPEN_WINDOW_MINUTES','45') or '45')
+    enabled=str(settings.get('NO_TRADE_OPEN_WINDOW_ENABLED','true')).lower()
+    if enabled not in ('true','false'):raise ValueError('Opening-window configuration unknown')
+    result={'schema_version':1,'observed_at':stamp(now),'broker':'alpaca','mode':'read_only',
+            'benchmark_policy':{'symbols':BENCHMARKS,'feed':feed,'comparison':'same_ET_session_completed_5Min_bars',
+                                'strategy_excess_return':'unknown_without_cash_flow_and_interval_alignment'},
+            'costs':{'fees':'not_reconciled','slippage':'unknown_without_pretrade_reference_quote'},
+            'full_signal_order_correlation':'unknown_without_persisted_correlation_ids'}
+    for key,path in (('clock','/v2/clock'),('calendar','/v2/calendar?start='+day+'&end='+day)):
+        result[key]=attempt(fetch,TRADING+path)
+    result['session']=session(value(result,'calendar',list),now,window if enabled=='true' else 0)
+    info=result['session']
+    if only_session and (info.get('status')=='no_regular_session' or ('open' in info and
+            (now<instant(info['open'])-dt.timedelta(minutes=30) or now>instant(info['close'])+dt.timedelta(minutes=30)))):
+        result['status']={'observation_skipped':True,'market_session_active':False}
+        result['completed']=True
+        return result
+    for key,path in (('account','/v2/account'),('positions','/v2/positions'),
+                     ('orders','/v2/orders?status=open&nested=true&limit=500'),
+                     ('activities','/v2/account/activities?date='+day+'&direction=asc&page_size=100')):
+        result[key]=attempt(fetch,TRADING+path)
+    for key,path in (('health','/api/health'),('heartbeat','/api/heartbeat'),('paused','/api/trading/paused'),('behavior','/api/bot/behavior')):
+        result[key]=attempt(fetch,'http://127.0.0.1:8080'+path)
+    if 'open' in info and now>instant(info['open']):
+        end=stamp(min(now,instant(info['close'])))
+        query=urllib.parse.urlencode({'start':info['open'],'end':end,'timeframe':'5Min','intraday_reporting':'market_hours',
+                                     'pnl_reset':'per_day','cashflow_types':'ALL'})
+        result['portfolio_history']=attempt(fetch,TRADING+'/v2/account/portfolio/history?'+query)
+        query=urllib.parse.urlencode({'symbols':','.join(BENCHMARKS),'start':info['open'],'end':end,
+                                     'timeframe':'5Min','feed':feed,'adjustment':'raw','sort':'asc','limit':1000})
+        result['market_bars']=attempt(fetch,DATA+'/v2/stocks/bars?'+query)
+    else:
+        result['portfolio_history']={'status':'not_requested_outside_observable_session'}
+        result['market_bars']={'status':'not_requested_outside_observable_session'}
+    orders=value(result,'orders',list);positions=value(result,'positions',list)
+    result['orders_complete']=orders is not None and len(orders)<500
+    activities=value(result,'activities',list)
+    result['activities_complete']=activities is not None and len(activities)<100
+    result['fills']=[a for a in activities or [] if isinstance(a,dict) and a.get('activity_type')=='FILL']
+    result['cash_flow_evidence']={'status':'unclassified_account_activities' if result['activities_complete'] else 'unknown_or_truncated',
+                                  'net_external_cash_flow':None,'scope':'broker_date_filter_verify_ET_attribution_from_timestamps'}
+    result['protection']=protection(positions,orders,result['orders_complete'])
+    result['market_summary']=market_summary(value(result,'market_bars',dict),info,now,feed)
+    result['equity_summary']=equity_summary(value(result,'portfolio_history',dict) or {},info,now)
+    result['database']=sqlite_observation(db_path,info)
+    health=value(result,'health',dict) or {};pause=value(result,'paused',dict) or {}
+    clock=value(result,'clock',dict) or {}
+    regular=info.get('status') in ('opening_window','regular_session')
+    result['status']={'app_healthy':health.get('status')=='healthy','maintenance_active':pause.get('maintenance') is True,
+                      'entries_paused':pause.get('paused') is True,'account_active':(value(result,'account',dict) or {}).get('status')=='ACTIVE',
+                      'orders_complete':result['orders_complete'],'activities_complete':result['activities_complete'],
+                      'protection_observed':result['protection']['status']=='observed',
+                      'market_comparison_available':result['market_summary'].get('status')=='available',
+                      'db_integrity_ok':result['database'].get('integrity_ok') is True,
+                      'clock_consistent':type(clock.get('is_open')) is bool and clock['is_open']==regular,
+                      'full_signal_order_correlation_available':False}
+    result['completed']=True
+    return result
+
+
+def settings_from_process():
+    settings={}
+    for entry in Path('/proc/1/environ').read_bytes().split(b'\0'):
+        if b'=' in entry:
+            key,val=entry.split(b'=',1);settings[key.decode()]=val.decode()
+    properties={}
+    config=Path('/app/config.properties')
+    if config.exists():
+        for line in config.read_text().splitlines():
+            if line.strip() and not line.lstrip().startswith(('#','!')) and '=' in line:
+                key,val=line.split('=',1);properties[key.strip()]=val.strip()
+    return {**properties,**os.environ,**settings}
+
+
+def main():
+    settings=settings_from_process()
+    if settings.get('APCA_API_BASE_URL','').rstrip('/')!=TRADING:raise ValueError('Live endpoint not verified')
+    headers={k:settings.get(v,'') for k,v in (('APCA-API-KEY-ID','APCA_API_KEY_ID'),('APCA-API-SECRET-KEY','APCA_API_SECRET_KEY'))}
+    if not all(headers.values()):raise ValueError('Broker read credentials missing')
+    print(json.dumps(collect(Reader(headers),settings,only_session=ONLY_SESSION),separators=(',',':'),allow_nan=False))
+
+
+if __name__=='__main__':main()

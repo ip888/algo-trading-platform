@@ -460,7 +460,7 @@ public final class AlpacaClient implements BrokerClient {
         }
         try {
             var order=objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/"
-                + java.net.URLEncoder.encode(orderId, java.nio.charset.StandardCharsets.UTF_8), "GET"));
+                + java.net.URLEncoder.encode(orderId, java.nio.charset.StandardCharsets.UTF_8) + "?nested=true", "GET"));
             if(order==null || !order.isObject() || !orderId.equals(order.path("id").asText(""))) {
                 throw new IllegalStateException("Broker order identity mismatch");
             }

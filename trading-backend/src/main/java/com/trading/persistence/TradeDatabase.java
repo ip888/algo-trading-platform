@@ -285,6 +285,10 @@ public class TradeDatabase implements AutoCloseable {
                 PRIMARY KEY (broker, symbol)
             )""", "P0: restart-safe broker sell intents");
 
+        runMigration("ALTER TABLE trades ADD COLUMN entry_client_order_id TEXT",
+            "Persist broker entry identity on the actual lot");
+        runMigration("ALTER TABLE broker_exit_intents ADD COLUMN trade_id INTEGER",
+            "Bind durable exits to the open lot at claim time");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_qty REAL",
             "P0: persist intended entry quantity");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_stop REAL",
@@ -378,10 +382,18 @@ public class TradeDatabase implements AutoCloseable {
                                        Instant entryTime, double entryPrice, double quantity,
                                        double stopLoss, double takeProfit,
                                        String regime, double vixAtEntry, double breadthAtEntry) {
+        recordTradeWithContext(symbol, strategy, profile, broker, entryTime, entryPrice, quantity, stopLoss,
+                takeProfit, regime, vixAtEntry, breadthAtEntry, null);
+    }
+
+    public void recordTradeWithContext(String symbol, String strategy, String profile, String broker,
+                                       Instant entryTime, double entryPrice, double quantity,
+                                       double stopLoss, double takeProfit, String regime,
+                                       double vixAtEntry, double breadthAtEntry, String entryClientOrderId) {
         String sql = """
             INSERT INTO trades (symbol, strategy, profile, broker, entry_time, entry_price, quantity,
-                                status, stop_loss, take_profit, regime, vix_at_entry, breadth_at_entry)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)
+                                status, stop_loss, take_profit, regime, vix_at_entry, breadth_at_entry, entry_client_order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)
             """;
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement(sql)) {
@@ -397,6 +409,7 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(10, regime);
             stmt.setDouble(11, vixAtEntry);
             stmt.setDouble(12, breadthAtEntry);
+            stmt.setString(13, entryClientOrderId);
             stmt.executeUpdate();
             logger.atInfo()
                 .addKeyValue("symbol", symbol)
@@ -404,13 +417,14 @@ public class TradeDatabase implements AutoCloseable {
                 .addKeyValue("vix", vixAtEntry)
                 .addKeyValue("breadth", breadthAtEntry)
                 .log("Trade recorded with market context");
+            return;
         } catch (SQLException e) {
             logger.error("Failed to record trade with context for {}", symbol, e);
-            // Fall back to basic recordTrade so the trade isn't lost
-            recordTrade(symbol, strategy, profile, broker, entryTime, entryPrice, quantity, stopLoss, takeProfit);
+            if (entryClientOrderId != null) throw new IllegalStateException("Cannot persist trade and its entry identity", e);
         } finally {
             lock.unlockWrite(stamp);
         }
+        recordTrade(symbol, strategy, profile, broker, entryTime, entryPrice, quantity, stopLoss, takeProfit);
     }
 
     /**
@@ -1597,18 +1611,72 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public record ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
+                                    double alreadySold, String entryClientId, String exitClientId) {}
+
+    public java.util.List<ReconciliationLot> openReconciliationLots(String broker) {
+        long stamp = lock.readLock();
+        try (var stmt = connection.prepareStatement("""
+                SELECT t.id,t.symbol,t.entry_time,t.entry_price,t.quantity,coalesce(t.partial_qty_sold,0),
+                       t.entry_client_order_id,x.client_order_id FROM trades t
+                LEFT JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
+                WHERE t.broker=? AND t.status='OPEN'
+                """)) {
+            stmt.setString(1, broker);
+            var result = new java.util.ArrayList<ReconciliationLot>();
+            try (var rows = stmt.executeQuery()) {
+                while (rows.next()) result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
+                        Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
+                        rows.getDouble(6), rows.getString(7), rows.getString(8)));
+            }
+            return result;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot load open lot identities", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt, double fillPrice) {
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
+                    status='CLOSED', exit_reason='reconciliation'
+                WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
+                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
+                """)) {
+            stmt.setString(1, filledAt.toString());
+            stmt.setDouble(2, fillPrice);
+            stmt.setDouble(3, fillPrice);
+            stmt.setLong(4, lot.id());
+            stmt.setString(5, broker);
+            stmt.setString(6, lot.symbol());
+            stmt.setDouble(7, lot.quantity());
+            stmt.setString(8, lot.symbol());
+            stmt.setString(9, broker);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot close reconciled lot", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
 
     public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
-            INSERT OR IGNORE INTO broker_exit_intents(broker,symbol,client_order_id,quantity,state)
-            VALUES (?,?,?,?, 'SUBMITTING')
+            INSERT OR IGNORE INTO broker_exit_intents(broker,symbol,client_order_id,quantity,state,trade_id)
+            VALUES (?,?,?,?, 'SUBMITTING', (SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM trades
+                    WHERE broker=? AND symbol=? AND status='OPEN'))
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
             ps.setDouble(4, quantity);
+            ps.setString(5, broker);
+            ps.setString(6, symbol);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist SELL intent, refusing broker order", e);

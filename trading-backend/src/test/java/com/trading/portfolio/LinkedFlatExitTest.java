@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -60,6 +61,44 @@ class LinkedFlatExitTest {
         assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
         sibling.put("status","canceled");
         assertEquals(99,FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).orElseThrow().price());
+    }
+
+    @Test void replaceTimeoutRecoveredOnlyWithReciprocalOrderIdsAndOneFullFill() {
+        var old = sale().put("id", "old").put("type", "limit").put("status", "replaced")
+                .put("filled_qty", "0").put("replaced_by", "next");
+        var stop = sale().put("id", "stop").put("type", "stop").put("status", "canceled").put("filled_qty", "0");
+        var next = sale().put("id", "next").put("type", "limit").put("client_order_id", "patch-id")
+                .put("replaces", "old");
+        when(broker.getOrderById("old")).thenReturn(old);
+        when(broker.getOrderById("stop")).thenReturn(stop);
+        when(broker.getOrderById("next")).thenReturn(next);
+        var lot = lot("entry", null);
+        java.util.function.Supplier<Optional<FlatExitReconciliation.Fill>> read = () ->
+                FlatExitReconciliation.amendedFill(broker, lot, observed, "old", "stop", "patch-id", null);
+        assertEquals(new FlatExitReconciliation.Fill(sold, 99), read.get().orElseThrow());
+        next.put("replaces", "other");
+        assertTrue(read.get().isEmpty());
+        next.put("replaces", "old");
+        old.put("filled_qty", "1");
+        assertTrue(read.get().isEmpty());
+        old.put("filled_qty", "0");
+        stop.put("status", "filled").put("filled_qty", "2");
+        assertTrue(read.get().isEmpty());
+        stop.put("status", "partially_filled").put("filled_qty", "1");
+        assertTrue(read.get().isEmpty());
+        stop.put("status", "pending_cancel").put("filled_qty", "0");
+        assertTrue(read.get().isEmpty());
+    }
+
+    @Test void originalLegCanFillBeforeAmendmentReachesVenue() {
+        var old = sale().put("id", "old").put("type", "limit");
+        var stop = sale().put("id", "stop").put("type", "stop").put("status", "canceled").put("filled_qty", "0");
+        when(broker.getOrderById("old")).thenReturn(old);
+        when(broker.getOrderById("stop")).thenReturn(stop);
+        assertEquals(99, FlatExitReconciliation.amendedFill(broker, lot("entry", null), observed,
+                "old", "stop", "patch-id", null).orElseThrow().price());
+        assertTrue(FlatExitReconciliation.amendedFill(broker, lot("entry", null), observed,
+                "old", "stop", "patch-id", "unexpected-successor").isEmpty());
     }
 
     @Test void exitIntentIsBoundToTheExactOpenLotAndBookingIsIdempotent(@TempDir Path dir) {

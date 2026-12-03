@@ -1583,7 +1583,7 @@ public class ProfileManager implements Runnable {
                 final double expectedPositionSize = positionSize;
                 boolean fullyFilled = filledPositions.stream()
                     .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol())
-                        && p.quantity() >= expectedPositionSize - 0.0000001);
+                        && p.isConfirmedLong() && p.quantity() >= expectedPositionSize - 0.0000001);
                 if (!fullyFilled) {
                     logger.warn("{} {}: order accepted but full position not confirmed at broker; delaying local recording until reconciliation",
                         profilePrefix, symbol);
@@ -1679,16 +1679,28 @@ public class ProfileManager implements Runnable {
      * This prevents stale state from blocking new entries after external sells,
      * stop-loss fills, or other exit paths that may miss portfolio cleanup.
      */
+    private final java.util.Set<String> reportedNonLongPositions = new java.util.HashSet<>();
+
     private boolean reconcilePortfolioWithBroker(String profilePrefix) {
         try {
             var brokerPositions = client.getPositions();
             var brokerSymbols = new java.util.HashSet<String>();
+            var unresolved = new java.util.HashSet<String>();
             for (var pos : brokerPositions) {
                 brokerSymbols.add(pos.symbol());
+                if (!pos.isConfirmedLong()) {
+                    unresolved.add(pos.symbol());
+                    if (reportedNonLongPositions.add(pos.symbol())) {
+                        String message = profilePrefix + " Broker position outside long-only mandate for " + pos.symbol()
+                            + ". New entries blocked. Inspect broker executions and surviving orders.";
+                        logger.error("{}", message);
+                        TradingWebSocketHandler.broadcastActivity(message, "ERROR");
+                    }
+                }
             }
 
+            reportedNonLongPositions.retainAll(unresolved);
             boolean durable = client.hasDurableSellSafety();
-            var unresolved = new java.util.HashSet<String>();
             if (durable) {
                 var lots = database.openReconciliationLots(brokerName);
                 for (var lot : lots) {
@@ -1696,7 +1708,10 @@ public class ProfileManager implements Runnable {
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
-                    var fill = FlatExitReconciliation.linkedFill(client, lot, Instant.now());
+                    var amendment = database.getExitAmendment(lot.id());
+                    var fill = amendment == null ? FlatExitReconciliation.linkedFill(client, lot, Instant.now())
+                            : FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
+                                    amendment.stopId(), amendment.clientId(), amendment.replacementId());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
                     if (!database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())) continue;
@@ -1853,6 +1868,7 @@ public class ProfileManager implements Runnable {
             // at the same instant (both see false), then both call recordTrade(), creating duplicate
             // OPEN rows whose averaged entry price mis-places stops on restart recovery.
             if (profile.isMainProfile()) for (var pos : brokerPositions) {
+                if (!pos.isConfirmedLong()) continue;
                 String symbol = pos.symbol();
                 if (!database.hasOpenTrade(symbol, brokerName)) {
                     try {
@@ -1901,7 +1917,7 @@ public class ProfileManager implements Runnable {
             for (var trade : openDbTrades) {
                 // Never resurrect a pending/phantom DB position unless Alpaca
                 // actually reports filled shares. An accepted limit order is not a fill.
-                if (!brokerSymbols.contains(trade.symbol())) continue;
+                if (!brokerSymbols.contains(trade.symbol()) || unresolved.contains(trade.symbol())) continue;
                 if (portfolio.getPosition(trade.symbol()).isEmpty()) {
                     var position = new com.trading.risk.TradePosition(
                         trade.symbol(), trade.entryPrice(), trade.quantity(),

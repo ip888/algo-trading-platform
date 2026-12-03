@@ -82,6 +82,30 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertEquals(99.0, ((RiskGate)getField("riskGate")).lastExitPrices().get("AAPL"));
     }
 
+    @Test void shortExposureBlocksEntriesWithoutLongRecoveryOrAutomaticExit() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        var exits = (ExitEvaluator) getField("exitEvaluator");
+        for (String quantity : List.of("-1", "1")) {
+            var shortPosition = MAPPER.readValue("""
+                {"symbol":"SPY","qty":"%s","market_value":"-100","avg_entry_price":"100","side":"short"}
+                """.formatted(quantity), com.trading.api.model.Position.class);
+            when(mockClient.getPositions()).thenReturn(List.of(shortPosition));
+            assertFalse(invokeReconcile());
+            assertFalse(invokeReconcile());
+            assertTrue(portfolio.getPosition("SPY").isEmpty());
+            assertThrows(IllegalStateException.class, () -> exits.sellableQuantity("SPY", 1));
+            assertThrows(IllegalStateException.class, () -> exits.raiseBrokerStop("SPY", 99, 1));
+            exits.checkAllPositionsForRiskExits("[MAIN]");
+            exits.checkAllPositionsForProfitTargets("[MAIN]");
+        }
+        verify(mockDatabase, never()).hasOpenTrade("SPY", "alpaca");
+        verify(mockClient, never()).getOpenOrders("SPY");
+        verify(mockClient, never()).placeOrder(eq("SPY"), anyDouble(), anyString(), anyString(), anyString(), any());
+        verify(mockClient, never()).cancelOrder(anyString());
+        when(mockClient.getPositions()).thenReturn(List.of());
+        assertTrue(invokeReconcile());
+    }
+
     /** Broker no longer holds the symbol (stopped out); DB still has the OPEN row. */
     private void setUpOrphan(String symbol, double entryPrice, double qty) throws Exception {
         portfolio.setPosition(symbol, Optional.of(

@@ -142,7 +142,7 @@ final class ExitEvaluator {
             if (client.hasDurableSellSafety()) {
                 var positions=client.getPositions();
                 if (positions != null) {
-                    liveQuantity = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol()))
+                    liveQuantity = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol()) && p.isConfirmedLong())
                         .mapToDouble(p -> p.quantity()).findFirst().orElse(Double.NaN);
                 }
                 if (!Double.isFinite(liveQuantity) || liveQuantity <= 0) {
@@ -243,6 +243,7 @@ final class ExitEvaluator {
     /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
     void raiseBrokerStop(String symbol, double stopPrice, double trackedQty) {
         if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
+        double positionQty = sellableQuantity(symbol, trackedQty);
         var orders=client.getOpenOrders(symbol);
         if (orders==null || !orders.isArray()) throw new IllegalStateException("Broker stop state unknown");
         boolean found=false;
@@ -263,7 +264,6 @@ final class ExitEvaluator {
             }
         }
         if (!found) throw new IllegalStateException("No confirmed working broker stop to raise");
-        double positionQty = sellableQuantity(symbol, trackedQty);
         var after = client.getOpenOrders(symbol);
         if (!PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(after, symbol, positionQty, stopPrice)) {
             throw new IllegalStateException("Broker stop replacement pending verification");
@@ -405,23 +405,21 @@ final class ExitEvaluator {
      * Falls back to the tracked quantity when the broker position cannot be read.
      */
     double sellableQuantity(String symbol, double trackedQty) {
+        java.util.List<com.trading.api.model.Position> positions;
         try {
-            var positions = client.getPositions();
-            if (positions != null) {
-                for (var p : positions) {
-                    if (symbol.equals(p.symbol()) && Math.abs(p.quantity()) > 0) {
-                        if(!Double.isFinite(p.quantity()) || (client.hasDurableSellSafety() && p.quantity()<0)) {
-                            throw new IllegalStateException("Broker long quantity unknown");
-                        }
-                        return client.hasDurableSellSafety() ? p.quantity() : Math.min(trackedQty, Math.abs(p.quantity()));
-                    }
-                }
-            }
+            positions = client.getPositions();
         } catch (Exception e) {
-            if(client.hasDurableSellSafety())throw new IllegalStateException("Cannot establish live exit quantity",e);
-            logger.debug("Could not read live qty for {} ({}); using tracked qty", symbol, e.getMessage());
+            if (client.hasDurableSellSafety()) throw new IllegalStateException("Cannot establish live exit quantity", e);
+            return trackedQty;
         }
-        if(client.hasDurableSellSafety())throw new IllegalStateException("No broker long position for signal exit");
+        if (positions != null) {
+            for (var p : positions) {
+                if (!symbol.equalsIgnoreCase(p.symbol())) continue;
+                if (!p.isConfirmedLong()) throw new IllegalStateException("Broker position is not long");
+                return client.hasDurableSellSafety() ? p.quantity() : Math.min(trackedQty, p.quantity());
+            }
+        }
+        if (client.hasDurableSellSafety()) throw new IllegalStateException("No broker long position for signal exit");
         return trackedQty;
     }
 
@@ -609,6 +607,7 @@ final class ExitEvaluator {
             for (var alpacaPos : allPositions) {
                 String symbol = alpacaPos.symbol();
                 if (ownedSymbols != null && !ownedSymbols.contains(symbol)) continue;
+                if (!alpacaPos.isConfirmedLong()) continue;
                 double qty = alpacaPos.quantity();
 
                 // Skip if a sell order was already placed this cycle (prevents duplicate sells)
@@ -1148,6 +1147,7 @@ final class ExitEvaluator {
             for (var alpacaPos : alpacaPositions) {
                 String symbol = alpacaPos.symbol();
                 if (ownedSymbols != null && !ownedSymbols.contains(symbol)) continue;
+                if (!alpacaPos.isConfirmedLong()) continue;
                 double qty = alpacaPos.quantity();
                 double marketValue = alpacaPos.marketValue();
                 double entryPrice = alpacaPos.avgEntryPrice();
@@ -1486,6 +1486,9 @@ final class ExitEvaluator {
                     logger.info("{} Urgent exit cleared: {} position no longer on broker", profilePrefix, symbol);
                     continue;
                 }
+                if (!livePos.get().isConfirmedLong()) {
+                    throw new IllegalStateException("Urgent SELL blocked: broker position is not long");
+                }
                 double liveQty = livePos.get().quantity();
                 if (Math.abs(liveQty - exit.quantity()) > 0.001) {
                     logger.warn("{} Urgent exit qty mismatch for {}: internal={} broker={} — using broker qty",
@@ -1562,6 +1565,7 @@ final class ExitEvaluator {
         // Get all positions sorted by P&L (worst first)
         var positions = client.getPositions();
         var sortedPositions = positions.stream()
+            .filter(com.trading.api.model.Position::isConfirmedLong)
             .sorted((a, b) -> Double.compare(
                 a.unrealizedPL(),
                 b.unrealizedPL()
@@ -1657,7 +1661,8 @@ final class ExitEvaluator {
             // Close each position
             for (var position : positions) {
                 String symbol = position.symbol();
-                double qty = Math.abs(position.quantity());
+                if (!position.isConfirmedLong()) continue;
+                double qty = position.quantity();
                 double marketValue = position.marketValue();
                 double entryPrice = position.avgEntryPrice();
 

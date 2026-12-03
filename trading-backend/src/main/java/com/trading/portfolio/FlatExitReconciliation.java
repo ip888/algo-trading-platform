@@ -44,6 +44,46 @@ final class FlatExitReconciliation {
         return Optional.ofNullable(result);
     }
 
+    /** The caller has verified the position is flat and the symbol has no open orders. */
+    static Optional<Fill> amendedFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
+                                     String oldId, String stopId, String clientId, String replacementId) {
+        if (lot.exitClientId() != null || lot.alreadySold() != 0 || !Double.isFinite(lot.quantity())
+                || lot.quantity() <= 0 || oldId == null || oldId.isBlank() || stopId == null
+                || stopId.isBlank() || oldId.equals(stopId) || clientId == null || clientId.isBlank()) {
+            return Optional.empty();
+        }
+        var old = broker.getOrderById(oldId);
+        var stop = broker.getOrderById(stopId);
+        if (!expectedLeg(old, lot, oldId, "limit") || !expectedLeg(stop, lot, stopId, "stop")
+                || !stop.path("replaced_by").asText("").isBlank()) return Optional.empty();
+        var limit = old;
+        if ("replaced".equals(old.path("status").asText())) {
+            String successor = old.path("replaced_by").asText("");
+            if (successor.isBlank() || successor.equals(oldId) || successor.equals(stopId)
+                    || (replacementId != null && !replacementId.equals(successor))
+                    || !quantityMatches(old, "filled_qty", 0)) return Optional.empty();
+            limit = broker.getOrderById(successor);
+            if (!expectedLeg(limit, lot, successor, "limit") || !identified(limit, clientId)
+                    || !oldId.equals(limit.path("replaces").asText())) return Optional.empty();
+        } else if (replacementId != null) {
+            return Optional.empty();
+        }
+        if (!limit.path("replaced_by").asText("").isBlank()) return Optional.empty();
+        if (terminalZero(stop)) return fill(limit, lot, now);
+        if (terminalZero(limit)) return fill(stop, lot, now);
+        return Optional.empty();
+    }
+
+    private static boolean terminalZero(JsonNode order) {
+        return ResilientBrokerClient.isConfirmedNoFillCancellation(order) && quantityMatches(order, "filled_qty", 0);
+    }
+
+    private static boolean expectedLeg(JsonNode leg, ReconciliationLot lot, String brokerId, String type) {
+        return leg != null && brokerId.equals(leg.path("id").textValue())
+                && type.equals(leg.path("type").textValue()) && "sell".equals(leg.path("side").textValue())
+                && lot.symbol().equals(leg.path("symbol").textValue()) && quantityMatches(leg, "qty", lot.quantity());
+    }
+
     private static boolean identified(JsonNode order, String clientId) {
         return order != null && order.isObject() && !clientId.isBlank()
                 && clientId.equals(order.path("client_order_id").asText()) && !order.path("id").asText("").isBlank();

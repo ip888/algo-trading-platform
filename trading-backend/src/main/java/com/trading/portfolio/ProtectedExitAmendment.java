@@ -51,7 +51,7 @@ final class ProtectedExitAmendment {
         require(target != null && stop != null, "Expected a limit and a stop-market leg");
         var positions = client.getPositions();
         require(positions != null && positions.stream().filter(p -> symbol.equals(p.symbol())).count() == 1
-                && positions.stream().anyMatch(p -> symbol.equals(p.symbol()) && p.quantity() == qty),
+                && positions.stream().anyMatch(p -> symbol.equals(p.symbol()) && p.isConfirmedLong() && p.quantity() == qty),
                 "Broker position changed");
         var quote = client.latestExitQuote(symbol);
         require(symbol.equals(quote.path("symbol").textValue()), "Wrong quote symbol");

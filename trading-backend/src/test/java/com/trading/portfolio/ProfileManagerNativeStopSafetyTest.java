@@ -102,6 +102,29 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         verify(mockClient, never()).cancelOrder(anyString());
     }
 
+    @Test void timedExitPreservesAnExistingOrNewlyObservedBracket() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        var bracket = MAPPER.readTree("""
+            [{"id":"working-stop","side":"sell","type":"stop","order_class":"bracket"}]
+            """);
+        var empty = MAPPER.createArrayNode();
+        when(mockClient.getOpenOrders("SPY")).thenReturn(bracket, empty, bracket, empty, empty);
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
+        assertFalse(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
+        assertTrue(evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void timedExitReadFailureCannotCancelAWorkingOrder() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("SPY")).thenThrow(new IllegalStateException("unavailable"));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertThrows(IllegalStateException.class, () -> evaluator.prepareTimeDecayExit("[MAIN]", "SPY", 2));
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void fullPositionExitUsesLiveQuantityAndUnknownStateDoesNotFallBack() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",2,100,99)));

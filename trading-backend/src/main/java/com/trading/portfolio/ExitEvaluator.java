@@ -195,6 +195,29 @@ final class ExitEvaluator {
         }
     }
 
+    /** A planned capital-release exit must not tear down a working order group. */
+    boolean prepareTimeDecayExit(String profilePrefix, String symbol, double expectedQuantity) {
+        if (!client.hasDurableSellSafety()) {
+            cancelExistingOrders(profilePrefix, symbol);
+            return true;
+        }
+        var orders = client.getOpenOrders(symbol);
+        if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
+        if (!orders.isEmpty()) {
+            logger.warn("{} {} time-decay exit deferred while existing broker orders are reconciled",
+                profilePrefix, symbol);
+            return false;
+        }
+        var liveQuantity = sellableQuantity(symbol, expectedQuantity);
+        if (!Double.isFinite(expectedQuantity) || expectedQuantity <= 0 || liveQuantity != expectedQuantity) {
+            throw new IllegalStateException("Time-decay exit quantity changed; re-evaluate next cycle");
+        }
+        // A stop can fill or be installed during the position read. Never cancel a newly seen order.
+        var after = client.getOpenOrders(symbol);
+        if (after == null || !after.isArray()) throw new IllegalStateException("Unknown broker order state");
+        return after.isEmpty();
+    }
+
     /** Only terminal no-fill cancellation permits a replacement SELL. */
     static boolean isTerminalCancelWithoutFill(com.fasterxml.jackson.databind.JsonNode order) {
         return com.trading.api.ResilientBrokerClient.isConfirmedNoFillCancellation(order);
@@ -727,19 +750,20 @@ final class ExitEvaluator {
                         String tdReason = timeDecayExitManager.getExitReason(position, currentPrice);
                         logger.info("{} ⏰ TIME-DECAY EXIT: {} — {}", profilePrefix, symbol, tdReason);
                         try {
-                            cancelExistingOrders(profilePrefix, symbol);
-                            client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
-                            currentPrice = filledExitPrice(symbol, currentPrice);
-                            double tdPnl = (currentPrice - entryPrice) * qty;
-                            portfolio.setPosition(symbol, Optional.empty());
-                            clearPositionTracking(symbol);
-                            database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tdPnl, brokerName, "time_decay");
-                            updateDailyPnLFn.accept(profilePrefix, tdPnl);
-                            applyPostExitCooldown(symbol, currentPrice, tdPnl, profilePrefix, "TIME_DECAY");
-                            TradingWebSocketHandler.broadcastActivity(
-                                String.format("[%s] ⏰ TIME-DECAY EXIT: %s — %s", profile.name(), symbol, tdReason), "WARN");
-                            riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
-                            continue;
+                            if (prepareTimeDecayExit(profilePrefix, symbol, qty)) {
+                                client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                                currentPrice = filledExitPrice(symbol, currentPrice);
+                                double tdPnl = (currentPrice - entryPrice) * qty;
+                                portfolio.setPosition(symbol, Optional.empty());
+                                clearPositionTracking(symbol);
+                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tdPnl, brokerName, "time_decay");
+                                updateDailyPnLFn.accept(profilePrefix, tdPnl);
+                                applyPostExitCooldown(symbol, currentPrice, tdPnl, profilePrefix, "TIME_DECAY");
+                                TradingWebSocketHandler.broadcastActivity(
+                                    String.format("[%s] ⏰ TIME-DECAY EXIT: %s — %s", profile.name(), symbol, tdReason), "WARN");
+                                riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
+                                continue;
+                            }
                         } catch (Exception e) {
                             logger.error("{} Time-decay exit failed for {}: {}", profilePrefix, symbol, e.getMessage());
                         }
@@ -891,6 +915,7 @@ final class ExitEvaluator {
                                     profile.name(), symbol, exitDecision.reason()),
                                 "ERROR"
                             );
+                            if (stopThreshold != null) continue;
                         }
                     }
                     // ========== REGIME-AWARE EXIT / STOP TIGHTENING ==========

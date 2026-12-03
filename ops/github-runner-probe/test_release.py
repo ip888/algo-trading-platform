@@ -92,6 +92,42 @@ class ReleaseGatesTest(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertNotEqual(first, maintenance)
 
+    def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
+        sha = "a" * 40
+        digest = "sha256:" + "b" * 64
+        machine = self.machine()
+        machine["image_ref"] = {"digest": digest}
+        machine["config"]["restart"] = {"policy": "always"}
+        state = {"machine": machine["id"], "volume": "test-volume", "sha": sha,
+                 "deployment_id": sha + "-" + "0" * 16}
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
+                                 "admin_token_configured", "maintenance_active"), True)
+        clock = [0]
+        completed_at = [0, 10, 10, 10, 50, 65]
+        sampled = []
+        def read_probe(token, current_machine, source):
+            if source == "unlock":
+                self.assertEqual(len(completed_at), len(sampled))
+                return {"maintenance_released": True}
+            heartbeat = completed_at[len(sampled)]
+            sampled.append(heartbeat)
+            return {**healthy, "profile_cycle_age_seconds": clock[0] - heartbeat}
+        def sleep(seconds):
+            clock[0] += seconds
+        with patch.object(release, "STATE") as saved, \
+                patch.dict("os.environ", {"GITHUB_SHA": sha, "EXPECTED_IMAGE": "test@" + digest,
+                                          "EXPECTED_MACHINE_DIGEST": digest}), \
+                patch.object(release, "credentials", return_value=("test", [machine])), \
+                patch.object(release, "execute", side_effect=read_probe), \
+                patch.object(release, "maintenance_source", return_value="unlock") as unlock, \
+                patch.object(release.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(release.time, "sleep", side_effect=sleep):
+            saved.read_text.return_value = release.json.dumps(state)
+            release.verify()
+            unlock.assert_called_once_with("complete", state["deployment_id"])
+
     def test_missing_completion_nonzero_exit_and_signal_are_rejected(self):
         for reply in ({"stdout": "{}"}, {"stdout": '{"completed":true}', "exit_code": 1},
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):

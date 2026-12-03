@@ -41,6 +41,32 @@ class PositionProtectionAuditorSafetyTest {
     }
 
     @Test
+    void inconsistentFillEvidenceCannotProveProtection() throws Exception {
+        var orders = JSON.createArrayNode();
+        var stop = orders.addObject().put("symbol", "SPY").put("side", "sell")
+            .put("type", "stop").put("status", "partially_filled").put("qty", "2");
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1));
+        stop.putNull("filled_qty");
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1));
+        for (String fill : new String[]{"", "-1", "0", "2", "3", "NaN"}) {
+            stop.put("filled_qty", fill);
+            assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1), fill);
+        }
+        stop.put("status", "new").put("filled_qty", "0.5");
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1));
+    }
+
+    @Test
+    void fractionalShortfallCannotBeRoundedIntoFullProtection() throws Exception {
+        var orders = JSON.readTree("""
+            [{"symbol":"SPY","side":"sell","type":"limit","status":"partially_filled",
+              "qty":"1.000000002","filled_qty":"0.000000001"}]
+            """);
+        assertTrue(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 1.000000001));
+        assertFalse(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 1.000000002));
+    }
+
+    @Test
     void heldBracketStopDoesNotProtectPartiallyFilledParent() throws Exception {
         var heldOrders = JSON.readTree("""
             [{"symbol":"SPY","side":"sell","type":"stop","status":"held",

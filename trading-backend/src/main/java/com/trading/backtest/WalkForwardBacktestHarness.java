@@ -340,15 +340,26 @@ public final class WalkForwardBacktestHarness {
             equityCurve.add(new double[]{t.getEpochSecond(), equity + openPositionsValue(t)});
         }
 
-        // Force-close anything still open at the end of the window so the report is complete.
+        if (prevStep != null) {
+            finishWindow(prevStep, end);
+        }
+
+        return BacktestReportGenerator.generate(closedTrades, initialCapital, equity, equityCurve);
+    }
+
+    void finishWindow(Instant lastStep, Instant end) {
+        // Observe the remaining completed bars before liquidating at the exclusive boundary.
+        Instant finalObservation = end.minusNanos(1);
+        simNow = finalObservation;
+        replayClient.advanceTo(finalObservation);
         for (String symbol : new ArrayList<>(openPositions.keySet())) {
-            double price = latestClose(symbol, end);
+            if (intrabarExits && scanIntrabarExit(symbol, lastStep, finalObservation)) continue;
+            double price = latestClose(symbol, finalObservation);
             if (!Double.isNaN(price)) {
                 closePosition(symbol, price, "END_OF_REPLAY_WINDOW", end);
             }
         }
-
-        return BacktestReportGenerator.generate(closedTrades, initialCapital, equity, equityCurve);
+        equityCurve.add(new double[]{end.getEpochSecond(), equity + openPositionsValue(finalObservation)});
     }
 
     private void tryEnter(String symbol, double price, MarketRegimeDetector.MarketRegimeAnalysis regime, Instant t) {

@@ -192,9 +192,16 @@ public class ResilientBrokerClient {
             }
             return;
         }
+        if (("partially_filled".equals(status) || "canceled".equals(status) || "expired".equals(status))
+                && Double.isFinite(filled) && filled > 0 && filled < intent.quantity()) {
+            double averagePrice = order.path("filled_avg_price").asDouble(Double.NaN);
+            if (Double.isFinite(averagePrice) && averagePrice > 0) {
+                db.checkpointPartialSell(broker, symbol, intent.clientOrderId(), filled, averagePrice);
+            }
+        }
         if (("canceled".equals(status) || "rejected".equals(status) || "expired".equals(status))
                 && filled == 0) {
-            db.releaseBrokerExitIntent(broker, symbol, intent.clientOrderId());
+            db.releaseUnfilledBrokerExitIntent(broker, symbol, intent.clientOrderId());
             throw new IllegalStateException("SELL order terminated without a fill; reassess broker position");
         }
         throw new IllegalStateException("SELL order " + intent.clientOrderId()

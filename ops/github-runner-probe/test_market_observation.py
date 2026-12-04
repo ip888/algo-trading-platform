@@ -199,10 +199,25 @@ class MarketAndEquityObservationTest(unittest.TestCase):
                  'equity':[100,110,99]}
         result=market.equity_summary(history,self.info(),market.instant('2026-12-01T14:42:00Z'))
         self.assertAlmostEqual(.1,result['observed_unadjusted_drawdown'])
+        self.assertAlmostEqual(-.01,result['observed_unadjusted_equity_change'])
+        self.assertEqual('observed_unadjusted',result['status'])
+        self.assertTrue(result['coverage']['regular_session_to_cutoff_complete'])
         self.assertIsNone(result['performance_return'])
         self.assertEqual('unknown',result['cash_flow_adjustment'])
         self.assertEqual('unknown',result['fees'])
         self.assertEqual('unknown_or_insufficient',market.equity_summary({},self.info(),market.instant('2026-12-01T14:42:00Z'))['status'])
+
+    def test_fresh_equity_with_late_baseline_or_missing_sample_is_partial(self):
+        cutoff=market.instant('2026-12-01T14:42:00Z')
+        for minutes,lag,gaps in ((('35','40'),300,0),(('30','40'),0,1),(('30','35'),0,0)):
+            with self.subTest(minutes=minutes):
+                history={'timestamp':[market.instant('2026-12-01T14:'+minute+':00Z').timestamp() for minute in minutes],
+                         'equity':[100,101]}
+                result=market.equity_summary(history,self.info(),cutoff)
+                self.assertEqual('partial_unadjusted',result['status'])
+                self.assertEqual({'regular_session_to_cutoff_complete':False,'opening_baseline_lag_seconds':lag,
+                                  'irregular_interval_count':gaps},result['coverage'])
+                self.assertIsNone(result['performance_return'])
 
     def test_sqlite_reads_only_active_broker_without_writes(self):
         with tempfile.TemporaryDirectory() as directory:

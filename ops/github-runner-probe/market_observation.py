@@ -251,9 +251,18 @@ def equity_summary(history,session_info,now):
         for _,e in points:
             peak=max(peak,e);drawdown=max(drawdown,(peak-e)/peak)
         age=(closed-points[-1][0]).total_seconds()
-        result.update({'status':'observed_unadjusted' if age<=600 else 'stale_unadjusted','age_seconds':age,
+        baseline_lag=(points[0][0]-opened).total_seconds()
+        expected_step=dt.timedelta(minutes=5)
+        irregular_intervals=sum(right[0]-left[0]!=expected_step for left,right in zip(points,points[1:]))
+        coverage_complete=baseline_lag==0 and age<expected_step.total_seconds() and irregular_intervals==0
+        result.update({'status':'stale_unadjusted' if age>600 else
+                       'observed_unadjusted' if coverage_complete else 'partial_unadjusted','age_seconds':age,
+            'coverage':{'regular_session_to_cutoff_complete':coverage_complete,
+                        'opening_baseline_lag_seconds':baseline_lag,
+                        'irregular_interval_count':irregular_intervals},
             'first_timestamp':stamp(points[0][0]),'last_timestamp':stamp(points[-1][0]),
             'first_equity':points[0][1],'last_equity':points[-1][1],'sample_count':len(points),
+            'observed_unadjusted_equity_change':points[-1][1]/points[0][1]-1,
             'observed_unadjusted_drawdown':drawdown,
             'interpretation':'Cash transfers can affect this raw equity series; not certified strategy drawdown.'})
     except (ValueError,TypeError,KeyError,OverflowError):result['status']='unknown_or_insufficient'

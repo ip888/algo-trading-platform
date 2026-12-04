@@ -23,13 +23,47 @@ final class FlatExitReconciliation {
             return fill(order, lot, now);
         }
         if (lot.entryClientId() == null) return Optional.empty();
-        var parent = filledBracketParent(broker, lot);
+        return bracketFill(broker, lot, now, lot.entryClientId(), false);
+    }
+
+    static Optional<Fill> legacyBracketFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
+            com.trading.persistence.TradeDatabase.BrokerEntryIntent intent) {
+        if (lot.entryClientId() != null || lot.exitClientId() != null || lot.alreadySold() != 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
+                || !Double.isFinite(lot.price()) || lot.price() <= 0
+                || intent == null || !"alpaca".equals(intent.broker()) || !lot.symbol().equals(intent.symbol())
+                || !"ACKNOWLEDGED".equals(intent.state()) || lot.quantity() != intent.intendedQty()
+                || intent.clientOrderId() == null || !intent.clientOrderId().startsWith("atp_")
+                || !intent.clientOrderId().matches("[A-Za-z0-9_-]{1,48}")) return Optional.empty();
+        return bracketFill(broker, lot, now, intent.clientOrderId(), true);
+    }
+
+    private static Optional<Fill> bracketFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
+            String entryId, boolean verifyLegacyEntry) {
+        var parent = filledBracketParent(broker, lot, entryId);
         if (parent == null) return Optional.empty();
+        if (verifyLegacyEntry) {
+            try {
+                Instant filledAt = Instant.parse(parent.path("filled_at").asText());
+                if (filledAt.isAfter(lot.entryTime()) || filledAt.isBefore(lot.entryTime().minusSeconds(60))
+                        || !quantityMatches(parent, "filled_avg_price", lot.price())) return Optional.empty();
+            } catch (java.time.DateTimeException invalid) {
+                return Optional.empty();
+            }
+        }
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2
                 || legs.get(0).path("id").equals(legs.get(1).path("id"))
                 || !legs.get(0).path("replaces").asText("").isBlank()
                 || !legs.get(1).path("replaces").asText("").isBlank()) return Optional.empty();
+        if (verifyLegacyEntry) {
+            var first = legs.get(0).path("type").asText();
+            var second = legs.get(1).path("type").asText();
+            if (!(first.equals("limit") && second.equals("stop")
+                    || first.equals("stop") && second.equals("limit"))) return Optional.empty();
+            if (legs.get(0).path("id").equals(parent.path("id"))
+                    || legs.get(1).path("id").equals(parent.path("id"))) return Optional.empty();
+        }
         return reconcileTerminalPair(legs.get(0), legs.get(1), lot, now);
     }
 
@@ -40,7 +74,7 @@ final class FlatExitReconciliation {
         if (lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
                 || !Double.isFinite(lot.quantity()) || !Double.isFinite(remainingQuantity)
                 || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) return Optional.empty();
-        var parent = filledBracketParent(broker, lot);
+        var parent = filledBracketParent(broker, lot, lot.entryClientId());
         if (parent == null) return Optional.empty();
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2) return Optional.empty();
@@ -73,11 +107,11 @@ final class FlatExitReconciliation {
         return order.path("replaces").asText("").isBlank() && order.path("replaced_by").asText("").isBlank();
     }
 
-    private static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot) {
-        var entry = broker.getOrderByClientOrderId(lot.entryClientId());
-        if (!identified(entry, lot.entryClientId())) return null;
+    private static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot, String entryId) {
+        var entry = broker.getOrderByClientOrderId(entryId);
+        if (!identified(entry, entryId)) return null;
         var parent = broker.getOrderById(entry.path("id").asText());
-        if (!identified(parent, lot.entryClientId()) || !entry.path("id").equals(parent.path("id"))
+        if (!identified(parent, entryId) || !entry.path("id").equals(parent.path("id"))
                 || !"bracket".equals(parent.path("order_class").asText()) || !"buy".equals(parent.path("side").asText())
                 || !"filled".equals(parent.path("status").asText()) || !lot.symbol().equals(parent.path("symbol").asText())
                 || !quantityMatches(parent, "qty", lot.quantity()) || !quantityMatches(parent, "filled_qty", lot.quantity())) return null;

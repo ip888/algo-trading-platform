@@ -1782,27 +1782,45 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt, double fillPrice) {
+        return closeReconciledLot(broker, lot, filledAt, fillPrice, null);
+    }
+
+    public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt,
+            double fillPrice, String legacyEntryId) {
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
-                    status='CLOSED', exit_reason='reconciliation'
+                    status='CLOSED', exit_reason='reconciliation', entry_client_order_id=COALESCE(entry_client_order_id, ?)
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
                   AND observed_take_profit_id IS ? AND observed_take_profit_qty=?
                   AND COALESCE(observed_take_profit_avg_price,0)=?
                   AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
+                  AND (? IS NULL OR (entry_client_order_id IS NULL AND entry_time=? AND entry_price=?
+                      AND EXISTS (SELECT 1 FROM broker_entry_intents e
+                                  WHERE e.broker=trades.broker AND e.symbol=trades.symbol
+                                    AND e.client_order_id=? AND e.state='ACKNOWLEDGED' AND e.intended_qty=trades.quantity)
+                      AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.entry_client_order_id=?)
+                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
+                                      WHERE x.broker=trades.broker AND x.symbol=trades.symbol)))
                 """)) {
             stmt.setString(1, filledAt.toString());
             stmt.setDouble(2, fillPrice);
             stmt.setDouble(3, fillPrice);
-            stmt.setLong(4, lot.id());
-            stmt.setString(5, broker);
-            stmt.setString(6, lot.symbol());
-            stmt.setDouble(7, lot.quantity());
-            stmt.setString(8, lot.observedTargetId());
-            stmt.setDouble(9, lot.observedTargetQty());
-            stmt.setDouble(10, lot.observedTargetPrice());
-            stmt.setString(11, lot.symbol());
-            stmt.setString(12, broker);
+            stmt.setString(4, legacyEntryId);
+            stmt.setLong(5, lot.id());
+            stmt.setString(6, broker);
+            stmt.setString(7, lot.symbol());
+            stmt.setDouble(8, lot.quantity());
+            stmt.setString(9, lot.observedTargetId());
+            stmt.setDouble(10, lot.observedTargetQty());
+            stmt.setDouble(11, lot.observedTargetPrice());
+            stmt.setString(12, lot.symbol());
+            stmt.setString(13, broker);
+            stmt.setString(14, legacyEntryId);
+            stmt.setString(15, lot.entryTime().toString());
+            stmt.setDouble(16, lot.price());
+            stmt.setString(17, legacyEntryId);
+            stmt.setString(18, legacyEntryId);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot close reconciled lot", e);

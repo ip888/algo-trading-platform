@@ -138,7 +138,7 @@ class DurableSellReconciliationTest {
         when(broker.getPositions()).thenReturn(java.util.List.of(
             new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
         when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
-            {"status":"partially_filled","filled_qty":"1"}
+            {"status":"partially_filled","filled_qty":"1","filled_avg_price":"489.50"}
             """));
         String clientOrderId;
         try (var db = new TradeDatabase(path)) {
@@ -156,9 +156,26 @@ class DurableSellReconciliationTest {
             restarted.enableDurableSellSafety(db, "alpaca");
             assertThrows(IllegalStateException.class,
                 () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
+            when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(JSON.readTree("""
+                {"status":"canceled","filled_qty":"0"}
+                """));
+            assertThrows(IllegalStateException.class,
+                () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
             assertEquals(clientOrderId, db.getBrokerExitIntent("alpaca", "SPY").clientOrderId());
         }
-        verify(broker, times(2)).getOrderByClientOrderId(clientOrderId);
+        try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path);
+             var stmt = conn.prepareStatement("""
+                 SELECT observed_fill_qty, observed_fill_avg_price
+                   FROM broker_exit_intents WHERE client_order_id=?
+                 """)) {
+            stmt.setString(1, clientOrderId);
+            try (var rows = stmt.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(1.0, rows.getDouble(1));
+                assertEquals(489.50, rows.getDouble(2));
+            }
+        }
+        verify(broker, times(3)).getOrderByClientOrderId(clientOrderId);
         verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), eq("sell"),
             eq("market"), eq("day"), isNull(), eq(clientOrderId));
         verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), anyString(),

@@ -10,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Verifies the clock-scoping semantics that make replay valid: at any simulated "now",
- * getBars/getMarketHistory/getLatestBar must only see data strictly before that instant —
+ * getBars/getMarketHistory/getLatestBar must only see aggregates completed by that instant —
  * exactly like the live bot never seeing the future. This is the highest-risk new mechanic
  * in the walk-forward backtest harness (see WalkForwardBacktestHarness class Javadoc).
  */
@@ -21,16 +21,17 @@ class HistoricalReplayBrokerClientTest {
     }
 
     @Test
-    void getBarsOnlyReturnsBarsStrictlyBeforeSimulatedNow() {
+    void intradayBarsAppearAtCompletionRatherThanAtTheirOpeningTimestamp() {
         var client = new HistoricalReplayBrokerClient(Instant.ofEpochSecond(1000));
         var series = List.of(bar(100, 1.0), bar(200, 2.0), bar(300, 3.0), bar(400, 4.0), bar(500, 5.0));
         client.loadBars("TEST", "15Min", series);
 
-        client.advanceTo(Instant.ofEpochSecond(350));
+        client.advanceTo(Instant.ofEpochSecond(1199));
         List<Bar> visible = client.getBars("TEST", "15Min", 10);
 
-        assertEquals(3, visible.size(), "should see only the 3 bars before t=350");
-        assertEquals(3.0, visible.get(visible.size() - 1).close(), "last visible bar should be the t=300 one");
+        assertEquals(List.of(bar(100, 1.0), bar(200, 2.0)), visible);
+        client.advanceTo(Instant.ofEpochSecond(1200));
+        assertEquals(3, client.getBars("TEST", "15Min", 10).size());
     }
 
     @Test
@@ -39,7 +40,7 @@ class HistoricalReplayBrokerClientTest {
         var series = List.of(bar(100, 1.0), bar(200, 2.0), bar(300, 3.0), bar(400, 4.0), bar(500, 5.0));
         client.loadBars("TEST", "15Min", series);
 
-        client.advanceTo(Instant.ofEpochSecond(600));
+        client.advanceTo(Instant.ofEpochSecond(1500));
         List<Bar> visible = client.getBars("TEST", "15Min", 2);
 
         assertEquals(2, visible.size());
@@ -55,10 +56,10 @@ class HistoricalReplayBrokerClientTest {
 
         assertEquals(0, client.getBars("TEST", "15Min", 10).size(), "nothing visible before the first bar");
 
-        client.advanceTo(Instant.ofEpochSecond(250));
+        client.advanceTo(Instant.ofEpochSecond(1150));
         assertEquals(2, client.getBars("TEST", "15Min", 10).size());
 
-        client.advanceTo(Instant.ofEpochSecond(1000));
+        client.advanceTo(Instant.ofEpochSecond(1500));
         assertEquals(3, client.getBars("TEST", "15Min", 10).size(), "all bars visible once clock passes them");
     }
 
@@ -68,7 +69,7 @@ class HistoricalReplayBrokerClientTest {
         client.loadBars("TEST", "1Day", List.of(bar(100, 10.0), bar(900_000, 99.0)));
         client.loadBars("TEST", "1Min", List.of(bar(200, 1.0), bar(300, 2.0), bar(400, 3.0)));
 
-        client.advanceTo(Instant.ofEpochSecond(350));
+        client.advanceTo(Instant.ofEpochSecond(360));
         var latest = client.getLatestBar("TEST");
 
         assertTrue(latest.isPresent());
@@ -76,15 +77,18 @@ class HistoricalReplayBrokerClientTest {
     }
 
     @Test
-    void getMarketHistoryIsAlsoClockScoped() {
-        var client = new HistoricalReplayBrokerClient(Instant.ofEpochSecond(1000));
-        var series = List.of(bar(100, 1.0), bar(200, 2.0), bar(300, 3.0));
-        client.loadBars("TEST", "1Day-history", series);
+    void dailyHistoryDoesNotRevealCurrentSessionCloseAcrossDaylightSavingTransition() {
+        Instant first = Instant.parse("2026-03-08T05:00:00Z");
+        Instant second = Instant.parse("2026-03-09T04:00:00Z");
+        var client = new HistoricalReplayBrokerClient(second.minusSeconds(1));
+        client.loadBars("TEST", "1Day-history", List.of(
+                bar(first.getEpochSecond(), 1), bar(second.getEpochSecond(), 2)));
 
-        client.advanceTo(Instant.ofEpochSecond(250));
-        List<Bar> visible = client.getMarketHistory("TEST", 10);
-
-        assertEquals(2, visible.size());
+        assertTrue(client.getMarketHistory("TEST", 10).isEmpty());
+        client.advanceTo(second);
+        assertEquals(List.of(bar(first.getEpochSecond(), 1)), client.getMarketHistory("TEST", 10));
+        client.advanceTo(Instant.parse("2026-03-09T20:00:00Z"));
+        assertEquals(List.of(bar(first.getEpochSecond(), 1)), client.getMarketHistory("TEST", 10));
     }
 
     @Test

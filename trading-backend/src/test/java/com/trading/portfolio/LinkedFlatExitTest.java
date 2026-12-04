@@ -108,6 +108,24 @@ class LinkedFlatExitTest {
         assertTrue(read.get().isEmpty());
     }
 
+    @Test void replacedTakeProfitCanPartiallyFillBeforeResizedStopClosesRemainder() {
+        var old = sale().put("id", "old").put("type", "limit").put("status", "replaced")
+                .put("filled_qty", "0").put("replaced_by", "next");
+        var stop = sale().put("id", "stop").put("type", "stop").put("qty", "1").put("filled_qty", "1");
+        var next = sale().put("id", "next").put("type", "limit").put("client_order_id", "patch-id")
+                .put("replaces", "old").put("status", "canceled").put("filled_qty", "1")
+                .put("filled_avg_price", "105").put("canceled_at", sold.toString());
+        when(broker.getOrderById("old")).thenReturn(old);
+        when(broker.getOrderById("stop")).thenReturn(stop);
+        when(broker.getOrderById("next")).thenReturn(next);
+        var lot = lot("entry", null);
+        assertEquals(new FlatExitReconciliation.Fill(sold, 102),
+                FlatExitReconciliation.amendedFill(broker, lot, observed, "old", "stop", "patch-id", "next")
+                        .orElseThrow());
+        old.put("filled_qty", "1");
+        assertTrue(FlatExitReconciliation.amendedFill(broker, lot, observed, "old", "stop", "patch-id", "next").isEmpty());
+    }
+
     @Test void originalLegCanFillBeforeAmendmentReachesVenue() {
         var old = sale().put("id", "old").put("type", "limit");
         var stop = sale().put("id", "stop").put("type", "stop").put("status", "canceled").put("filled_qty", "0");

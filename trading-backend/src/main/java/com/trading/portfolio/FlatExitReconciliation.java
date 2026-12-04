@@ -31,9 +31,15 @@ final class FlatExitReconciliation {
                 || !quantityMatches(parent, "qty", lot.quantity()) || !quantityMatches(parent, "filled_qty", lot.quantity())) return Optional.empty();
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2
-                || legs.get(0).path("id").equals(legs.get(1).path("id"))) return Optional.empty();
-        var first = terminalLeg(legs.get(0), lot, now);
-        var second = terminalLeg(legs.get(1), lot, now);
+                || legs.get(0).path("id").equals(legs.get(1).path("id"))
+                || !legs.get(0).path("replaces").asText("").isBlank()
+                || !legs.get(1).path("replaces").asText("").isBlank()) return Optional.empty();
+        return reconcileTerminalPair(legs.get(0), legs.get(1), lot, now);
+    }
+
+    private static Optional<Fill> reconcileTerminalPair(JsonNode limit, JsonNode stop, ReconciliationLot lot, Instant now) {
+        var first = terminalLeg(limit, lot, now);
+        var second = terminalLeg(stop, lot, now);
         if (first.isEmpty() || second.isEmpty()) return Optional.empty();
         var left = first.get();
         var right = second.get();
@@ -54,8 +60,7 @@ final class FlatExitReconciliation {
     private static Optional<TerminalLeg> terminalLeg(JsonNode order, ReconciliationLot lot, Instant now) {
         if (order.path("id").asText("").isBlank() || !lot.symbol().equals(order.path("symbol").asText())
                 || !"sell".equals(order.path("side").asText())
-                || !order.path("replaced_by").asText("").isBlank()
-                || !order.path("replaces").asText("").isBlank()) return Optional.empty();
+                || !order.path("replaced_by").asText("").isBlank()) return Optional.empty();
         if (terminalZero(order)) return Optional.of(new TerminalLeg(BigDecimal.ZERO, BigDecimal.ZERO, null));
         try {
             String status = order.path("status").asText();
@@ -86,7 +91,9 @@ final class FlatExitReconciliation {
         }
         var old = broker.getOrderById(oldId);
         var stop = broker.getOrderById(stopId);
-        if (!expectedLeg(old, lot, oldId, "limit") || !expectedLeg(stop, lot, stopId, "stop")
+        if (!expectedLeg(old, lot, oldId, "limit") || !quantityMatches(old, "qty", lot.quantity())
+                || !expectedLeg(stop, lot, stopId, "stop")
+                || !stop.path("replaces").asText("").isBlank()
                 || !stop.path("replaced_by").asText("").isBlank()) return Optional.empty();
         var limit = old;
         if ("replaced".equals(old.path("status").asText())) {
@@ -95,15 +102,13 @@ final class FlatExitReconciliation {
                     || (replacementId != null && !replacementId.equals(successor))
                     || !quantityMatches(old, "filled_qty", 0)) return Optional.empty();
             limit = broker.getOrderById(successor);
-            if (!expectedLeg(limit, lot, successor, "limit") || !identified(limit, clientId)
+            if (!expectedLeg(limit, lot, successor, "limit") || !quantityMatches(limit, "qty", lot.quantity())
+                    || !identified(limit, clientId)
                     || !oldId.equals(limit.path("replaces").asText())) return Optional.empty();
         } else if (replacementId != null) {
             return Optional.empty();
         }
-        if (!limit.path("replaced_by").asText("").isBlank()) return Optional.empty();
-        if (terminalZero(stop)) return fill(limit, lot, now);
-        if (terminalZero(limit)) return fill(stop, lot, now);
-        return Optional.empty();
+        return reconcileTerminalPair(limit, stop, lot, now);
     }
 
     private static boolean terminalZero(JsonNode order) {
@@ -113,7 +118,7 @@ final class FlatExitReconciliation {
     private static boolean expectedLeg(JsonNode leg, ReconciliationLot lot, String brokerId, String type) {
         return leg != null && brokerId.equals(leg.path("id").textValue())
                 && type.equals(leg.path("type").textValue()) && "sell".equals(leg.path("side").textValue())
-                && lot.symbol().equals(leg.path("symbol").textValue()) && quantityMatches(leg, "qty", lot.quantity());
+                && lot.symbol().equals(leg.path("symbol").textValue());
     }
 
     private static boolean identified(JsonNode order, String clientId) {

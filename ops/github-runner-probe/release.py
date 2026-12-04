@@ -123,7 +123,10 @@ def prepare():
     token, machines = credentials()
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    require_health(execute(token, machine, source), flat=True)
+    preflight = execute(token, machine, source)
+    require_health(preflight, flat=True)
+    if preflight.get("alpaca_market_open") is not False:
+        fail("Release requires Alpaca to confirm that the regular stock session is closed")
     deployment_id=sha+'-'+secrets.token_hex(8)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.

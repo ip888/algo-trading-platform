@@ -64,6 +64,13 @@ try:
     result["positions_response_valid"] = isinstance(positions, list)
     result["orders_response_complete"] = isinstance(orders, list) and len(orders) < 500
     result["account_flat"] = positions == [] and orders == []
+
+    try:
+        clock = get("/v2/clock")
+        is_open = clock.get("is_open") if isinstance(clock, dict) else None
+        result["alpaca_market_open"] = is_open if type(is_open) is bool else None
+    except Exception:
+        result["alpaca_market_open"] = None
 except Exception:
     result["alpaca_live_read_access"] = False
 

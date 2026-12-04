@@ -301,6 +301,12 @@ public class TradeDatabase implements AutoCloseable {
             "Track cumulative partial SELL volume");
         runMigration("ALTER TABLE broker_exit_intents ADD COLUMN observed_fill_avg_price REAL",
             "Track the broker average for cumulative partial SELL volume");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_id TEXT",
+            "Bind an observed partial take-profit to its broker order");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_qty REAL NOT NULL DEFAULT 0",
+            "Persist the cumulative observed take-profit quantity");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_avg_price REAL",
+            "Persist the cumulative observed take-profit average price");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_qty REAL",
             "P0: persist intended entry quantity");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_stop REAL",
@@ -1722,6 +1728,48 @@ public class TradeDatabase implements AutoCloseable {
             throw new IllegalStateException("Cannot load open lot identities", e);
         } finally {
             lock.unlockRead(stamp);
+        }
+    }
+
+    /**
+     * Save broker evidence without changing the lot's booked P&amp;L. Final bracket
+     * reconciliation prices the whole lot from the two terminal broker legs.
+     */
+    public boolean checkpointPartialTakeProfit(String broker, ReconciliationLot lot, String orderId,
+                                               double quantity, double averagePrice) {
+        if (lot.entryClientId() == null || orderId == null || orderId.isBlank()
+                || !Double.isFinite(quantity) || quantity <= 0 || quantity >= lot.quantity()
+                || !Double.isFinite(averagePrice) || averagePrice <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE trades SET observed_take_profit_id=?, observed_take_profit_qty=?,
+                    observed_take_profit_avg_price=?
+                WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
+                  AND quantity=? AND COALESCE(partial_qty_sold,0)=0
+                  AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
+                  AND (observed_take_profit_qty<? OR (observed_take_profit_qty=? AND observed_take_profit_avg_price=?))
+                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
+                """)) {
+            stmt.setString(1, orderId);
+            stmt.setDouble(2, quantity);
+            stmt.setDouble(3, averagePrice);
+            stmt.setLong(4, lot.id());
+            stmt.setString(5, broker);
+            stmt.setString(6, lot.symbol());
+            stmt.setString(7, lot.entryClientId());
+            stmt.setDouble(8, lot.quantity());
+            stmt.setString(9, orderId);
+            stmt.setDouble(10, quantity);
+            stmt.setDouble(11, quantity);
+            stmt.setDouble(12, averagePrice);
+            stmt.setString(13, lot.symbol());
+            stmt.setString(14, broker);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot checkpoint broker take-profit evidence", e);
+        } finally {
+            lock.unlockWrite(stamp);
         }
     }
 

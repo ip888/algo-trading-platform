@@ -137,6 +137,51 @@ class LinkedFlatExitTest {
                 "old", "stop", "patch-id", "unexpected-successor").isEmpty());
     }
 
+    @Test void openBracketPartialFillRequiresMatchingResidualStop() {
+        var parent = mapper.createObjectNode().put("id","parent").put("client_order_id","entry")
+                .put("side","buy").put("order_class","bracket").put("status","filled")
+                .put("symbol","SPY").put("qty","2").put("filled_qty","2");
+        var legs = parent.putArray("legs");
+        var target = sale().put("id", "target").put("type", "limit").put("status", "partially_filled")
+                .put("filled_qty", "1").put("filled_avg_price", "105");
+        var stop = sale().put("id", "stop").put("type", "stop").put("status", "new")
+                .put("qty", "1").put("filled_qty", "0").put("stop_price", "98");
+        legs.add(target).add(stop);
+        when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
+        when(broker.getOrderById("parent")).thenReturn(parent);
+        var lot = lot("entry", null);
+        assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105),
+                FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());
+        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1.5).isEmpty());
+        stop.put("qty", "2");
+        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
+        stop.put("qty", "1");
+        target.put("replaces", "another-target");
+        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
+    }
+
+    @Test void cumulativePartialObservationSurvivesRestartWithoutBookingAgain(@TempDir Path dir) {
+        String path = dir.resolve("bracket.db").toString();
+        ReconciliationLot lot;
+        try (var db = new TradeDatabase(path)) {
+            db.recordTradeWithContext("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102,
+                    "UNKNOWN", 10, 50, "entry");
+            lot = db.openReconciliationLots("alpaca").getFirst();
+            assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
+        }
+        try (var db = new TradeDatabase(path)) {
+            assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 105));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "other", 1, 105));
+            assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
+            assertEquals(0, db.openReconciliationLots("alpaca").getFirst().alreadySold());
+            assertTrue(db.closeReconciledLot("alpaca", lot, sold, 102));
+            assertFalse(db.closeReconciledLot("alpaca", lot, sold, 102));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105));
+        }
+    }
+
     @Test void exitIntentIsBoundToTheExactOpenLotAndBookingIsIdempotent(@TempDir Path dir) {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             db.recordTradeWithContext("SPY","buy","MAIN","alpaca",opened,100,2,99,102,"UNKNOWN",10,50,"entry");

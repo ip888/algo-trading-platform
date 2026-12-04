@@ -68,6 +68,19 @@ class TradeDatabasePartialExitPnLTest {
     }
 
     @Test
+    void invalidAndOversizedFillsCannotChangePersistedPartialProceeds() {
+        open("SPY", 100.0, 10.0);
+        db.recordPartialExitFill("SPY", "alpaca", 6.0, 102.0);
+        db.close();
+        db = new TradeDatabase(TEST_DB);
+        db.recordPartialExitFill("SPY", "alpaca", 6.0, 102.0);
+        db.recordPartialExitFill("SPY", "alpaca", -1.0, 99.0);
+        db.recordPartialExitFill("SPY", "alpaca", 1.0, Double.NaN);
+        db.closeTrade("SPY", Instant.now(), 101.0, 0.0, "alpaca", "stop_loss");
+        assertEquals(16.0, db.getTodayPnL(), 0.001);
+    }
+
+    @Test
     @DisplayName("updateEntryPrice re-anchors the open lot so P&L uses the real fill")
     void entryReanchoredToFill() {
         open("NVDA", 100.0, 10.0);

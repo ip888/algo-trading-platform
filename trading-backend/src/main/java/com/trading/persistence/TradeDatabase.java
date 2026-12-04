@@ -634,12 +634,17 @@ public class TradeDatabase implements AutoCloseable {
      * the REMAINING shares at the final exit and add these proceeds on top.
      */
     public void recordPartialExitFill(String symbol, String broker, double qtySold, double exitPrice) {
+        if (!Double.isFinite(qtySold) || qtySold <= 0 || !Double.isFinite(exitPrice) || exitPrice <= 0) {
+            logger.warn("Ignoring invalid partial exit fill for {} ({})", symbol, broker);
+            return;
+        }
         String sql = """
             UPDATE trades
                SET partial_qty_sold = COALESCE(partial_qty_sold, 0) + ?,
                    partial_pnl      = COALESCE(partial_pnl, 0) + (? - entry_price) * ?
              WHERE id = (SELECT id FROM trades WHERE symbol = ? AND broker = ? AND status = 'OPEN'
                          ORDER BY entry_time DESC LIMIT 1)
+               AND COALESCE(partial_qty_sold, 0) + ? <= quantity
             """;
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement(sql)) {
@@ -648,7 +653,10 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setDouble(3, qtySold);
             stmt.setString(4, symbol);
             stmt.setString(5, broker);
-            stmt.executeUpdate();
+            stmt.setDouble(6, qtySold);
+            if (stmt.executeUpdate() == 0) {
+                logger.warn("Partial exit fill exceeds the open lot or no open lot exists for {} ({})", symbol, broker);
+            }
         } catch (SQLException e) {
             logger.error("recordPartialExitFill failed for {} ({}): {}", symbol, broker, e.getMessage());
         } finally {

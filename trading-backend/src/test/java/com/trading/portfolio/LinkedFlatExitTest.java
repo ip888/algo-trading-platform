@@ -63,6 +63,24 @@ class LinkedFlatExitTest {
         assertEquals(99,FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).orElseThrow().price());
     }
 
+    @Test void reconcilesPartialTakeProfitAndResizedStopAtWeightedPrice() {
+        var parent = mapper.createObjectNode().put("id","parent").put("client_order_id","entry")
+                .put("side","buy").put("order_class","bracket").put("status","filled")
+                .put("symbol","SPY").put("qty","2").put("filled_qty","2");
+        var legs = parent.putArray("legs");
+        var stop = sale().put("id", "stop").put("qty", "1").put("filled_qty", "1");
+        var target = sale().put("id", "target").put("status", "canceled")
+                .put("filled_qty", "1").put("filled_avg_price", "105").put("canceled_at", sold.toString());
+        legs.add(stop).add(target);
+        when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
+        when(broker.getOrderById("parent")).thenReturn(parent);
+        var lot = lot("entry", null);
+        assertEquals(new FlatExitReconciliation.Fill(sold, 102),
+                FlatExitReconciliation.linkedFill(broker, lot, observed).orElseThrow());
+        stop.put("qty", "2").put("filled_qty", "2");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, lot, observed).isEmpty());
+    }
+
     @Test void replaceTimeoutRecoveredOnlyWithReciprocalOrderIdsAndOneFullFill() {
         var old = sale().put("id", "old").put("type", "limit").put("status", "replaced")
                 .put("filled_qty", "0").put("replaced_by", "next");

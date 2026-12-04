@@ -32,16 +32,48 @@ final class FlatExitReconciliation {
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2
                 || legs.get(0).path("id").equals(legs.get(1).path("id"))) return Optional.empty();
-        Fill result = null;
-        for (var leg : legs) {
-            if (!lot.symbol().equals(leg.path("symbol").asText()) || !"sell".equals(leg.path("side").asText())
-                    || leg.path("id").asText("").isBlank()) return Optional.empty();
-            if (ResilientBrokerClient.isConfirmedNoFillCancellation(leg) && quantityMatches(leg, "filled_qty", 0)) continue;
-            var candidate = fill(leg, lot, now);
-            if (candidate.isEmpty() || result != null) return Optional.empty();
-            result = candidate.get();
+        var first = terminalLeg(legs.get(0), lot, now);
+        var second = terminalLeg(legs.get(1), lot, now);
+        if (first.isEmpty() || second.isEmpty()) return Optional.empty();
+        var left = first.get();
+        var right = second.get();
+        var total = left.quantity().add(right.quantity());
+        if (total.compareTo(BigDecimal.valueOf(lot.quantity())) != 0
+                || (left.completedAt() == null && right.completedAt() == null)) return Optional.empty();
+        var time = left.completedAt();
+        if (time == null || (right.completedAt() != null && right.completedAt().isAfter(time))) {
+            time = right.completedAt();
         }
-        return Optional.ofNullable(result);
+        double price = left.proceeds().add(right.proceeds())
+                .divide(total, java.math.MathContext.DECIMAL128).doubleValue();
+        return Double.isFinite(price) && price > 0 ? Optional.of(new Fill(time, price)) : Optional.empty();
+    }
+
+    private record TerminalLeg(BigDecimal quantity, BigDecimal proceeds, Instant completedAt) {}
+
+    private static Optional<TerminalLeg> terminalLeg(JsonNode order, ReconciliationLot lot, Instant now) {
+        if (order.path("id").asText("").isBlank() || !lot.symbol().equals(order.path("symbol").asText())
+                || !"sell".equals(order.path("side").asText())
+                || !order.path("replaced_by").asText("").isBlank()
+                || !order.path("replaces").asText("").isBlank()) return Optional.empty();
+        if (terminalZero(order)) return Optional.of(new TerminalLeg(BigDecimal.ZERO, BigDecimal.ZERO, null));
+        try {
+            String status = order.path("status").asText();
+            boolean completed = "filled".equals(status);
+            if (!completed && !"canceled".equals(status)) return Optional.empty();
+            var quantity = new BigDecimal(order.path("qty").asText());
+            var filled = new BigDecimal(order.path("filled_qty").asText());
+            var price = new BigDecimal(order.path("filled_avg_price").asText());
+            int fillVsRequested = filled.compareTo(quantity);
+            if (filled.signum() <= 0 || price.signum() <= 0
+                    || (completed ? fillVsRequested != 0 : fillVsRequested >= 0)
+                    || quantity.compareTo(BigDecimal.valueOf(lot.quantity())) > 0) return Optional.empty();
+            Instant time = Instant.parse(order.path(completed ? "filled_at" : "canceled_at").asText());
+            if (time.isBefore(lot.entryTime()) || time.isAfter(now)) return Optional.empty();
+            return Optional.of(new TerminalLeg(filled, filled.multiply(price), completed ? time : null));
+        } catch (java.time.DateTimeException | NumberFormatException invalid) {
+            return Optional.empty();
+        }
     }
 
     /** The caller has verified the position is flat and the symbol has no open orders. */

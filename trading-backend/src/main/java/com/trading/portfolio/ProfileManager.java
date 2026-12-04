@@ -1700,7 +1700,21 @@ public class ProfileManager implements Runnable {
             if (durable) {
                 var lots = database.openReconciliationLots(brokerName);
                 for (var lot : lots) {
-                    if (brokerSymbols.contains(lot.symbol())) continue;
+                    if (brokerSymbols.contains(lot.symbol())) {
+                        var held = brokerPositions.stream()
+                            .filter(position -> lot.symbol().equals(position.symbol())).toList();
+                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
+                            unresolved.add(lot.symbol());
+                        } else if (lot.entryClientId() != null && lot.exitClientId() == null && lot.alreadySold() == 0
+                                && held.getFirst().quantity() < lot.quantity()) {
+                            var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
+                            if (partial.isEmpty() || !database.checkpointPartialTakeProfit(brokerName, lot,
+                                    partial.get().orderId(), partial.get().quantity(), partial.get().averagePrice())) {
+                                unresolved.add(lot.symbol());
+                            }
+                        }
+                        continue;
+                    }
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;

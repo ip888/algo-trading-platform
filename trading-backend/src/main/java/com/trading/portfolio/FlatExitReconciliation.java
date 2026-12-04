@@ -22,19 +22,65 @@ final class FlatExitReconciliation {
             return fill(order, lot, now);
         }
         if (lot.entryClientId() == null) return Optional.empty();
-        var entry = broker.getOrderByClientOrderId(lot.entryClientId());
-        if (!identified(entry, lot.entryClientId())) return Optional.empty();
-        var parent = broker.getOrderById(entry.path("id").asText());
-        if (!identified(parent, lot.entryClientId()) || !entry.path("id").equals(parent.path("id"))
-                || !"bracket".equals(parent.path("order_class").asText()) || !"buy".equals(parent.path("side").asText())
-                || !"filled".equals(parent.path("status").asText()) || !lot.symbol().equals(parent.path("symbol").asText())
-                || !quantityMatches(parent, "qty", lot.quantity()) || !quantityMatches(parent, "filled_qty", lot.quantity())) return Optional.empty();
+        var parent = filledBracketParent(broker, lot);
+        if (parent == null) return Optional.empty();
         var legs = parent.path("legs");
         if (!legs.isArray() || legs.size() != 2
                 || legs.get(0).path("id").equals(legs.get(1).path("id"))
                 || !legs.get(0).path("replaces").asText("").isBlank()
                 || !legs.get(1).path("replaces").asText("").isBlank()) return Optional.empty();
         return reconcileTerminalPair(legs.get(0), legs.get(1), lot, now);
+    }
+
+    record PartialTakeProfit(String orderId, double quantity, double averagePrice) {}
+
+    static Optional<PartialTakeProfit> partialTakeProfit(ResilientBrokerClient broker, ReconciliationLot lot,
+                                                         double remainingQuantity) {
+        if (lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
+                || !Double.isFinite(lot.quantity()) || !Double.isFinite(remainingQuantity)
+                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) return Optional.empty();
+        var parent = filledBracketParent(broker, lot);
+        if (parent == null) return Optional.empty();
+        var legs = parent.path("legs");
+        if (!legs.isArray() || legs.size() != 2) return Optional.empty();
+        var limit = "limit".equals(legs.get(0).path("type").asText()) ? legs.get(0) : legs.get(1);
+        var stop = limit == legs.get(0) ? legs.get(1) : legs.get(0);
+        String limitId = limit.path("id").asText("");
+        String stopId = stop.path("id").asText("");
+        if (limitId.isBlank() || stopId.isBlank() || limitId.equals(stopId)
+                || !expectedLeg(limit, lot, limitId, "limit") || !expectedLeg(stop, lot, stopId, "stop")
+                || !isOriginalLeg(limit) || !isOriginalLeg(stop)
+                || !"partially_filled".equals(limit.path("status").asText())
+                || !"new".equals(stop.path("status").asText())
+                || !quantityMatches(limit, "qty", lot.quantity())
+                || !quantityMatches(stop, "qty", remainingQuantity)
+                || !quantityMatches(stop, "filled_qty", 0)) return Optional.empty();
+        try {
+            var filled = new BigDecimal(limit.path("filled_qty").asText());
+            var positionDelta = BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity));
+            double average = new BigDecimal(limit.path("filled_avg_price").asText()).doubleValue();
+            double stopPrice = new BigDecimal(stop.path("stop_price").asText()).doubleValue();
+            if (filled.compareTo(positionDelta) != 0 || !Double.isFinite(average) || average <= 0
+                    || !Double.isFinite(stopPrice) || stopPrice <= 0) return Optional.empty();
+            return Optional.of(new PartialTakeProfit(limitId, filled.doubleValue(), average));
+        } catch (NumberFormatException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    private static boolean isOriginalLeg(JsonNode order) {
+        return order.path("replaces").asText("").isBlank() && order.path("replaced_by").asText("").isBlank();
+    }
+
+    private static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot) {
+        var entry = broker.getOrderByClientOrderId(lot.entryClientId());
+        if (!identified(entry, lot.entryClientId())) return null;
+        var parent = broker.getOrderById(entry.path("id").asText());
+        if (!identified(parent, lot.entryClientId()) || !entry.path("id").equals(parent.path("id"))
+                || !"bracket".equals(parent.path("order_class").asText()) || !"buy".equals(parent.path("side").asText())
+                || !"filled".equals(parent.path("status").asText()) || !lot.symbol().equals(parent.path("symbol").asText())
+                || !quantityMatches(parent, "qty", lot.quantity()) || !quantityMatches(parent, "filled_qty", lot.quantity())) return null;
+        return parent;
     }
 
     private static Optional<Fill> reconcileTerminalPair(JsonNode limit, JsonNode stop, ReconciliationLot lot, Instant now) {

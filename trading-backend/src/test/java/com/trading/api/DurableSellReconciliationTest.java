@@ -132,23 +132,36 @@ class DurableSellReconciliationTest {
     }
 
     @Test
-    void partiallyFilledSellDoesNotReleaseOrderLock(@TempDir Path dir) throws Exception {
-        try (var db = new TradeDatabase(dir.resolve("partial.db").toString())) {
-            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
-            when(broker.getPositions()).thenReturn(java.util.List.of(
-                new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
-            when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
-                {"status":"partially_filled","filled_qty":"1"}
-                """));
+    void partiallyFilledSellRetainsOrderLockAcrossRestart(@TempDir Path dir) throws Exception {
+        String path = dir.resolve("partial.db").toString();
+        BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(broker.getPositions()).thenReturn(java.util.List.of(
+            new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
+        when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+            {"status":"partially_filled","filled_qty":"1"}
+            """));
+        String clientOrderId;
+        try (var db = new TradeDatabase(path)) {
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
             assertThrows(IllegalStateException.class,
                 () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
-            assertThrows(IllegalStateException.class,
-                () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
-            assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
-            verify(broker, times(1)).placeOrderTracked(eq("SPY"), eq(2.0), eq("sell"),
-                eq("market"), eq("day"), isNull(), anyString());
+            clientOrderId = db.getBrokerExitIntent("alpaca", "SPY").clientOrderId();
         }
+
+        when(broker.getPositions()).thenReturn(java.util.List.of(
+            new com.trading.api.model.Position("SPY", 1.0, 490.0, 490.0, 0.0)));
+        try (var db = new TradeDatabase(path)) {
+            var restarted = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            restarted.enableDurableSellSafety(db, "alpaca");
+            assertThrows(IllegalStateException.class,
+                () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
+            assertEquals(clientOrderId, db.getBrokerExitIntent("alpaca", "SPY").clientOrderId());
+        }
+        verify(broker, times(2)).getOrderByClientOrderId(clientOrderId);
+        verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), eq("sell"),
+            eq("market"), eq("day"), isNull(), eq(clientOrderId));
+        verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), anyString(),
+            anyString(), anyString(), isNull(), anyString());
     }
 }

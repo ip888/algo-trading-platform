@@ -131,7 +131,7 @@ public final class PositionProtectionAuditor {
                     continue;
                 }
 
-                // A stop must be an active SELL with enough remaining quantity.
+                // Each protective SELL must match the remaining position quantity.
                 // A BUY stop, stale/canceled order, or a stop for one share cannot
                 // protect an unrelated or larger position.
                 boolean hasStopLoss = hasSufficientBrokerStop(orders, symbol, position.quantity());
@@ -225,7 +225,7 @@ public final class PositionProtectionAuditor {
                 if (qty.signum() <= 0 || filled.signum() < 0 || (partial && filled.signum() == 0)
                         || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) continue;
                 int coverage = qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty));
-                if (exactStopMarket ? coverage == 0 : coverage >= 0) return true;
+                if (coverage == 0) return true;
             } catch (NumberFormatException e) {
                 // Unknown quantity cannot prove protection.
             }

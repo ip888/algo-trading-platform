@@ -44,6 +44,21 @@ class PositionProtectionAuditorSafetyTest {
     }
 
     @Test
+    void oversizedProtectiveLegsDoNotConfirmProtectionAfterPartialExit() throws Exception {
+        var orders = JSON.readTree("""
+            [{"symbol":"SPY","side":"sell","type":"stop","status":"new",
+              "qty":"3","filled_qty":"0","stop_price":"90"},
+             {"symbol":"SPY","side":"sell","type":"limit","status":"partially_filled",
+              "qty":"4","filled_qty":"1"}]
+            """);
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
+        assertFalse(PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(orders, "SPY", 2, 90));
+        assertFalse(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 2));
+        assertTrue(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 3));
+        assertTrue(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 3));
+    }
+
+    @Test
     void malformedAndMissingOrdersCannotProveProtection() throws Exception {
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(JSON.readTree("{}"), "SPY", 1));
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(JSON.readTree("[]"), "SPY", 1));

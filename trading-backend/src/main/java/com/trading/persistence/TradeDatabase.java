@@ -297,6 +297,10 @@ public class TradeDatabase implements AutoCloseable {
             "Persist broker entry identity on the actual lot");
         runMigration("ALTER TABLE broker_exit_intents ADD COLUMN trade_id INTEGER",
             "Bind durable exits to the open lot at claim time");
+        runMigration("ALTER TABLE broker_exit_intents ADD COLUMN observed_fill_qty REAL NOT NULL DEFAULT 0",
+            "Track cumulative partial SELL volume");
+        runMigration("ALTER TABLE broker_exit_intents ADD COLUMN observed_fill_avg_price REAL",
+            "Track the broker average for cumulative partial SELL volume");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_qty REAL",
             "P0: persist intended entry quantity");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_stop REAL",
@@ -1791,6 +1795,32 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public void checkpointPartialSell(String broker, String symbol, String id, double quantity, double averagePrice) {
+        if (!Double.isFinite(quantity) || quantity <= 0 || !Double.isFinite(averagePrice) || averagePrice <= 0) {
+            throw new IllegalArgumentException("Invalid cumulative partial SELL execution");
+        }
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE broker_exit_intents
+                   SET observed_fill_qty=?, observed_fill_avg_price=?
+                 WHERE broker=? AND symbol=? AND client_order_id=? AND state<>'CONSUMED'
+                   AND observed_fill_qty<? AND quantity>?
+                """)) {
+            stmt.setDouble(1, quantity);
+            stmt.setDouble(2, averagePrice);
+            stmt.setString(3, broker);
+            stmt.setString(4, symbol);
+            stmt.setString(5, id);
+            stmt.setDouble(6, quantity);
+            stmt.setDouble(7, quantity);
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot persist cumulative partial SELL execution", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     /**
      * Mark a confirmed SELL fill as consumed exactly once. A second caller must
      * never reuse that same broker execution as its own successful SELL.
@@ -1814,14 +1844,24 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public void releaseBrokerExitIntent(String broker, String symbol, String id) {
+        releaseBrokerExitIntent(broker, symbol, id, false);
+    }
+
+    public void releaseUnfilledBrokerExitIntent(String broker, String symbol, String id) {
+        releaseBrokerExitIntent(broker, symbol, id, true);
+    }
+
+    private void releaseBrokerExitIntent(String broker, String symbol, String id, boolean requireUnfilled) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
             DELETE FROM broker_exit_intents WHERE broker=? AND symbol=? AND client_order_id=?
+              AND (?=0 OR (observed_fill_qty=0 AND state<>'CONSUMED'))
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
-            if (ps.executeUpdate() != 1) throw new IllegalStateException("SELL intent missing");
+            ps.setBoolean(4, requireUnfilled);
+            if (ps.executeUpdate() != 1) throw new IllegalStateException("SELL intent missing or contains execution evidence");
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot release durable SELL intent", e);
         } finally {

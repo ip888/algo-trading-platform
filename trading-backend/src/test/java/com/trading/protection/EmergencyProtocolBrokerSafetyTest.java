@@ -31,7 +31,7 @@ class EmergencyProtocolBrokerSafetyTest {
         var report = protocol.trigger("test pending entry fill race");
         assertEquals(false, report.get("success"));
         assertEquals(false, report.get("alpacaOrdersCancelled"));
-        verify(broker).cancelAllOrders();
+        verify(broker, never()).cancelAllOrders();
         verify(broker, never()).placeOrder(anyString(), anyDouble(), anyString(),
             anyString(), anyString(), any());
     }
@@ -54,6 +54,16 @@ class EmergencyProtocolBrokerSafetyTest {
     }
 
     @Test
+    void orderAppearingAtFinalReadPreventsFalseSuccess() throws Exception {
+        var broker = fakeBroker();
+        when(broker.getOpenOrders(null)).thenReturn(JSON.readTree("[]"), JSON.readTree("[{}]"));
+        when(broker.getPositions()).thenReturn(java.util.List.of());
+        var report = new EmergencyProtocol(new ResilientBrokerClient(broker, new SimpleMeterRegistry())).trigger("race");
+        assertEquals(false, report.get("success"));
+        verify(broker, never()).cancelAllOrders();
+    }
+
+    @Test
     void emptyBrokerOrderBookDoesNotForceFalseFlatten(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
         throws Exception {
         BrokerClient broker = fakeBroker();
@@ -63,7 +73,7 @@ class EmergencyProtocolBrokerSafetyTest {
             new ResilientBrokerClient(broker, new SimpleMeterRegistry()));
         var report = protocol.trigger("empty book");
         assertEquals(true, report.get("success"));
-        verify(broker).cancelAllOrders();
+        verify(broker, never()).cancelAllOrders();
         verify(broker, never()).placeOrder(anyString(), anyDouble(), anyString(),
             anyString(), anyString(), any());
     }

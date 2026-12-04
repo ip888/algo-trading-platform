@@ -11,6 +11,8 @@ interface HeartbeatResponse {
 interface PanicResult {
     status: string;
     success?: boolean;
+    alpacaOrdersError?: string;
+    alpacaPositionsError?: string;
     alpacaPositions?: Array<{ symbol: string; quantity: number; status: string }>;
     reason?: string;
 }
@@ -184,7 +186,7 @@ export const SafetyStatus = () => {
                 <button
                     className={`panic-button ${status === 'critical' ? 'suggested' : ''}`}
                     onClick={() => setShowConfirm(true)}
-                    title="Emergency: cancel orders + flatten all positions"
+                    title="Halt new entries and request exits where the broker order book is clear"
                 >
                     <Power size={16} /> PANIC
                 </button>
@@ -200,7 +202,9 @@ export const SafetyStatus = () => {
                 <div className="panic-overlay" onClick={() => setPanicTriggered(false)}>
                     <div className="panic-message" onClick={(e) => e.stopPropagation()}>
                         <AlertTriangle size={48} />
-                        <h2>EMERGENCY PROTOCOL {panicResult.success ? 'EXECUTED' : 'FAILED'}</h2>
+                        <h2>{panicResult.success ? 'BROKER ACCOUNT FLAT' : 'FLATTENING UNCONFIRMED'}</h2>
+                        {panicResult.alpacaOrdersError && <p>{panicResult.alpacaOrdersError}</p>}
+                        {panicResult.alpacaPositionsError && <p>{panicResult.alpacaPositionsError}</p>}
 
                         {panicResult.alpacaPositions && panicResult.alpacaPositions.length > 0 && (
                             <div className="positions-closed">
@@ -213,7 +217,7 @@ export const SafetyStatus = () => {
                             </div>
                         )}
 
-                        {(!panicResult.alpacaPositions?.length) && (
+                        {panicResult.success && !panicResult.alpacaPositions?.length && (
                             <p>No open positions to close.</p>
                         )}
 

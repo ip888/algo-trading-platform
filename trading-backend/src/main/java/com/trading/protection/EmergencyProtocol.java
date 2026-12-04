@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Handles emergency actions when the system detects a critical failure.
- * Primary action is "Flatten All" -> Cancel all orders and close all positions.
+ * A panic latches the entry gate and requests tracked exits where the broker book is clear.
  * 
  * Alpaca (stocks) only.
  * 
@@ -76,11 +76,7 @@ public class EmergencyProtocol {
         try {
             Map<String, Object> flattenResult = flattenAll();
             result.putAll(flattenResult);
-            result.put("success", !flattenResult.containsKey("alpacaPositionsError")
-                && Boolean.TRUE.equals(flattenResult.get("alpacaOrdersCancelled"))
-                && ((java.util.List<?>) flattenResult.getOrDefault("alpacaPositions", java.util.List.of()))
-                    .stream().noneMatch(p -> p instanceof java.util.Map<?, ?> m
-                        && "failed".equals(m.get("status"))));
+            result.put("success", Boolean.TRUE.equals(flattenResult.get("flatConfirmed")));
         } catch (Exception e) {
             logger.error("CRITICAL ERROR executing emergency protocol", e);
             result.put("success", false);
@@ -92,7 +88,7 @@ public class EmergencyProtocol {
             // appear as an error in an ephemeral HTTP response or log buffer.
             com.trading.bot.TradingBot.sendCriticalAlert(
                 "CRITICAL: trading panic incomplete",
-                "Emergency order cancellation or liquidation was not confirmed. "
+                "Broker flat account and empty orders have not been confirmed. "
                     + "Inspect Alpaca positions and order statuses immediately. Reason: " + reason);
             com.trading.bot.TradingBot.logSystemEvent(
                 "panic_incomplete", "Emergency broker reconciliation requires manual intervention");
@@ -101,67 +97,26 @@ public class EmergencyProtocol {
         return result;
     }
 
-    /**
-     * Cancel all orders and close all positions immediately.
-     * CRITICAL: Uses directClient to bypass circuit breaker for emergency operations.
-     * @return Details of what was closed
-     */
-    private Map<String, Object> flattenAll() {
+    /** Keep broker protection working if any open order can race liquidation. */
+    private Map<String, Object> flattenAll() throws Exception {
         Map<String, Object> result = new HashMap<>();
         List<Map<String, Object>> closed = new ArrayList<>();
-
-        // Snapshot ALL open orders, including entry BUYs not yet represented as
-        // positions. A global cancel response is not proof that any of these
-        // orders reached the canceled state (they may fill during cancellation).
-        final List<String> beforeCancelIds = new ArrayList<>();
-        try {
-            var open = directClient.getOpenOrders(null);
-            if (open == null || !open.isArray()) {
-                throw new IllegalStateException("Global open-order snapshot unavailable");
-            }
-            for (var order : open) {
-                String id = order.path("id").asText("");
-                if (id.isBlank()) throw new IllegalStateException("Open order missing broker ID");
-                beforeCancelIds.add(id);
-            }
-        } catch (Exception e) {
-            logger.error("PANIC: cannot snapshot ALL broker orders; automatic liquidation aborted", e);
-            result.put("alpacaOrdersCancelled", false);
-            result.put("alpacaPositionsError", "Cannot establish open orders; manual intervention required");
-            result.put("alpacaPositions", closed);
+        result.put("alpacaPositions", closed);
+        result.put("alpacaOrdersCancelled", false);
+        result.put("flatConfirmed", false);
+        var before = directClient.getOpenOrders(null);
+        if (before == null || !before.isArray() || !before.isEmpty()) {
+            result.put("alpacaOrdersError", "Global orders working or unknown; protection retained; reconciliation required");
             return result;
         }
 
         try {
-            directClient.cancelAllOrders();
-            for (String id : beforeCancelIds) {
-                var terminal = directClient.getOrderById(id);
-                if (!ResilientBrokerClient.isConfirmedNoFillCancellation(terminal)) {
-                    throw new IllegalStateException("Order " + id
-                        + " filled or cancellation remains pending");
-                }
-            }
-            var openAfter = directClient.getOpenOrders(null);
-            if (openAfter == null || !openAfter.isArray() || !openAfter.isEmpty()) {
-                throw new IllegalStateException("Global order book not empty after cancellation");
-            }
-            result.put("alpacaOrdersCancelled", true);
-        } catch (Exception e) {
-            logger.error("PANIC: global cancellation unresolved; no replacement SELL", e);
-            result.put("alpacaOrdersCancelled", false);
-            result.put("alpacaOrdersError", "Cancel/fill race unresolved; manual intervention required");
-            result.put("alpacaPositions", closed);
-            return result;
-        }
-
-        try {
-            // Fetch a new snapshot to avoid selling shares already removed by a
-            // protective stop while cancellation was being processed.
+            // Fetch current positions after observing a clean global book.
             var currentPositions = directClient.getPositions();
             if (currentPositions == null) throw new IllegalStateException("Broker positions unavailable");
             for (Position pos : currentPositions) {
                 try {
-                    if (pos.quantity() <= 0.0) {
+                    if (!resilientClient.hasDurableSellSafety() || !Double.isFinite(pos.quantity()) || pos.quantity() <= 0.0) {
                         throw new IllegalStateException("Short/flat position needs manual handling");
                     }
                     var open = directClient.getOpenOrders(pos.symbol());
@@ -187,7 +142,12 @@ public class EmergencyProtocol {
             logger.error("PANIC: unable to obtain final broker positions", e);
             result.put("alpacaPositionsError", "Broker positions unavailable; manual intervention required");
         }
-        result.put("alpacaPositions", closed);
+        var remaining = directClient.getPositions();
+        var orders = directClient.getOpenOrders(null);
+        boolean allConfirmed = !result.containsKey("alpacaPositionsError")
+                && closed.stream().allMatch(position -> "filled".equals(position.get("status")))
+                && remaining != null && remaining.isEmpty() && orders != null && orders.isArray() && orders.isEmpty();
+        result.put("flatConfirmed", allConfirmed);
         return result;
     }
 

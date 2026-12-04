@@ -665,6 +665,13 @@ public class ProfileManager implements Runnable {
         
         checkExistingPositionExits(profilePrefix);
 
+        // ========== END OF DAY EXIT (3:30 PM) ==========
+        // Close all positions before market close to avoid overnight risk
+        // Only during market hours — sell orders can't fill pre-market
+        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
+            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
+        }
+
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
             return;
@@ -760,13 +767,6 @@ public class ProfileManager implements Runnable {
         // Only during market hours — sell orders can't fill pre-market
         if (marketHoursFilter.isMarketOpen()) {
             exitEvaluator.cleanupExcessPositions(profilePrefix);
-        }
-
-        // ========== END OF DAY EXIT (3:30 PM) ==========
-        // Close all positions before market close to avoid overnight risk
-        // Only during market hours — sell orders can't fill pre-market
-        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
         }
 
         // Check market hours
@@ -1052,12 +1052,8 @@ public class ProfileManager implements Runnable {
                 logger.warn("{} ⚠️ MAX LOSS EXIT: {} down {}% (limit: -{}%)",
                     profilePrefix, symbol, String.format("%.2f", lossPercent), String.format("%.1f", config.getMaxLossPercent()));
 
-                // Cancel existing orders to free up held shares
-                exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
-
-                // Never blindly retry an ambiguous sell timeout. The tracked SELL
-                // gateway reconciles its durable client_order_id before returning.
                 try {
+                    exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
                     client.placeOrder(symbol, qty, "sell", "market", "day", null);
                     var filled = client.getOrderHistory(symbol, 50);
                     logger.info("{} Max-loss SELL confirmed at broker for {} (order history entries {})",

@@ -62,6 +62,16 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
         verify(mockClient,never()).cancelOrder(anyString());
     }
 
+    @Test void orderAppearingAfterFirstEmptyBookBlocksUrgentStandaloneSell() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY", 2, 100, 99)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode(), MAPPER.readTree("[{}]"));
+        var evaluator = (ExitEvaluator) getField("exitEvaluator");
+        assertThrows(IllegalStateException.class, () -> evaluator.requireUrgentExitReady("[MAIN]", "SPY", 2));
+        verify(mockClient, never()).cancelOrder(anyString());
+        verify(mockClient, never()).placeOrderDirect(anyString(), anyDouble(), anyString(), anyString(), anyString(), any());
+    }
+
     @Test void partiallyFilledProtectiveOrderIsNotCanceled() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(java.util.List.of(brokerPos("SPY",1,100,99)));

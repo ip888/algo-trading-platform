@@ -137,6 +137,42 @@ class LinkedFlatExitTest {
                 "old", "stop", "patch-id", "unexpected-successor").isEmpty());
     }
 
+    @Test void legacyLotRequiresExactAcknowledgedBracketEvidenceAndClosesOnlyOnce(@TempDir Path dir) {
+        String entryId = "atp_legacy";
+        var parent = mapper.createObjectNode().put("id", "parent").put("client_order_id", entryId)
+                .put("side", "buy").put("order_class", "bracket").put("status", "filled")
+                .put("symbol", "SPY").put("qty", "2").put("filled_qty", "2")
+                .put("filled_avg_price", "100.00").put("filled_at", opened.minusSeconds(24).toString());
+        parent.putArray("legs").add(sale().put("type", "stop")).addObject().put("id", "tp")
+                .put("symbol", "SPY").put("side", "sell").put("type", "limit")
+                .put("status", "canceled").put("filled_qty", "0");
+        when(broker.getOrderByClientOrderId(entryId)).thenReturn(parent);
+        when(broker.getOrderById("parent")).thenReturn(parent);
+
+        try (var db = new TradeDatabase(dir.resolve("legacy.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
+            assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", entryId, 2, 99, 102));
+            var lot = db.openReconciliationLots("alpaca").getFirst();
+            assertTrue(FlatExitReconciliation.legacyBracketFill(broker, lot, observed,
+                    db.getBrokerEntryIntent("alpaca", "SPY")).isEmpty());
+            db.updateBrokerEntryIntent("alpaca", "SPY", entryId, "ACKNOWLEDGED");
+            var intent = db.getBrokerEntryIntent("alpaca", "SPY");
+
+            parent.put("filled_avg_price", "100.01");
+            assertTrue(FlatExitReconciliation.legacyBracketFill(broker, lot, observed, intent).isEmpty());
+            parent.put("filled_avg_price", "100.00").put("filled_at", opened.minusSeconds(61).toString());
+            assertTrue(FlatExitReconciliation.legacyBracketFill(broker, lot, observed, intent).isEmpty());
+            parent.put("filled_at", opened.minusSeconds(24).toString());
+
+            var fill = FlatExitReconciliation.legacyBracketFill(broker, lot, observed, intent).orElseThrow();
+            assertEquals(new FlatExitReconciliation.Fill(sold, 99.0), fill);
+            assertFalse(db.closeReconciledLot("alpaca", lot, fill.time(), fill.price(), "different_order"));
+            assertTrue(db.closeReconciledLot("alpaca", lot, fill.time(), fill.price(), entryId));
+            assertFalse(db.closeReconciledLot("alpaca", lot, fill.time(), fill.price(), entryId));
+            assertTrue(db.openReconciliationLots("alpaca").isEmpty());
+        }
+    }
+
     @Test void exitIntentIsBoundToTheExactOpenLotAndBookingIsIdempotent(@TempDir Path dir) {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             db.recordTradeWithContext("SPY","buy","MAIN","alpaca",opened,100,2,99,102,"UNKNOWN",10,50,"entry");

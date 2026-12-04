@@ -1705,12 +1705,21 @@ public class ProfileManager implements Runnable {
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var amendment = database.getExitAmendment(lot.id());
-                    var fill = amendment == null ? FlatExitReconciliation.linkedFill(client, lot, Instant.now())
-                            : FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
-                                    amendment.stopId(), amendment.clientId(), amendment.replacementId());
+                    var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
+                            ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
+                    var fill = amendment != null
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
+                                    amendment.stopId(), amendment.clientId(), amendment.replacementId())
+                            : legacyIntent != null
+                                ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
+                                : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
-                    if (!database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())) continue;
+                    boolean closed = legacyIntent == null
+                            ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
+                            : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
+                                    legacyIntent.clientOrderId());
+                    if (!closed) continue;
                     unresolved.remove(lot.symbol());
                     double pnl = (execution.price() - lot.price()) * lot.quantity();
                     exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");

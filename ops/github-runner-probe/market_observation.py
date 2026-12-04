@@ -1,5 +1,6 @@
 """Private read-only observation. The runner must encrypt stdout before publication."""
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -95,6 +96,50 @@ def account_activity_pages(fetch, day):
             return {'status': 'ok', 'value': rows}
         query['page_token'] = records[-1]['id']
     return {'status': 'page_limit', 'value': rows}
+
+
+def cash_flow_evidence(activities, day):
+    """Summarize signed cash postings, without assuming session attribution."""
+    evidence = {
+        'status': 'unknown_or_truncated',
+        'net_external_cash_flow': None,
+        'posting_finality': 'unknown',
+        'scope': 'broker_date_filter_verify_ET_attribution_from_timestamps',
+    }
+    if activities.get('status') != 'ok':
+        return evidence
+    deposits = Decimal(0)
+    withdrawals = Decimal(0)
+    count = 0
+    for row in activities['value']:
+        kind = row.get('activity_type')
+        if kind not in ('CSD', 'CSW'):
+            continue
+        try:
+            amount = Decimal(str(row.get('net_amount')))
+            if (row.get('date') != day or not math.isfinite(float(amount))
+                    or (kind == 'CSD' and amount <= 0)
+                    or (kind == 'CSW' and amount >= 0)):
+                raise ValueError('Unverified cash posting')
+        except (InvalidOperation, ValueError):
+            evidence['status'] = 'unknown_cash_posting_fields'
+            return evidence
+        if kind == 'CSD':
+            deposits += amount
+        else:
+            withdrawals += amount
+        count += 1
+    evidence.update({
+        'status': 'cash_postings_observed' if count else 'no_CSD_or_CSW_observed',
+        'broker_date_cash_postings': {
+            'date': day,
+            'count': count,
+            'deposits': str(deposits),
+            'withdrawals': str(withdrawals),
+            'signed_subtotal': str(deposits + withdrawals),
+        },
+    })
+    return evidence
 
 
 def session(calendar,now,window_minutes):
@@ -286,8 +331,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
     activities = result['activities']['value']
     result['activities_complete'] = result['activities']['status'] == 'ok'
     result['fills']=[a for a in activities or [] if isinstance(a,dict) and a.get('activity_type')=='FILL']
-    result['cash_flow_evidence']={'status':'unclassified_account_activities' if result['activities_complete'] else 'unknown_or_truncated',
-                                  'net_external_cash_flow':None,'posting_finality':'unknown','scope':'broker_date_filter_verify_ET_attribution_from_timestamps'}
+    result['cash_flow_evidence'] = cash_flow_evidence(result['activities'], day)
     result['protection']=protection(positions,orders,result['orders_complete'])
     result['market_summary']=market_summary(value(result,'market_bars',dict),info,now,feed)
     result['equity_summary']=equity_summary(value(result,'portfolio_history',dict) or {},info,now)

@@ -64,6 +64,44 @@ class SessionObservationTest(unittest.TestCase):
         self.assertIsNone(result['cash_flow_evidence']['net_external_cash_flow'])
 
 
+class CashFlowEvidenceTest(unittest.TestCase):
+    day = '2026-12-02'
+
+    def posting(self, kind, amount, **fields):
+        return {'activity_type': kind, 'net_amount': amount, 'date': self.day, **fields}
+
+    def test_cash_postings_are_signed_subtotal_only(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': [
+            self.posting('CSD', '10.01'), self.posting('CSD', '0.02'),
+            self.posting('CSW', '-0.03'), self.posting('DIV', '5'),
+            self.posting('ACATC', '100'),
+        ]}, self.day)
+        self.assertEqual('cash_postings_observed', result['status'])
+        self.assertEqual('10.00', result['broker_date_cash_postings']['signed_subtotal'])
+        self.assertEqual(3, result['broker_date_cash_postings']['count'])
+        self.assertIsNone(result['net_external_cash_flow'])
+        self.assertEqual('unknown', result['posting_finality'])
+
+    def test_bad_postings_or_incomplete_pages_do_not_produce_subtotals(self):
+        bad = [self.posting('CSW', '10'), self.posting('CSD', 'NaN'),
+               self.posting('CSD', '1') | {'date': '2026-12-03'},
+               self.posting('CSD', None), self.posting('CSD', '1e1000000')]
+        for row in bad:
+            with self.subTest(row=row):
+                result = market.cash_flow_evidence({'status': 'ok', 'value': [row]}, self.day)
+                self.assertEqual('unknown_cash_posting_fields', result['status'])
+                self.assertNotIn('broker_date_cash_postings', result)
+        result = market.cash_flow_evidence({'status': 'page_limit', 'value': [
+            self.posting('CSD', '10'),
+        ]}, self.day)
+        self.assertNotIn('broker_date_cash_postings', result)
+
+    def test_no_postings_does_not_verify_zero_external_cash_flow(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': []}, self.day)
+        self.assertEqual('no_CSD_or_CSW_observed', result['status'])
+        self.assertIsNone(result['net_external_cash_flow'])
+
+
 class ActivityPaginationTest(unittest.TestCase):
     def first_page(self):
         return [{'activity_type': 'FILL', 'id': f'activity::{index}'} for index in range(100)]

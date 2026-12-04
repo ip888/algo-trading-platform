@@ -1706,13 +1706,20 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public record ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
-                                    double alreadySold, String entryClientId, String exitClientId) {}
+                                    double alreadySold, String entryClientId, String exitClientId,
+                                    String observedTargetId, double observedTargetQty, double observedTargetPrice) {
+        public ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
+                                 double alreadySold, String entryClientId, String exitClientId) {
+            this(id, symbol, entryTime, price, quantity, alreadySold, entryClientId, exitClientId, null, 0, 0);
+        }
+    }
 
     public java.util.List<ReconciliationLot> openReconciliationLots(String broker) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
                 SELECT t.id,t.symbol,t.entry_time,t.entry_price,t.quantity,coalesce(t.partial_qty_sold,0),
-                       t.entry_client_order_id,x.client_order_id FROM trades t
+                       t.entry_client_order_id,x.client_order_id,t.observed_take_profit_id,
+                       t.observed_take_profit_qty,t.observed_take_profit_avg_price FROM trades t
                 LEFT JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
                 WHERE t.broker=? AND t.status='OPEN'
                 """)) {
@@ -1721,7 +1728,8 @@ public class TradeDatabase implements AutoCloseable {
             try (var rows = stmt.executeQuery()) {
                 while (rows.next()) result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
                         Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
-                        rows.getDouble(6), rows.getString(7), rows.getString(8)));
+                        rows.getDouble(6), rows.getString(7), rows.getString(8),
+                        rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
             }
             return result;
         } catch (SQLException e) {
@@ -1779,6 +1787,8 @@ public class TradeDatabase implements AutoCloseable {
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
                     status='CLOSED', exit_reason='reconciliation'
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
+                  AND observed_take_profit_id IS ? AND observed_take_profit_qty=?
+                  AND COALESCE(observed_take_profit_avg_price,0)=?
                   AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
                 """)) {
             stmt.setString(1, filledAt.toString());
@@ -1788,8 +1798,11 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(5, broker);
             stmt.setString(6, lot.symbol());
             stmt.setDouble(7, lot.quantity());
-            stmt.setString(8, lot.symbol());
-            stmt.setString(9, broker);
+            stmt.setString(8, lot.observedTargetId());
+            stmt.setDouble(9, lot.observedTargetQty());
+            stmt.setDouble(10, lot.observedTargetPrice());
+            stmt.setString(11, lot.symbol());
+            stmt.setString(12, broker);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot close reconciled lot", e);

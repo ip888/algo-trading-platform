@@ -176,10 +176,33 @@ class LinkedFlatExitTest {
             assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105));
             assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
             assertEquals(0, db.openReconciliationLots("alpaca").getFirst().alreadySold());
-            assertTrue(db.closeReconciledLot("alpaca", lot, sold, 102));
+            assertFalse(db.closeReconciledLot("alpaca", lot, sold, 102));
+            var current = db.openReconciliationLots("alpaca").getFirst();
+            assertEquals("target", current.observedTargetId());
+            assertEquals(1.0, current.observedTargetQty());
+            assertTrue(db.closeReconciledLot("alpaca", current, sold, 102));
             assertFalse(db.closeReconciledLot("alpaca", lot, sold, 102));
             assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105));
         }
+    }
+
+    @Test void terminalBracketMustIncludePersistedPartialFillEvidence() {
+        var parent = mapper.createObjectNode().put("id", "parent").put("client_order_id", "entry")
+                .put("side", "buy").put("order_class", "bracket").put("status", "filled")
+                .put("symbol", "SPY").put("qty", "2").put("filled_qty", "2");
+        var legs = parent.putArray("legs");
+        var target = sale().put("id", "target").put("status", "canceled").put("filled_qty", "1")
+                .put("filled_avg_price", "105").put("canceled_at", sold.toString());
+        legs.add(target).add(sale().put("id", "stop").put("qty", "1").put("filled_qty", "1"));
+        when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
+        when(broker.getOrderById("parent")).thenReturn(parent);
+        var checkpoint = new ReconciliationLot(1, "SPY", opened, 100, 2, 0, "entry", null,
+                "target", 1, 105);
+        assertEquals(102, FlatExitReconciliation.linkedFill(broker, checkpoint, observed).orElseThrow().price());
+        target.put("filled_avg_price", "104");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
+        target.put("filled_avg_price", "105").put("id", "unrelated");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
     }
 
     @Test void exitIntentIsBoundToTheExactOpenLotAndBookingIsIdempotent(@TempDir Path dir) {

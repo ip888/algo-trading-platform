@@ -17,6 +17,7 @@ final class FlatExitReconciliation {
         if (lot.alreadySold() != 0 || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
                 || !Double.isFinite(lot.price()) || lot.price() <= 0) return Optional.empty();
         if (lot.exitClientId() != null) {
+            if (lot.observedTargetId() != null) return Optional.empty();
             var order = broker.getOrderByClientOrderId(lot.exitClientId());
             if (!identified(order, lot.exitClientId())) return Optional.empty();
             return fill(order, lot, now);
@@ -89,6 +90,20 @@ final class FlatExitReconciliation {
         if (first.isEmpty() || second.isEmpty()) return Optional.empty();
         var left = first.get();
         var right = second.get();
+        if (lot.observedTargetId() != null) {
+            TerminalLeg observed;
+            if (lot.observedTargetId().equals(limit.path("id").textValue())) {
+                observed = left;
+            } else if (lot.observedTargetId().equals(stop.path("id").textValue())) {
+                observed = right;
+            } else {
+                return Optional.empty();
+            }
+            var checkpointSize = BigDecimal.valueOf(lot.observedTargetQty());
+            int volumeDelta = observed.quantity().compareTo(checkpointSize);
+            if (volumeDelta < 0 || (volumeDelta == 0 && observed.proceeds().compareTo(
+                    checkpointSize.multiply(BigDecimal.valueOf(lot.observedTargetPrice()))) != 0)) return Optional.empty();
+        }
         var total = left.quantity().add(right.quantity());
         if (total.compareTo(BigDecimal.valueOf(lot.quantity())) != 0
                 || (left.completedAt() == null && right.completedAt() == null)) return Optional.empty();

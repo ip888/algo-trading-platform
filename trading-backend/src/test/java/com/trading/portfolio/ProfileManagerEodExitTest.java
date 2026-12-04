@@ -467,8 +467,8 @@ class ProfileManagerEodExitTest {
     }
 
     @Test
-    @DisplayName("EOD exit uses absolute quantity (handles negative qty for short positions)")
-    void eodExitUsesAbsoluteQty() throws Exception {
+    @DisplayName("EOD exit does not submit a sell for a short position")
+    void eodExitDoesNotSellShortPosition() throws Exception {
         when(mockConfig.getEodExitTime()).thenReturn("00:00");
         var shortPos = new Position("SQQQ", -3.0, 120.0, 40.0, 0.0); // short = negative qty
         when(mockClient.getPositions())
@@ -478,6 +478,6 @@ class ProfileManagerEodExitTest {
 
         invokeOnExitEvaluator("checkAndExecuteEodExit", new Class[]{String.class}, "[MAIN]");
 
-        verify(mockClient).placeOrder("SQQQ", 3.0, "sell", "market", "day", null);
+        verify(mockClient, never()).placeOrder("SQQQ", 3.0, "sell", "market", "day", null);
     }
 }

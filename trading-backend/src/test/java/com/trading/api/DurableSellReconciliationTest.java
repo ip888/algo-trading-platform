@@ -13,9 +13,32 @@ import static org.mockito.Mockito.*;
 class DurableSellReconciliationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    private static void recordOpenLot(TradeDatabase db) {
+        db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
+                490, 2, 485, 500);
+    }
+
+    @Test
+    void missingOpenLotBlocksSellBeforeBrokerSubmission(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("no-open-lot.db").toString())) {
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getPositions()).thenReturn(java.util.List.of(
+                    new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+
+            assertThrows(IllegalStateException.class,
+                    () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+        }
+    }
+
     @Test
     void excessFillCannotBeConsumedOrBookedAndNeverResubmits(@TempDir Path dir) throws Exception {
         try (var db = new TradeDatabase(dir.resolve("excess-fill.db").toString())) {
+            recordOpenLot(db);
             assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "atp_sell_excess", 2.0));
             BrokerClient broker = mock(BrokerClient.class,
                 withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
@@ -47,6 +70,7 @@ class DurableSellReconciliationTest {
                 eq("market"), eq("day"), isNull(), anyString());
 
         try (var db = new TradeDatabase(dbPath)) {
+            recordOpenLot(db);
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
             assertThrows(RuntimeException.class,
@@ -99,6 +123,7 @@ class DurableSellReconciliationTest {
     @Test
     void filledSellMissingAveragePriceCannotBeBooked(@TempDir Path dir) throws Exception {
         try (var db = new TradeDatabase(dir.resolve("missingprice.db").toString())) {
+            recordOpenLot(db);
             assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "atp_sell_no_price", 2.0));
             BrokerClient broker = mock(BrokerClient.class,
                 withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
@@ -118,6 +143,7 @@ class DurableSellReconciliationTest {
     @Test
     void productionExitCannotLeaveAnUnprotectedRestingLimit(@TempDir Path dir) throws Exception {
         try(var db=new TradeDatabase(dir.resolve("market-exit.db").toString())) {
+            recordOpenLot(db);
             BrokerClient broker=mock(BrokerClient.class,withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
             when(broker.getPositions()).thenReturn(java.util.List.of(
                 new com.trading.api.model.Position("SPY",2.0,980.0,490.0,0.0)));
@@ -143,6 +169,7 @@ class DurableSellReconciliationTest {
             """.formatted(priceAvailable ? "489.50" : "null")));
         String clientOrderId;
         try (var db = new TradeDatabase(path)) {
+            recordOpenLot(db);
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
             assertThrows(IllegalStateException.class,

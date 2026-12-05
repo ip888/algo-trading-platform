@@ -67,7 +67,7 @@ final class FlatExitReconciliation {
         return reconcileTerminalPair(legs.get(0), legs.get(1), lot, now);
     }
 
-    record PartialTakeProfit(String orderId, double quantity, double averagePrice) {}
+    record PartialTakeProfit(String orderId, double quantity, double averagePrice, boolean stopConfirmed) {}
 
     static Optional<PartialTakeProfit> partialTakeProfit(ResilientBrokerClient broker, ReconciliationLot lot,
                                                          double remainingQuantity) {
@@ -82,24 +82,34 @@ final class FlatExitReconciliation {
         var stop = limit == legs.get(0) ? legs.get(1) : legs.get(0);
         String limitId = limit.path("id").asText("");
         String stopId = stop.path("id").asText("");
-        if (limitId.isBlank() || stopId.isBlank() || limitId.equals(stopId)
-                || !expectedLeg(limit, lot, limitId, "limit") || !expectedLeg(stop, lot, stopId, "stop")
-                || !isOriginalLeg(limit) || !isOriginalLeg(stop)
+        if (limitId.isBlank() || limitId.equals(stopId) || limitId.equals(parent.path("id").asText())
+                || !expectedLeg(limit, lot, limitId, "limit") || !isOriginalLeg(limit)
                 || !"partially_filled".equals(limit.path("status").asText())
-                || !"new".equals(stop.path("status").asText())
-                || !quantityMatches(limit, "qty", lot.quantity())
-                || !quantityMatches(stop, "qty", remainingQuantity)
-                || !quantityMatches(stop, "filled_qty", 0)) return Optional.empty();
+                || !quantityMatches(limit, "qty", lot.quantity())) return Optional.empty();
+        boolean stopConfirmed = !stopId.isBlank() && !stopId.equals(parent.path("id").asText())
+                && expectedLeg(stop, lot, stopId, "stop") && isOriginalLeg(stop)
+                && "new".equals(stop.path("status").asText())
+                && quantityMatches(stop, "qty", remainingQuantity) && quantityMatches(stop, "filled_qty", 0)
+                && isPositivePrice(stop.path("stop_price"));
         try {
             var filled = new BigDecimal(limit.path("filled_qty").asText());
             var positionDelta = BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity));
             double average = new BigDecimal(limit.path("filled_avg_price").asText()).doubleValue();
-            double stopPrice = new BigDecimal(stop.path("stop_price").asText()).doubleValue();
-            if (filled.compareTo(positionDelta) != 0 || !Double.isFinite(average) || average <= 0
-                    || !Double.isFinite(stopPrice) || stopPrice <= 0) return Optional.empty();
-            return Optional.of(new PartialTakeProfit(limitId, filled.doubleValue(), average));
+            if (filled.compareTo(positionDelta) != 0 || !Double.isFinite(average) || average <= 0) {
+                return Optional.empty();
+            }
+            return Optional.of(new PartialTakeProfit(limitId, filled.doubleValue(), average, stopConfirmed));
         } catch (NumberFormatException invalid) {
             return Optional.empty();
+        }
+    }
+
+    private static boolean isPositivePrice(JsonNode price) {
+        try {
+            double parsed = new BigDecimal(price.asText()).doubleValue();
+            return Double.isFinite(parsed) && parsed > 0;
+        } catch (NumberFormatException invalid) {
+            return false;
         }
     }
 

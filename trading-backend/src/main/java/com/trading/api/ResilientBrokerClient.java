@@ -158,6 +158,9 @@ public class ResilientBrokerClient {
                 }
             } else {
                 intent = db.getBrokerExitIntent(broker, symbol);
+                if (intent == null) {
+                    throw new IllegalStateException("SELL blocked: unresolved lot or protected exit requires reconciliation");
+                }
             }
         }
         if (intent == null) throw new IllegalStateException("SELL order intent state is unknown");
@@ -195,9 +198,7 @@ public class ResilientBrokerClient {
         if (("partially_filled".equals(status) || "canceled".equals(status) || "expired".equals(status))
                 && Double.isFinite(filled) && filled > 0 && filled < intent.quantity()) {
             double averagePrice = order.path("filled_avg_price").asDouble(Double.NaN);
-            if (Double.isFinite(averagePrice) && averagePrice > 0) {
-                db.checkpointPartialSell(broker, symbol, intent.clientOrderId(), filled, averagePrice);
-            }
+            db.checkpointPartialSell(broker, symbol, intent.clientOrderId(), filled, averagePrice);
         }
         if (("canceled".equals(status) || "rejected".equals(status) || "expired".equals(status))
                 && filled == 0) {

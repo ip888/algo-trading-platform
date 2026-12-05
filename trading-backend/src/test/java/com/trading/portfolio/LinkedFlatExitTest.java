@@ -150,12 +150,20 @@ class LinkedFlatExitTest {
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
         var lot = lot("entry", null);
-        assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105),
+        assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105, true),
                 FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());
         assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1.5).isEmpty());
         stop.put("qty", "2");
-        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
-        stop.put("qty", "1");
+        var unprotected = FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow();
+        assertEquals(1, unprotected.quantity());
+        assertFalse(unprotected.stopConfirmed());
+        stop.put("qty", "1").put("status", "pending_replace");
+        assertFalse(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow().stopConfirmed());
+        stop.put("status", "new").put("stop_price", true);
+        assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105, false),
+                FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());
+        stop.put("stop_price", 98.0);
+        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow().stopConfirmed());
         target.put("replaces", "another-target");
         assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
     }
@@ -167,7 +175,9 @@ class LinkedFlatExitTest {
             db.recordTradeWithContext("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102,
                     "UNKNOWN", 10, 50, "entry");
             lot = db.openReconciliationLots("alpaca").getFirst();
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "unexplained-residual", 1.5));
             assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "observed-residual", 1.5));
         }
         try (var db = new TradeDatabase(path)) {
             assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
@@ -203,6 +213,27 @@ class LinkedFlatExitTest {
         assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
         target.put("filled_avg_price", "105").put("id", "unrelated");
         assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
+    }
+
+    @Test void legacyLotRequiresAnAccountedResidualBeforeClaimingSell(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("legacy-residual.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
+            assertNull(db.openReconciliationLots("alpaca").getFirst().entryClientId());
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "unaccounted", 1.5));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+
+            db.recordPartialExitFill("SPY", "alpaca", 0.5, 105);
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "accounted", 1.5));
+        }
+    }
+
+    @Test void sellClaimUsesTotalRemainingQuantityAcrossLots(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("multiple-lots.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 1, 99, 102);
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened.plusSeconds(1), 101, 2, 99, 103);
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "single-lot", 2));
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "all-lots", 3));
+        }
     }
 
     @Test void legacyLotRequiresExactAcknowledgedBracketEvidenceAndClosesOnlyOnce(@TempDir Path dir) {

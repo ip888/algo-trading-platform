@@ -1,3 +1,9 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import sqlite3
 import unittest
 from unittest.mock import patch
 import probe
@@ -67,7 +73,7 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_exposure_or_unavailable_broker_blocks_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         for field in ("account_flat", "alpaca_live_read_access", "orders_response_complete"):
             with self.subTest(field=field), patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={**healthy, field: False}) as execute, \
@@ -78,10 +84,49 @@ class ReleaseGatesTest(unittest.TestCase):
                 maintenance.assert_not_called()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
-    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+    def test_unresolved_or_unknown_intent_state_blocks_maintenance_on_flat_account(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for intent_state in (False, None, "true"):
+            with self.subTest(intent_state=intent_state), \
+                    patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                    patch.object(release, "execute", return_value={
+                        **healthy, "alpaca_market_open": False, "db_broker_intents_clear": intent_state
+                    }) as execute, patch.object(release, "maintenance_source") as maintenance:
+                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                    release.prepare()
+                execute.assert_called_once()
+                maintenance.assert_not_called()
+
+    def test_readonly_probe_checks_both_intent_journals_and_handles_older_schema(self):
+        script = Path(release.__file__).with_name("production_readonly.py")
+        for table_with_intent, expected in ((None, True), ("broker_entry_intents", False),
+                                            ("broker_exit_intents", False), ("missing", None)):
+            with self.subTest(table=table_with_intent):
+                db = sqlite3.connect(":memory:")
+                db.execute("CREATE TABLE trades (id INTEGER)")
+                db.execute("CREATE TABLE broker_entry_intents (id INTEGER)")
+                if table_with_intent != "missing":
+                    db.execute("CREATE TABLE broker_exit_intents (id INTEGER)")
+                if table_with_intent == "broker_entry_intents":
+                    db.execute("INSERT INTO broker_entry_intents VALUES (1)")
+                if table_with_intent == "broker_exit_intents":
+                    db.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertIs(result["db_broker_intents_clear"], expected)
+                self.assertIs(result["db_integrity_ok"], True)
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         for market_open in (True, None, "false", 0):
             with self.subTest(market_open=market_open), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
@@ -96,7 +141,7 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_exposure_during_drain_blocks_backup(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         healthy["alpaca_market_open"] = False
         drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
         with patch.object(release, "credentials", return_value=("test", [self.machine()])), \
@@ -118,7 +163,7 @@ class ReleaseGatesTest(unittest.TestCase):
                  "deployment_id": sha + "-" + "0" * 16}
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear",
                                  "admin_token_configured", "maintenance_active"), True)
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]

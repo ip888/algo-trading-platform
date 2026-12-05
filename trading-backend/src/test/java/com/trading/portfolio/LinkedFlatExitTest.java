@@ -223,6 +223,15 @@ class LinkedFlatExitTest {
         }
     }
 
+    @Test void sellClaimUsesTotalRemainingQuantityAcrossLots(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("multiple-lots.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 1, 99, 102);
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened.plusSeconds(1), 101, 2, 99, 103);
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "single-lot", 2));
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "all-lots", 3));
+        }
+    }
+
     @Test void legacyLotRequiresExactAcknowledgedBracketEvidenceAndClosesOnlyOnce(@TempDir Path dir) {
         String entryId = "atp_legacy";
         var parent = mapper.createObjectNode().put("id", "parent").put("client_order_id", entryId)

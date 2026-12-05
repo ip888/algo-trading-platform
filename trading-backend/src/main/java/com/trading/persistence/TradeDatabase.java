@@ -1843,9 +1843,9 @@ public class TradeDatabase implements AutoCloseable {
                     WHERE broker=? AND symbol=? AND status='OPEN')
             WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
                               WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
-              AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
-                    AND (t.observed_take_profit_qty>0 OR
-                         ABS(t.quantity-COALESCE(t.partial_qty_sold,0)-?)>0.0000001))
+              AND NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
+                    HAVING SUM(CASE WHEN t.observed_take_profit_qty>0 THEN 1 ELSE 0 END)>0
+                        OR ABS(SUM(t.quantity-COALESCE(t.partial_qty_sold,0))-?)>0.0000001)
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);

@@ -1,3 +1,9 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import sqlite3
 import unittest
 from unittest.mock import patch
 import probe
@@ -67,7 +73,7 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_exposure_or_unavailable_broker_blocks_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         for field in ("account_flat", "alpaca_live_read_access", "orders_response_complete"):
             with self.subTest(field=field), patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={**healthy, field: False}) as execute, \
@@ -78,10 +84,49 @@ class ReleaseGatesTest(unittest.TestCase):
                 maintenance.assert_not_called()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
-    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+    def test_unresolved_or_unknown_intent_state_blocks_maintenance_on_flat_account(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for intent_state in (False, None, "true"):
+            with self.subTest(intent_state=intent_state), \
+                    patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                    patch.object(release, "execute", return_value={
+                        **healthy, "alpaca_market_open": False, "db_broker_intents_clear": intent_state
+                    }) as execute, patch.object(release, "maintenance_source") as maintenance:
+                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                    release.prepare()
+                execute.assert_called_once()
+                maintenance.assert_not_called()
+
+    def test_readonly_probe_checks_both_intent_journals_and_handles_older_schema(self):
+        script = Path(release.__file__).with_name("production_readonly.py")
+        for table_with_intent, expected in ((None, True), ("broker_entry_intents", False),
+                                            ("broker_exit_intents", False), ("missing", None)):
+            with self.subTest(table=table_with_intent):
+                db = sqlite3.connect(":memory:")
+                db.execute("CREATE TABLE trades (id INTEGER)")
+                db.execute("CREATE TABLE broker_entry_intents (id INTEGER)")
+                if table_with_intent != "missing":
+                    db.execute("CREATE TABLE broker_exit_intents (id INTEGER)")
+                if table_with_intent == "broker_entry_intents":
+                    db.execute("INSERT INTO broker_entry_intents VALUES (1)")
+                if table_with_intent == "broker_exit_intents":
+                    db.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertIs(result["db_broker_intents_clear"], expected)
+                self.assertIs(result["db_integrity_ok"], True)
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         for market_open in (True, None, "false", 0):
             with self.subTest(market_open=market_open), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
@@ -93,22 +138,35 @@ class ReleaseGatesTest(unittest.TestCase):
                 maintenance.assert_not_called()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
-    def test_exposure_during_drain_blocks_backup(self):
+    def test_unsafe_state_after_drain_blocks_backup(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
         healthy["alpaca_market_open"] = False
         drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
-        with patch.object(release, "credentials", return_value=("test", [self.machine()])), \
-                patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, "account_flat": False}]) as execute:
-            with self.assertRaisesRegex(RuntimeError, "Release health gate failed"):
-                release.prepare()
-            self.assertEqual(3, execute.call_count)
-            first, maintenance, second = [call.args[2] for call in execute.call_args_list]
-            self.assertEqual(first, second)
-            self.assertNotEqual(first, maintenance)
+        for after_drain, error in (
+                ({"account_flat": False}, "Release health gate failed"),
+                ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals")):
+            with self.subTest(after_drain=after_drain), \
+                    patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                    patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, **after_drain}]) as execute:
+                with self.assertRaisesRegex(RuntimeError, error):
+                    release.prepare()
+                self.assertEqual(3, execute.call_count)
+                first, maintenance, second = [call.args[2] for call in execute.call_args_list]
+                self.assertEqual(first, second)
+                self.assertNotEqual(first, maintenance)
 
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
+        self.check_verify_cycle_gate()
+
+    def test_unresolved_intents_during_verify_keep_maintenance_active(self):
+        for journal_state in (False, None):
+            with self.subTest(journal_state=journal_state):
+                self.check_verify_cycle_gate(intent_failure={"db_broker_intents_clear": journal_state})
+
+    def check_verify_cycle_gate(self, intent_failure=None):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -118,7 +176,7 @@ class ReleaseGatesTest(unittest.TestCase):
                  "deployment_id": sha + "-" + "0" * 16}
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear",
                                  "admin_token_configured", "maintenance_active"), True)
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
@@ -127,6 +185,12 @@ class ReleaseGatesTest(unittest.TestCase):
             if source == "unlock":
                 self.assertEqual(len(completed_at), len(sampled))
                 return {"maintenance_released": True}
+            if intent_failure is not None:
+                # The two healthy completed cycles at 15 and 30 seconds cannot
+                # unlock maintenance when the third cycle reports unsafe state.
+                sampled.append(clock[0])
+                return {**healthy, "profile_cycle_age_seconds": 1,
+                        **(intent_failure if len(sampled) >= 4 else {})}
             heartbeat = completed_at[len(sampled)]
             sampled.append(heartbeat)
             return {**healthy, "profile_cycle_age_seconds": clock[0] - heartbeat}
@@ -141,8 +205,14 @@ class ReleaseGatesTest(unittest.TestCase):
                 patch.object(release.time, "monotonic", side_effect=lambda: clock[0]), \
                 patch.object(release.time, "sleep", side_effect=sleep):
             saved.read_text.return_value = release.json.dumps(state)
-            release.verify()
-            unlock.assert_called_once_with("complete", state["deployment_id"])
+            if intent_failure is None:
+                release.verify()
+                unlock.assert_called_once_with("complete", state["deployment_id"])
+            else:
+                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                    release.verify()
+                self.assertEqual(12, len(sampled))
+                unlock.assert_not_called()
 
     def test_missing_completion_nonzero_exit_and_signal_are_rejected(self):
         for reply in ({"stdout": "{}"}, {"stdout": '{"completed":true}', "exit_code": 1},

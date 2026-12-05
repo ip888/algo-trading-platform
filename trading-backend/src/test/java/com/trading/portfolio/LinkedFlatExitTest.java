@@ -159,7 +159,11 @@ class LinkedFlatExitTest {
         assertFalse(unprotected.stopConfirmed());
         stop.put("qty", "1").put("status", "pending_replace");
         assertFalse(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow().stopConfirmed());
-        stop.put("status", "new");
+        stop.put("status", "new").put("stop_price", true);
+        assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105, false),
+                FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());
+        stop.put("stop_price", 98.0);
+        assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow().stopConfirmed());
         target.put("replaces", "another-target");
         assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
     }

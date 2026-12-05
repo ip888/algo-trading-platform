@@ -86,12 +86,11 @@ final class FlatExitReconciliation {
                 || !expectedLeg(limit, lot, limitId, "limit") || !isOriginalLeg(limit)
                 || !"partially_filled".equals(limit.path("status").asText())
                 || !quantityMatches(limit, "qty", lot.quantity())) return Optional.empty();
-        double stopPrice = stop.path("stop_price").asDouble(Double.NaN);
         boolean stopConfirmed = !stopId.isBlank() && !stopId.equals(parent.path("id").asText())
                 && expectedLeg(stop, lot, stopId, "stop") && isOriginalLeg(stop)
                 && "new".equals(stop.path("status").asText())
                 && quantityMatches(stop, "qty", remainingQuantity) && quantityMatches(stop, "filled_qty", 0)
-                && Double.isFinite(stopPrice) && stopPrice > 0;
+                && isPositivePrice(stop.path("stop_price"));
         try {
             var filled = new BigDecimal(limit.path("filled_qty").asText());
             var positionDelta = BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity));
@@ -102,6 +101,15 @@ final class FlatExitReconciliation {
             return Optional.of(new PartialTakeProfit(limitId, filled.doubleValue(), average, stopConfirmed));
         } catch (NumberFormatException invalid) {
             return Optional.empty();
+        }
+    }
+
+    private static boolean isPositivePrice(JsonNode price) {
+        try {
+            double parsed = new BigDecimal(price.asText()).doubleValue();
+            return Double.isFinite(parsed) && parsed > 0;
+        } catch (NumberFormatException invalid) {
+            return false;
         }
     }
 

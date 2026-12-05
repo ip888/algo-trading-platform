@@ -158,8 +158,9 @@ class DurableSellReconciliationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void partiallyFilledSellRetainsOrderLockAcrossRestart(boolean priceAvailable, @TempDir Path dir) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,false", "false,true"})
+    void partiallyFilledSellRetainsOrderLockAcrossRestart(
+            boolean priceAvailable, boolean priceRecovered, @TempDir Path dir) throws Exception {
         String path = dir.resolve("partial.db").toString();
         BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(broker.getPositions()).thenReturn(java.util.List.of(
@@ -184,6 +185,13 @@ class DurableSellReconciliationTest {
             restarted.enableDurableSellSafety(db, "alpaca");
             assertThrows(IllegalStateException.class,
                 () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
+            if (priceRecovered) {
+                when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(JSON.readTree("""
+                    {"status":"partially_filled","filled_qty":"1","filled_avg_price":"489.50"}
+                    """));
+                assertThrows(IllegalStateException.class,
+                    () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
+            }
             when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(JSON.readTree("""
                 {"status":"canceled","filled_qty":"0"}
                 """));
@@ -200,14 +208,14 @@ class DurableSellReconciliationTest {
             try (var rows = stmt.executeQuery()) {
                 assertTrue(rows.next());
                 assertEquals(1.0, rows.getDouble(1));
-                if (priceAvailable) {
+                if (priceAvailable || priceRecovered) {
                     assertEquals(489.50, rows.getDouble(2));
                 } else {
                     assertNull(rows.getObject(2));
                 }
             }
         }
-        verify(broker, times(3)).getOrderByClientOrderId(clientOrderId);
+        verify(broker, times(priceRecovered ? 4 : 3)).getOrderByClientOrderId(clientOrderId);
         verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), eq("sell"),
             eq("market"), eq("day"), isNull(), eq(clientOrderId));
         verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), anyString(),

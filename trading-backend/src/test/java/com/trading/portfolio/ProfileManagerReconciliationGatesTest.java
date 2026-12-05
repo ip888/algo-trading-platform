@@ -40,6 +40,32 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         return (boolean) m.invoke(profileManager, "[MAIN]");
     }
 
+    @Test void checkpointsPartialTargetWhileResidualStopIsUnverified() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("AAPL", 1, 100, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        var bracket = (com.fasterxml.jackson.databind.node.ObjectNode) MAPPER.readTree("""
+                {"id":"parent","client_order_id":"entry","side":"buy","symbol":"AAPL",
+                 "order_class":"bracket","status":"filled","qty":"2","filled_qty":"2","legs":[
+                  {"id":"target","symbol":"AAPL","side":"sell","type":"limit","status":"partially_filled",
+                   "qty":"2","filled_qty":"1","filled_avg_price":"105"},
+                  {"id":"stop","symbol":"AAPL","side":"sell","type":"stop","status":"pending_replace",
+                   "qty":"1","filled_qty":"0","stop_price":"98"}]}
+                """);
+        when(mockClient.getOrderByClientOrderId("entry")).thenReturn(bracket);
+        when(mockClient.getOrderById("parent")).thenReturn(bracket);
+        when(mockDatabase.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105)).thenReturn(true);
+
+        assertFalse(invokeReconcile());
+        verify(mockDatabase).checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105);
+        verify(mockClient, never()).cancelOrder(anyString());
+
+        ((com.fasterxml.jackson.databind.node.ObjectNode) bracket.path("legs").get(1)).put("status", "new");
+        assertTrue(invokeReconcile());
+    }
+
     @Test void durableFlatWithEmptyOrdersRequiresLinkedEvidenceAndNeverCancels() throws Exception {
         setUpOrphan("AAPL", 100, 1);
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 1, 0, null, null);

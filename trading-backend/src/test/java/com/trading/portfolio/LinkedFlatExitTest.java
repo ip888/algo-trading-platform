@@ -211,6 +211,18 @@ class LinkedFlatExitTest {
         assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
     }
 
+    @Test void legacyLotRequiresAnAccountedResidualBeforeClaimingSell(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("legacy-residual.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
+            assertNull(db.openReconciliationLots("alpaca").getFirst().entryClientId());
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "unaccounted", 1.5));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+
+            db.recordPartialExitFill("SPY", "alpaca", 0.5, 105);
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "accounted", 1.5));
+        }
+    }
+
     @Test void legacyLotRequiresExactAcknowledgedBracketEvidenceAndClosesOnlyOnce(@TempDir Path dir) {
         String entryId = "atp_legacy";
         var parent = mapper.createObjectNode().put("id", "parent").put("client_order_id", entryId)

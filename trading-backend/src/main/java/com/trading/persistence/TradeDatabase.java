@@ -1845,8 +1845,7 @@ public class TradeDatabase implements AutoCloseable {
                               WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
               AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
                     AND (t.observed_take_profit_qty>0 OR
-                         (t.entry_client_order_id IS NOT NULL
-                          AND ABS(t.quantity-COALESCE(t.partial_qty_sold,0)-?)>0.0000001)))
+                         ABS(t.quantity-COALESCE(t.partial_qty_sold,0)-?)>0.0000001))
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);

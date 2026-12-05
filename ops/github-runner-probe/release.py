@@ -87,6 +87,12 @@ def require_release_state(result):
         fail("Release requires verified empty SQLite broker intent journals")
 
 
+def require_prepare_state(result):
+    require_release_state(result)
+    if result.get("alpaca_market_open") is not False:
+        fail("Release requires Alpaca to confirm that the regular stock session is closed")
+
+
 def maintenance_source(mode, deployment_id):
     if mode not in ('prepare','complete') or not re.fullmatch(r'[0-9a-f-]{40,100}',deployment_id):
         fail('Invalid maintenance operation')
@@ -129,10 +135,7 @@ def prepare():
     token, machines = credentials()
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    preflight = execute(token, machine, source)
-    require_release_state(preflight)
-    if preflight.get("alpaca_market_open") is not False:
-        fail("Release requires Alpaca to confirm that the regular stock session is closed")
+    require_prepare_state(execute(token, machine, source))
     deployment_id=sha+'-'+secrets.token_hex(8)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
@@ -142,8 +145,8 @@ def prepare():
     maintenance_id=drained.get('maintenance_id','')
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
-    # An entry could fill between the initial read and the end of the drain.
-    require_release_state(execute(token, machine, source))
+    # Exposure and market status may change while completed cycles drain.
+    require_prepare_state(execute(token, machine, source))
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
 os.umask(0o077)
@@ -182,6 +185,22 @@ print(json.dumps({'completed':True,'backup_ok':ok}))
             private_diagnostic({'stage_error':staged.stderr.decode(errors='replace')})
             fail('Could not stage protected dashboard admin credential')
     print(json.dumps({"release_preflight_passed": True, "sqlite_backup_verified": True}))
+
+
+def predeploy():
+    """Repeat the read-only preflight after pushing the image, before changing Fly."""
+    state = json.loads(STATE.read_text())
+    if state.get("sha") != os.environ.get("GITHUB_SHA"):
+        fail("Prepared release SHA does not match current release")
+    token, machines = credentials()
+    machine, volume = select_machine(machines)
+    if machine["id"] != state["machine"] or volume != state["volume"]:
+        fail("Machine or persistent volume changed unexpectedly")
+    source = Path(__file__).with_name("production_readonly.py").read_text()
+    checked = execute(token, machine, source)
+    require_prepare_state(checked)
+    if checked.get("entries_paused") is not True:
+        fail("Release requires entry pause immediately before deploy")
 
 
 def verify():
@@ -249,9 +268,10 @@ if __name__ == "__main__":
         if len(sys.argv)==4 and sys.argv[1]=='resolve-image':
             print(resolve_image_digest(sys.argv[2],json.loads(Path(sys.argv[3]).read_text())))
             raise SystemExit(0)
-        if len(sys.argv) != 2 or sys.argv[1] not in ("prepare", "verify"):
-            fail("Use prepare or verify")
-        {"prepare": prepare, "verify": verify}[sys.argv[1]]()
+        commands = {"prepare": prepare, "predeploy": predeploy, "verify": verify}
+        if len(sys.argv) != 2 or sys.argv[1] not in commands:
+            fail("Use prepare, predeploy or verify")
+        commands[sys.argv[1]]()
     except ReleaseGateError as error:
         print(json.dumps({"release_failed": True, "gate": str(error)}))
         raise SystemExit(1)

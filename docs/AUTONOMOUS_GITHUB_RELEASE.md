@@ -30,7 +30,9 @@ alone is not a successful deployment.
    a persistent /data mount, healthy bot/SQLite/Alpaca reads, and a flat account
    with no open orders. The gate also requires empty SQLite entry and exit
    intent journals. It checks both before maintenance and again after the
-   entry-cycle drain. It never liquidates positions to satisfy this gate.
+   entry-cycle drain. Immediately before changing the Machine, it checks the
+   release SHA, Machine and volume, entry pause, broker exposure, intent journals
+   and Alpaca Clock again. It never liquidates positions to satisfy this gate.
 6. A consistent SQLite backup is saved on the existing persistent volume with
    private file permissions, verified, then the exact CI image is pushed to
    Fly's registry and deployed by digest. No spare Machine is requested.

@@ -86,6 +86,7 @@ try:
     with urllib.request.urlopen('http://127.0.0.1:8080/api/trading/paused',timeout=5) as response:
         pause=json.load(response)
         result['maintenance_active']=pause.get('maintenance') is True
+        result['entries_paused']=pause.get('paused') is True
 except Exception:
     result['maintenance_active']=False
 try:

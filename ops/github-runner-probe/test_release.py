@@ -147,7 +147,9 @@ class ReleaseGatesTest(unittest.TestCase):
         for after_drain, error in (
                 ({"account_flat": False}, "Release health gate failed"),
                 ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
-                ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals")):
+                ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals"),
+                ({"alpaca_market_open": True}, "regular stock session is closed"),
+                ({"alpaca_market_open": None}, "regular stock session is closed")):
             with self.subTest(after_drain=after_drain), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, **after_drain}]) as execute:
@@ -157,6 +159,41 @@ class ReleaseGatesTest(unittest.TestCase):
                 first, maintenance, second = [call.args[2] for call in execute.call_args_list]
                 self.assertEqual(first, second)
                 self.assertNotEqual(first, maintenance)
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_predeploy_rechecks_after_image_staging(self):
+        machine = self.machine()
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
+                                 "db_broker_intents_clear", "entries_paused"), True)
+        healthy["alpaca_market_open"] = False
+        state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume"}
+        with patch.object(release, "STATE") as saved, \
+                patch.object(release, "credentials", return_value=("test", [machine])), \
+                patch.object(release, "execute", return_value=healthy) as execute:
+            saved.read_text.return_value = release.json.dumps(state)
+            release.predeploy()
+            execute.assert_called_once()
+            for override, error in (
+                    ({"alpaca_market_open": True}, "regular stock session is closed"),
+                    ({"alpaca_market_open": None}, "regular stock session is closed"),
+                    ({"account_flat": False}, "Release health gate failed"),
+                    ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                    ({"entries_paused": False}, "entry pause immediately before deploy")):
+                with self.subTest(override=override):
+                    execute.return_value = {**healthy, **override}
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        release.predeploy()
+            for override, error in (
+                    ({"sha": "b" * 40}, "Prepared release SHA does not match"),
+                    ({"volume": "different"}, "Machine or persistent volume changed")):
+                with self.subTest(override=override):
+                    saved.read_text.return_value = release.json.dumps({**state, **override})
+                    execute.reset_mock()
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        release.predeploy()
+                    execute.assert_not_called()
 
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()

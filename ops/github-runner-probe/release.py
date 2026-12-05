@@ -81,6 +81,12 @@ def require_health(result, flat=False):
         fail("Release health gate failed" + ("; pre-deploy account must be flat with no open orders" if flat else ""))
 
 
+def require_release_state(result):
+    require_health(result, flat=True)
+    if result.get("db_broker_intents_clear") is not True:
+        fail("Release requires verified empty SQLite broker intent journals")
+
+
 def maintenance_source(mode, deployment_id):
     if mode not in ('prepare','complete') or not re.fullmatch(r'[0-9a-f-]{40,100}',deployment_id):
         fail('Invalid maintenance operation')
@@ -124,7 +130,7 @@ def prepare():
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
     preflight = execute(token, machine, source)
-    require_health(preflight, flat=True)
+    require_release_state(preflight)
     if preflight.get("alpaca_market_open") is not False:
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
     deployment_id=sha+'-'+secrets.token_hex(8)
@@ -137,7 +143,7 @@ def prepare():
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
     # An entry could fill between the initial read and the end of the drain.
-    require_health(execute(token, machine, source), flat=True)
+    require_release_state(execute(token, machine, source))
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
 os.umask(0o077)
@@ -204,7 +210,7 @@ def verify():
             # Bound the heartbeat observation using the start of the remote read.
             sampled_after = time.monotonic()
             checked=execute(token,machine,source)
-            require_health(checked, flat=True)
+            require_release_state(checked)
             if checked.get('admin_token_configured') is not True:
                 fail('Protected dashboard admin credential not active')
             if checked.get('maintenance_active') is not True:

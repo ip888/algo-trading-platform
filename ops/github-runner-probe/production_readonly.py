@@ -14,6 +14,13 @@ try:
     result["db_trade_table_present"] = connection.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='trades'"
     ).fetchone()[0] == 1
+    try:
+        result["db_broker_intents_clear"] = connection.execute(
+            """SELECT NOT EXISTS (SELECT 1 FROM broker_entry_intents)
+                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents)"""
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_broker_intents_clear"] = None
     connection.close()
 except Exception:
     result["db_readonly_opened"] = False

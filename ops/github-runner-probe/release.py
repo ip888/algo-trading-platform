@@ -197,8 +197,14 @@ def predeploy():
     if machine["id"] != state["machine"] or volume != state["volume"]:
         fail("Machine or persistent volume changed unexpectedly")
     source = Path(__file__).with_name("production_readonly.py").read_text()
+    ownership = state.get("deployment_id")
+    if not isinstance(ownership, str) or not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", ownership):
+        fail("Prepared maintenance ownership not verified")
+    source = source.replace("expected_maintenance_id = None", f"expected_maintenance_id = {ownership!r}", 1)
     checked = execute(token, machine, source)
     require_prepare_state(checked)
+    if checked.get("maintenance_owner_verified") is not True:
+        fail("Persistent maintenance ownership lost before deploy")
     if checked.get("entries_paused") is not True:
         fail("Release requires entry pause immediately before deploy")
 

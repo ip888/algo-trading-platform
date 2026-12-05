@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import urllib.request
 
+expected_maintenance_id = None
 result = {}
 try:
     connection = sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5)
@@ -89,6 +90,18 @@ try:
         result['entries_paused']=pause.get('paused') is True
 except Exception:
     result['maintenance_active']=False
+if expected_maintenance_id is not None:
+    marker = Path("/data/deployment-maintenance.json")
+    try:
+        if marker.is_symlink():
+            raise ValueError("Invalid maintenance marker")
+        held = json.loads(marker.read_text())
+        result["maintenance_owner_verified"] = (
+            isinstance(held, dict) and held.get("deployment_id") == expected_maintenance_id
+            and type(held.get("was_paused")) is bool
+        )
+    except (OSError, ValueError):
+        result["maintenance_owner_verified"] = False
 try:
     with urllib.request.urlopen('http://127.0.0.1:8080/api/heartbeat',timeout=5) as response:
         components=json.load(response).get('components',{})

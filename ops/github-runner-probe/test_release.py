@@ -160,26 +160,58 @@ class ReleaseGatesTest(unittest.TestCase):
                 self.assertEqual(first, second)
                 self.assertNotEqual(first, maintenance)
 
+    def test_readonly_probe_verifies_persistent_maintenance_owner(self):
+        owner = "a" * 40 + "-" + "b" * 16
+        script = Path(release.__file__).with_name("production_readonly.py").read_text()
+        script = script.replace("expected_maintenance_id = None", f"expected_maintenance_id = {owner!r}", 1)
+        correct = json.dumps({"deployment_id": owner, "was_paused": False})
+        cases = (
+            (correct, False, True),
+            (correct, True, False),
+            (correct.replace("b", "c"), False, False),
+            (json.dumps({"deployment_id": owner}), False, False),
+            ("{", False, False),
+            (FileNotFoundError(), False, False),
+        )
+        for payload, symlink, expected in cases:
+            with self.subTest(symlink=symlink, payload=payload):
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", side_effect=OSError), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), \
+                        patch.object(Path, "is_symlink", return_value=symlink), \
+                        patch.object(Path, "read_text") as read_marker, contextlib.redirect_stdout(output):
+                    if isinstance(payload, Exception):
+                        read_marker.side_effect = payload
+                    else:
+                        read_marker.return_value = payload
+                    exec(script, {})
+                self.assertIs(json.loads(output.getvalue())["maintenance_owner_verified"], expected)
+                self.assertNotIn(owner, output.getvalue())
+
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
     def test_predeploy_rechecks_after_image_staging(self):
         machine = self.machine()
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
-                                 "db_broker_intents_clear", "entries_paused"), True)
+                                 "db_broker_intents_clear", "entries_paused", "maintenance_owner_verified"), True)
         healthy["alpaca_market_open"] = False
-        state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume"}
+        state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume",
+                 "deployment_id": "a" * 40 + "-" + "b" * 16}
         with patch.object(release, "STATE") as saved, \
                 patch.object(release, "credentials", return_value=("test", [machine])), \
                 patch.object(release, "execute", return_value=healthy) as execute:
             saved.read_text.return_value = release.json.dumps(state)
             release.predeploy()
             execute.assert_called_once()
+            self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", execute.call_args.args[2])
             for override, error in (
                     ({"alpaca_market_open": True}, "regular stock session is closed"),
                     ({"alpaca_market_open": None}, "regular stock session is closed"),
                     ({"account_flat": False}, "Release health gate failed"),
                     ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                    ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
                     ({"entries_paused": False}, "entry pause immediately before deploy")):
                 with self.subTest(override=override):
                     execute.return_value = {**healthy, **override}
@@ -187,7 +219,8 @@ class ReleaseGatesTest(unittest.TestCase):
                         release.predeploy()
             for override, error in (
                     ({"sha": "b" * 40}, "Prepared release SHA does not match"),
-                    ({"volume": "different"}, "Machine or persistent volume changed")):
+                    ({"volume": "different"}, "Machine or persistent volume changed"),
+                    ({"deployment_id": None}, "Prepared maintenance ownership not verified")):
                 with self.subTest(override=override):
                     saved.read_text.return_value = release.json.dumps({**state, **override})
                     execute.reset_mock()

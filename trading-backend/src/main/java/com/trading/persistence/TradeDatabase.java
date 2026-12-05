@@ -1831,6 +1831,10 @@ public class TradeDatabase implements AutoCloseable {
 
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
 
+    /**
+     * Claim an exit only when the direct-close path can account for the whole lot.
+     * A broker-native partial exit must be reconciled before submitting a direct residual SELL.
+     */
     public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
@@ -1839,6 +1843,10 @@ public class TradeDatabase implements AutoCloseable {
                     WHERE broker=? AND symbol=? AND status='OPEN')
             WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
                               WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
+              AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
+                    AND (t.observed_take_profit_qty>0 OR
+                         (t.entry_client_order_id IS NOT NULL
+                          AND ABS(t.quantity-COALESCE(t.partial_qty_sold,0)-?)>0.0000001)))
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
@@ -1848,6 +1856,9 @@ public class TradeDatabase implements AutoCloseable {
             ps.setString(6, symbol);
             ps.setString(7, broker);
             ps.setString(8, symbol);
+            ps.setString(9, broker);
+            ps.setString(10, symbol);
+            ps.setDouble(11, quantity);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist SELL intent, refusing broker order", e);
@@ -1875,23 +1886,28 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public void checkpointPartialSell(String broker, String symbol, String id, double quantity, double averagePrice) {
-        if (!Double.isFinite(quantity) || quantity <= 0 || !Double.isFinite(averagePrice) || averagePrice <= 0) {
-            throw new IllegalArgumentException("Invalid cumulative partial SELL execution");
+        if (!Double.isFinite(quantity) || quantity <= 0) {
+            throw new IllegalArgumentException("Invalid cumulative partial SELL quantity");
         }
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE broker_exit_intents
                    SET observed_fill_qty=?, observed_fill_avg_price=?
                  WHERE broker=? AND symbol=? AND client_order_id=? AND state<>'CONSUMED'
-                   AND observed_fill_qty<? AND quantity>?
+                   AND (observed_fill_qty<? OR
+                        (observed_fill_qty=? AND observed_fill_avg_price IS NULL AND ? IS NOT NULL))
+                   AND quantity>?
                 """)) {
             stmt.setDouble(1, quantity);
-            stmt.setDouble(2, averagePrice);
+            Double price = Double.isFinite(averagePrice) && averagePrice > 0 ? averagePrice : null;
+            stmt.setObject(2, price, Types.REAL);
             stmt.setString(3, broker);
             stmt.setString(4, symbol);
             stmt.setString(5, id);
             stmt.setDouble(6, quantity);
             stmt.setDouble(7, quantity);
+            stmt.setObject(8, price, Types.REAL);
+            stmt.setDouble(9, quantity);
             stmt.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist cumulative partial SELL execution", e);

@@ -131,15 +131,16 @@ class DurableSellReconciliationTest {
         }
     }
 
-    @Test
-    void partiallyFilledSellRetainsOrderLockAcrossRestart(@TempDir Path dir) throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void partiallyFilledSellRetainsOrderLockAcrossRestart(boolean priceAvailable, @TempDir Path dir) throws Exception {
         String path = dir.resolve("partial.db").toString();
         BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(broker.getPositions()).thenReturn(java.util.List.of(
             new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
         when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
-            {"status":"partially_filled","filled_qty":"1","filled_avg_price":"489.50"}
-            """));
+            {"status":"partially_filled","filled_qty":"1","filled_avg_price":%s}
+            """.formatted(priceAvailable ? "489.50" : "null")));
         String clientOrderId;
         try (var db = new TradeDatabase(path)) {
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
@@ -172,7 +173,11 @@ class DurableSellReconciliationTest {
             try (var rows = stmt.executeQuery()) {
                 assertTrue(rows.next());
                 assertEquals(1.0, rows.getDouble(1));
-                assertEquals(489.50, rows.getDouble(2));
+                if (priceAvailable) {
+                    assertEquals(489.50, rows.getDouble(2));
+                } else {
+                    assertNull(rows.getObject(2));
+                }
             }
         }
         verify(broker, times(3)).getOrderByClientOrderId(clientOrderId);

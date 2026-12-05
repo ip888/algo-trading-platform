@@ -1709,7 +1709,8 @@ public class ProfileManager implements Runnable {
                                 && held.getFirst().quantity() < lot.quantity()) {
                             var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
                             if (partial.isEmpty() || !database.checkpointPartialTakeProfit(brokerName, lot,
-                                    partial.get().orderId(), partial.get().quantity(), partial.get().averagePrice())) {
+                                    partial.get().orderId(), partial.get().quantity(), partial.get().averagePrice())
+                                    || !partial.get().stopConfirmed()) {
                                 unresolved.add(lot.symbol());
                             }
                         }

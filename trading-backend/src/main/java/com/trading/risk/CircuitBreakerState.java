@@ -47,6 +47,12 @@ public final class CircuitBreakerState {
     private LocalDate checkpointDate;
     private LocalDate recoveryBlockedDate;
     private LocalDate unboundTradeDate;
+    // False once this instance has adopted a checkpoint row it did not itself create (a
+    // recovered/restarted process reading yesterday's — or another writer's — row for today).
+    // The DB row is single-writer by design (see saveRiskCheckpoint's writer guard), so such an
+    // instance can verify state and resume trading but must not attempt to persist a checkpoint
+    // under its own writer id — that write would always be rejected.
+    private boolean checkpointOwned = true;
 
 
     public enum TripReason { CONSECUTIVE_LOSSES, SESSION_DRAWDOWN, EQUITY_UNAVAILABLE, TRADE_OUTCOME_UNAVAILABLE, SESSION_HISTORY_UNVERIFIED }
@@ -195,8 +201,14 @@ public final class CircuitBreakerState {
 
     /** Bind the live Alpaca account before evaluating exits. A checkpoint alone cannot prove which
      * fills or cash movements occurred while this process was down. Never resume that session
-     * from the checkpoint until a complete broker reconciliation exists. */
-    public void observeLiveSession(TradeDatabase database, String account, double equity) {
+     * from the checkpoint until a complete broker reconciliation exists.
+     *
+     * @param brokerReconciled whether this cycle's broker reconciliation (positions/orders checked
+     *                         against broker truth) came back clean. Only a clean reconciliation
+     *                         observed on a day this block was set can release it — otherwise a
+     *                         recovered/restarted process stays blocked until the next NY session,
+     *                         even though nothing is actually wrong. */
+    public void observeLiveSession(TradeDatabase database, String account, double equity, boolean brokerReconciled) {
         lock.lock();
         try {
             LocalDate today = LocalDate.now(clock);
@@ -210,6 +222,7 @@ public final class CircuitBreakerState {
                 sessionDatabase = database;
                 checkpointAccount = account;
                 checkpointDate = today;
+                checkpointOwned = true;
                 if (today.equals(unboundTradeDate)) recoveryBlockedDate = today;
                 if (previous.isPresent()) {
                     var state = previous.get();
@@ -217,6 +230,7 @@ public final class CircuitBreakerState {
                     sessionLowEquity = state.low();
                     consecutiveLosses = state.losses();
                     recoveryBlockedDate = today;
+                    checkpointOwned = false;
                 } else if (!java.time.LocalTime.now(clock).isBefore(java.time.LocalTime.of(9, 30))) {
                     // Missing history on first deployment or startup during regular trading hours.
                     recoveryBlockedDate = today;
@@ -228,6 +242,13 @@ public final class CircuitBreakerState {
             }
             observeEquity(equity);
             syncSessionTrip(database, "alpaca", account);
+            // The recovery block exists to stop a restarted process from trading on unverified
+            // state. A clean broker reconciliation THIS cycle is exactly that verification —
+            // release it rather than leaving entries halted until the next NY session for no
+            // remaining reason.
+            if (brokerReconciled && today.equals(recoveryBlockedDate)) {
+                recoveryBlockedDate = null;
+            }
             if (!today.equals(recoveryBlockedDate)) saveCheckpoint();
         } catch (RuntimeException failure) {
             recoveryBlockedDate = LocalDate.now(clock);
@@ -243,6 +264,10 @@ public final class CircuitBreakerState {
     }
 
     private void saveCheckpoint() {
+        // Not this instance's row to write (adopted another writer's checkpoint) — the
+        // write would be rejected anyway; verified state still governs shouldHaltEntries()
+        // in memory, it just isn't persisted under this instance's writer id.
+        if (!checkpointOwned) return;
         sessionDatabase.saveRiskCheckpoint("alpaca", checkpointAccount, checkpointDate, checkpointWriter,
                 new SessionRiskCheckpoint(sessionStartEquity, sessionLowEquity, consecutiveLosses));
     }

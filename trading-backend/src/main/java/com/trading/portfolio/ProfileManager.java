@@ -610,7 +610,7 @@ public class ProfileManager implements Runnable {
             var breaker = riskGate.circuitBreakers().get(brokerName);
             if (breaker != null) {
                 try {
-                    breaker.observeLiveSession(database, sessionRiskAccountId, accountEquity);
+                    breaker.observeLiveSession(database, sessionRiskAccountId, accountEquity, reconciliationReady);
                 } catch (RuntimeException failure) {
                     logger.error("{} Session risk recovery failed; entries blocked for the session", profilePrefix, failure);
                 }

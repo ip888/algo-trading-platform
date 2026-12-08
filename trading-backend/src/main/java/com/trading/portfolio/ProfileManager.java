@@ -1715,6 +1715,39 @@ public class ProfileManager implements Runnable {
                     double pnl = (execution.price() - lot.price()) * lot.quantity();
                     exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");
                 }
+
+                // A lot with no entry_client_order_id predates that column being persisted
+                // (one-time migration gap) and can never be resolved by the clientId-based
+                // path above, no matter how many cycles run. Every trade recorded since has
+                // this id, so this fallback only ever reaches genuinely legacy rows — it does
+                // not relax verification for any current or future trade.
+                for (var lot : lots) {
+                    if (lot.entryClientId() != null || lot.alreadySold() != 0 || !unresolved.contains(lot.symbol())) continue;
+                    var open = client.getOpenOrders(lot.symbol());
+                    if (open == null || !open.isArray() || !open.isEmpty()) continue;
+                    var history = client.getOrderHistory(lot.symbol(), 50);
+                    if (history == null || !history.isArray()) continue;
+                    for (var order : history) {
+                        if (!"sell".equals(order.path("side").asText(""))
+                                || !"filled".equals(order.path("status").asText(""))) continue;
+                        double fillPrice = order.path("filled_avg_price").asDouble(0);
+                        double filledQty = order.path("filled_qty").asDouble(0);
+                        String filledAtStr = order.path("filled_at").asText("");
+                        if (fillPrice <= 0 || filledAtStr.isEmpty() || Math.abs(filledQty - lot.quantity()) > 1e-6) continue;
+                        Instant fillTime;
+                        try {
+                            fillTime = Instant.parse(filledAtStr);
+                        } catch (java.time.DateTimeException invalid) {
+                            continue;
+                        }
+                        if (fillTime.isBefore(lot.entryTime()) || fillTime.isAfter(Instant.now())) continue;
+                        if (!database.closeReconciledLot(brokerName, lot, fillTime, fillPrice)) continue;
+                        unresolved.remove(lot.symbol());
+                        double pnl = (fillPrice - lot.price()) * lot.quantity();
+                        exitEvaluator.applyPostExitCooldown(lot.symbol(), fillPrice, pnl, profilePrefix, "reconciliation");
+                        break;
+                    }
+                }
             }
             var internalSymbols = portfolio.getActiveStoredSymbols();
             int removed = 0;

@@ -106,6 +106,52 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertTrue(invokeReconcile());
     }
 
+    /**
+     * BUG FIX (2026-12-08): a lot with no entry_client_order_id (every row created before that
+     * column was persisted) can never be resolved by FlatExitReconciliation.linkedFill — it bails
+     * immediately at the null check. Left unresolved, it keeps reconcilePortfolioWithBroker()
+     * returning false on every single cycle, forever (no NY-session rollover clears it), silently
+     * halting ALL new entries. Confirmed live: trade id 655 (ORCL) stopped out at the broker on
+     * 2026-12-03 but was never closed in the DB, and was still the sole blocker on 2026-12-08.
+     * This fallback is scoped to entryClientId == null specifically so it can never relax
+     * verification for a current or future trade, which always has that id populated.
+     */
+    @Test void legacyLotWithNoEntryClientIdIsResolvedFromOrderHistoryAndCleared() throws Exception {
+        setUpOrphan("ORCL", 107.66, 2.0);
+        var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("ORCL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockClient.getOrderHistory("ORCL", 50)).thenReturn(MAPPER.readTree("""
+                [{"symbol":"ORCL","side":"sell","status":"filled","filled_qty":"2",
+                  "filled_avg_price":"106.825","filled_at":"2026-12-03T16:18:06.465Z"}]
+                """));
+        when(mockDatabase.closeReconciledLot(eq("alpaca"), eq(lot), any(), eq(106.825))).thenReturn(true);
+
+        assertTrue(invokeReconcile());
+
+        verify(mockClient, never()).cancelOrder(anyString());
+        verify(mockDatabase).closeReconciledLot(eq("alpaca"), eq(lot), eq(Instant.parse("2026-12-03T16:18:06.465Z")), eq(106.825));
+        var riskGate = (RiskGate) getField("riskGate");
+        assertEquals(106.825, riskGate.lastExitPrices().get("ORCL"));
+    }
+
+    @Test void legacyLotWithNoEntryClientIdStaysBlockedWithoutAMatchingHistoricalFill() throws Exception {
+        setUpOrphan("ORCL", 107.66, 2.0);
+        var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("ORCL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        // Wrong filled quantity -> must not be treated as this lot's exit.
+        when(mockClient.getOrderHistory("ORCL", 50)).thenReturn(MAPPER.readTree("""
+                [{"symbol":"ORCL","side":"sell","status":"filled","filled_qty":"1",
+                  "filled_avg_price":"106.825","filled_at":"2026-12-03T16:18:06.465Z"}]
+                """));
+
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+    }
+
     /** Broker no longer holds the symbol (stopped out); DB still has the OPEN row. */
     private void setUpOrphan(String symbol, double entryPrice, double qty) throws Exception {
         portfolio.setPosition(symbol, Optional.of(

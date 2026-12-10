@@ -78,10 +78,26 @@ class ReleaseGatesTest(unittest.TestCase):
                 maintenance.assert_not_called()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for market_open in (True, None, "false", 0):
+            with self.subTest(market_open=market_open), \
+                    patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                    patch.object(release, "execute", return_value={**healthy, "alpaca_market_open": market_open}) as execute, \
+                    patch.object(release, "maintenance_source") as maintenance:
+                with self.assertRaisesRegex(RuntimeError, "regular stock session is closed"):
+                    release.prepare()
+                execute.assert_called_once()
+                maintenance.assert_not_called()
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
     def test_exposure_during_drain_blocks_backup(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        healthy["alpaca_market_open"] = False
         drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
         with patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                 patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, "account_flat": False}]) as execute:

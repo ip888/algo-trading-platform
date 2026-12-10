@@ -154,7 +154,6 @@ class WalkForwardBacktestHarnessSmokeTest {
         h.openPositionForTest("SPY", new com.trading.risk.TradePosition("SPY", 100.0, 1.0, 99.75, 100.40, t0), "SCALP");
         assertFalse(h.scanIntrabarExit("SPY", t0, t0.plusSeconds(300)), "no level touched");
 
-        // fresh harness: the 1-min series is cached per harness after its first scan
         var h2 = new WalkForwardBacktestHarness(config, tempDir.resolve("b"), t0);
         // take-profit is bot-polled live (fractional positions have no native TP): it needs a CLOSE at/above TP,
         // a wick to the target that closes back below must NOT count.
@@ -168,6 +167,7 @@ class WalkForwardBacktestHarnessSmokeTest {
         closeAbove.add(new Bar(t0.plusSeconds(300), 100.0, 100.60, 99.95, 100.45, 1000L));
         h3.getReplayClient().loadBars("SPY", "1Min", closeAbove);
         h3.openPositionForTest("SPY", new com.trading.risk.TradePosition("SPY", 100.0, 1.0, 99.75, 100.40, t0), "SCALP");
+        assertFalse(h3.scanIntrabarExit("SPY", t0, t0.plusSeconds(330)), "unfinished bar cannot trigger an exit");
         assertTrue(h3.scanIntrabarExit("SPY", t0, t0.plusSeconds(360)), "close at/above TP exits");
     }
 

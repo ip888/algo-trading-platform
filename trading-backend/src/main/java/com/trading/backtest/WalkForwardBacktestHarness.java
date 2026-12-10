@@ -82,7 +82,6 @@ public final class WalkForwardBacktestHarness {
     // times in its 45-min life. Intrabar scanning of the 1-min bars (default on) fixes that; set
     // false to reproduce the pre-2026-09-24 optimistic behaviour for comparison.
     private boolean intrabarExits = true;
-    private final Map<String, List<Bar>> oneMinCache = new java.util.HashMap<>();
     private Instant prevStep;
     // Realized P&L and original size of positions that have scaled out (final trade = remainder + these)
     private final Map<String, Double> partialPnl = new java.util.HashMap<>();
@@ -235,7 +234,7 @@ public final class WalkForwardBacktestHarness {
 
     /**
      * Run the walk-forward replay over [start, end) at 15-minute steps, using one of the traded
-     * symbols' own 15-min bar timestamps as the step sequence (so steps only land on real,
+     * symbols' 15-min bar completion times as the step sequence (so steps only land on real,
      * already-elapsed market data points rather than a fabricated calendar).
      */
     public BacktestReport run(List<String> tradedSymbols, Instant start, Instant end,
@@ -592,7 +591,7 @@ public final class WalkForwardBacktestHarness {
     boolean scanIntrabarExit(String symbol, Instant from, Instant to) {
         var first = openPositions.get(symbol);
         if (first == null) return false;
-        List<Bar> bars = oneMinCache.computeIfAbsent(symbol, s -> allBarsUnfiltered(s, "1Min"));
+        List<Bar> bars = replayClient.seriesFor(symbol, "1Min");
         Instant lo = first.entryTime() != null && first.entryTime().isAfter(from) ? first.entryTime() : from;
         int idx = java.util.Collections.binarySearch(bars, new Bar(lo, 1, 1, 1, 1, 0L),
             java.util.Comparator.comparing(Bar::timestamp));
@@ -601,7 +600,7 @@ public final class WalkForwardBacktestHarness {
         try {
             for (int i = idx; i < bars.size(); i++) {
                 Bar b = bars.get(i);
-                if (!b.timestamp().isBefore(to)) break;
+                if (HistoricalReplayBrokerClient.completionTime(b.timestamp(), "1Min").isAfter(to)) break;
                 var pos = openPositions.get(symbol);
                 if (pos == null) return true;
                 Instant barEnd = b.timestamp().plusSeconds(60);
@@ -744,27 +743,18 @@ public final class WalkForwardBacktestHarness {
     }
 
     private List<Instant> stepTimestamps(List<String> tradedSymbols, Instant start, Instant end) {
-        // Use the union of all traded symbols' 15-min bar timestamps within [start, end) as the
+        // Use the union of all traded symbols' 15-min bar completion times within [start, end) as the
         // step sequence, sorted — real data points only, no fabricated calendar.
         var steps = new TreeSet<Instant>();
         for (String symbol : tradedSymbols) {
-            for (Bar b : allBarsUnfiltered(symbol, "15Min")) {
-                if (!b.timestamp().isBefore(start) && b.timestamp().isBefore(end)) {
-                    steps.add(b.timestamp());
+            for (Bar b : replayClient.seriesFor(symbol, "15Min")) {
+                var completedAt = HistoricalReplayBrokerClient.completionTime(b.timestamp(), "15Min");
+                if (!completedAt.isBefore(start) && completedAt.isBefore(end)) {
+                    steps.add(completedAt);
                 }
             }
         }
         return new ArrayList<>(steps);
-    }
-
-    private List<Bar> allBarsUnfiltered(String symbol, String timeframe) {
-        // Temporarily advance the replay clock to the far future to read the full cached series
-        // for step-sequence construction, then restore — getBars() is otherwise clock-scoped.
-        Instant saved = replayClient.getSimulatedNow();
-        replayClient.advanceTo(Instant.MAX);
-        List<Bar> all = replayClient.getBars(symbol, timeframe, Integer.MAX_VALUE / 2);
-        replayClient.advanceTo(saved);
-        return all;
     }
 
     public record BacktestTrade(

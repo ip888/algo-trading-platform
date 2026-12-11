@@ -64,6 +64,60 @@ class SessionObservationTest(unittest.TestCase):
         self.assertIsNone(result['cash_flow_evidence']['net_external_cash_flow'])
 
 
+class TradingCycleEvidenceTest(unittest.TestCase):
+    def test_durable_intent_evidence_requires_exact_broker_identity(self):
+        database = {'status': 'ok', 'broker_exit_intents': [],
+                    'broker_entry_intents': [{'client_order_id':'ref +1', 'symbol':'SPY', 'state':'ACKNOWLEDGED'}]}
+        def fetch(url):
+            parsed = urllib.parse.urlsplit(url)
+            self.assertEqual('/v2/orders:by_client_order_id', parsed.path)
+            self.assertEqual({'client_order_id':['ref +1']}, urllib.parse.parse_qs(parsed.query))
+            return {'client_order_id':'ref +1', 'symbol':'SPY', 'side':'buy', 'status':'filled', 'filled_qty':'2'}
+        result = market.durable_intent_orders(fetch, database)
+        self.assertEqual('observed', result['status'])
+        self.assertEqual('filled', result['orders'][0]['broker_status'])
+        for lookup in (lambda _: {}, lambda _: [], lambda _: dict(fetch(_), side='sell')):
+            self.assertEqual('incomplete', market.durable_intent_orders(lookup, database)['status'])
+        self.assertEqual('unknown_database', market.durable_intent_orders(fetch, {'status':'ok'})['status'])
+
+    def test_completed_cycle_selects_alpaca_profile_and_uses_completion_timestamp(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('CREATE TABLE evaluation_buckets (broker, profile, bucket_start, last_completed_ms)')
+            db.executemany('INSERT INTO evaluation_buckets VALUES(?,?,?,?)', [
+                ('alpaca', 'ALPACA', 1, 1000), ('alpaca', 'ALPACA', 2, None),
+                ('tradier', 'ALPACA', 2, 2000), ('alpaca', 'OTHER', 3, 3000),
+            ])
+            self.assertEqual(2, market.cycle_observation(db, market.instant('1970-01-01T00:00:03Z'))['age_seconds'])
+            self.assertEqual('future_timestamp',
+                             market.cycle_observation(db, market.instant('1970-01-01T00:00:00Z'))['status'])
+
+    def test_position_comparison_uses_residual_db_quantities_and_refuses_incomplete_data(self):
+        positions = [{'symbol': 'SPY', 'qty': '2'}]
+        db = {'status': 'ok', 'open_trades': [{'symbol': 'SPY', 'quantity': 1, 'partial_qty_sold': 0.5},
+                                               {'symbol': 'SPY', 'quantity': 1.5, 'partial_qty_sold': None},
+                                               {'symbol': 'QQQ', 'quantity': 1, 'partial_qty_sold': 1}]}
+        self.assertEqual('matched', market.position_reconciliation(positions, db)['status'])
+        self.assertEqual('difference_observed', market.position_reconciliation([], db)['status'])
+        invalid = dict(db, open_trades=[{'symbol':'SPY','quantity':1,'partial_qty_sold':2}])
+        self.assertEqual('invalid_database_trade', market.position_reconciliation(positions, invalid)['status'])
+        self.assertEqual('unknown', market.position_reconciliation(None, db)['status'])
+        self.assertEqual('unknown', market.position_reconciliation(positions, dict(db, open_trades=[{}]*101))['status'])
+
+    def test_session_orders_include_terminal_status_and_treat_response_cap_as_incomplete(self):
+        now = market.instant('2026-12-01T16:00:00Z')
+        session = market.session([{'date':'2026-12-01','open':'09:30','close':'16:00'}], now, 45)
+        def order(n):
+            return {'id': str(n), 'status': 'canceled', 'submitted_at': session['open']}
+        def fetch(url):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            self.assertEqual(['all'], query['status'])
+            self.assertLess(market.instant(query['after'][0]), market.instant(session['open']))
+            return [order(1)]
+        self.assertEqual({'status': 'ok', 'value': [order(1)]}, market.session_orders(fetch, session, now))
+        self.assertEqual('truncated', market.session_orders(lambda _: [order(i) for i in range(500)], session, now)['status'])
+        self.assertEqual('invalid_order_identity', market.session_orders(lambda _: [order(1), order(1)], session, now)['status'])
+
+
 class ActivityPaginationTest(unittest.TestCase):
     def first_page(self):
         return [{'activity_type': 'FILL', 'id': f'activity::{index}'} for index in range(100)]
@@ -174,7 +228,8 @@ class MarketAndEquityObservationTest(unittest.TestCase):
             db.executemany('INSERT INTO trades VALUES(?,?,?,?)',[(1,'tradier','OPEN',0),(2,'alpaca','OPEN',0)])
             db.commit();db.close()
             before=path.read_bytes()
-            result=market.sqlite_observation(path,self.info())
+            now=market.instant('2026-12-01T15:00:00Z')
+            result=market.sqlite_observation(path,self.info(),now)
             self.assertEqual([2],[row['id'] for row in result['open_trades']])
             self.assertEqual(before,path.read_bytes())
             self.assertTrue(result['integrity_ok'])

@@ -116,7 +116,7 @@ public final class StrategyManager {
                 var orbSignal = orbStrategy.evaluate(symbol, currentPrice, positionQty, client);
                 if (orbSignal instanceof TradingSignal.Buy || orbSignal instanceof TradingSignal.Sell) {
                     activeStrategy = "ORB";
-                    logger.info("Regime: {} (Strategy=ORB) → Signal: {}",
+                    logger.info("strategy_candidate regime={} strategy=ORB action={}",
                         regime, orbSignal instanceof TradingSignal.Buy ? "BUY" : "SELL");
                     return orbSignal;
                 }
@@ -205,7 +205,7 @@ public final class StrategyManager {
                             if (regime == MarketRegime.WEAK_BEAR && !safeHavenAssets.contains(symbol)) {
                                 logger.info("{}: Blocked MTF BUY — WEAK_BEAR, not a safe-haven asset", symbol);
                                 mtfBlockSignal = new TradingSignal.Hold("WEAK_BEAR — MTF BUY blocked for non-safe-haven");
-                            } else if (isShortTermDowntrend(closes, currentPrice)) {
+                            } else if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
                                 logger.info("{}: Blocked MTF BUY — downtrend (price below declining SMA)", symbol);
                                 mtfBlockSignal = new TradingSignal.Hold("Downtrend — blocking BUY");
                             } else if (!isVolumeConfirming(volumes)) {
@@ -253,7 +253,7 @@ public final class StrategyManager {
 
             if (signal instanceof TradingSignal.Buy && !isMeanReversion) {
                 // 1. Block if price is in a short-term or medium-term downtrend
-                if (isShortTermDowntrend(closes, currentPrice)) {
+                if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
                     logger.info("{}: Blocked {} BUY — downtrend detected", symbol, activeStrategy);
                     return new TradingSignal.Hold("Downtrend — blocking BUY");
                 }
@@ -601,7 +601,7 @@ public final class StrategyManager {
             }
         };
 
-        logger.info("Regime: {} (Strategy={}) → Signal: {}", 
+        logger.info("strategy_candidate regime={} strategy={} action={}",
             regime, activeStrategy, signal.toAction());
 
         return signal;
@@ -679,6 +679,10 @@ public final class StrategyManager {
     }
 
     boolean isShortTermDowntrend(List<Double> closes, double livePrice) {
+        return isShortTermDowntrend(closes, livePrice, null);
+    }
+
+    private boolean isShortTermDowntrend(List<Double> closes, double livePrice, java.time.Instant historyThrough) {
         if (closes.size() < 22) {
             return false;
         }
@@ -695,9 +699,8 @@ public final class StrategyManager {
         boolean mediumTermDown = livePrice < sma20Current && sma20Current < sma20Previous;
 
         if (mediumTermDown) {
-            double pct = ((sma20Current - livePrice) / sma20Current) * 100;
-            logger.info("Downtrend check: price ${} is {}% below declining 20-SMA ${}",
-                String.format("%.2f", livePrice), String.format("%.2f", pct), String.format("%.2f", sma20Current));
+            logger.info("trend_veto=BELOW_DECLINING_SMA20 price={} sma={} previous_sma={} history_through={} bars={}",
+                livePrice, sma20Current, sma20Previous, historyThrough, size);
             return true;
         }
 
@@ -706,9 +709,8 @@ public final class StrategyManager {
         if (size >= 52) {
             double sma50 = smaOf(closes, size - 50, size);
             if (livePrice < sma50) {
-                double pct = ((sma50 - livePrice) / sma50) * 100;
-                logger.info("Downtrend check: price ${} is {}% below 50-SMA ${}",
-                    String.format("%.2f", livePrice), String.format("%.2f", pct), String.format("%.2f", sma50));
+                logger.info("trend_veto=BELOW_SMA50 price={} sma={} history_through={} bars={}",
+                    livePrice, sma50, historyThrough, size);
                 return true;
             }
         }

@@ -215,14 +215,138 @@ def equity_summary(history,session_info,now):
     return result
 
 
-def sqlite_observation(path,session_info):
+def session_orders(fetch, session_info, now):
+    """Orders submitted in the observed regular-session interval, including terminal orders."""
+    if 'open' not in session_info or now < instant(session_info['open']):
+        return {'status': 'outside_observable_session'}
+    start = instant(session_info['open'])
+    end = min(now, instant(session_info['close']))
+    limit = 500
+    query = urllib.parse.urlencode({
+        'status': 'all', 'limit': limit, 'direction': 'asc', 'nested': 'false',
+        'after': stamp(start - dt.timedelta(milliseconds=1)),
+        'until': stamp(end + dt.timedelta(milliseconds=1)),
+    })
+    response = attempt(fetch, TRADING + '/v2/orders?' + query)
+    if response['status'] != 'ok':
+        return response
+    rows = response['value']
+    if not isinstance(rows, list) or len(rows) > limit:
+        return {'status': 'invalid_response'}
+    seen = set()
+    selected = []
+    try:
+        for row in rows:
+            order_id = row['id']
+            if not isinstance(order_id, str) or not order_id.strip() or order_id in seen:
+                return {'status': 'invalid_order_identity'}
+            seen.add(order_id)
+            submitted = instant(row['submitted_at'])
+            if start <= submitted <= end:
+                selected.append(row)
+    except (TypeError, KeyError, ValueError):
+        return {'status': 'invalid_response'}
+    return {'status': 'truncated' if len(rows) == limit else 'ok', 'value': selected}
+
+
+def durable_intent_orders(fetch, database):
+    """Read broker evidence for retained SQLite intents without changing either system."""
+    keys = {'broker_entry_intents': 'buy', 'broker_exit_intents': 'sell'}
+    journals = {key: database.get(key) for key in keys}
+    if database.get('status') != 'ok' or any(not isinstance(rows, list) for rows in journals.values()):
+        return {'status': 'unknown_database', 'orders': []}
+    evidence = []
+    for key, side in keys.items():
+        for row in journals[key]:
+            if len(evidence) == 20:
+                return {'status': 'bounded_sample', 'orders': evidence}
+            client_id = row.get('client_order_id')
+            observed = {'client_order_id': client_id, 'side': side, 'sqlite_state': row.get('state')}
+            evidence.append(observed)
+            if not isinstance(client_id, str) or not client_id.strip():
+                observed['lookup_status'] = 'invalid_identity'
+                continue
+            query = urllib.parse.urlencode({'client_order_id': client_id})
+            response = attempt(fetch, TRADING + '/v2/orders:by_client_order_id?' + query)
+            order = value({'order': response}, 'order', dict)
+            if order is None:
+                observed['lookup_status'] = 'unavailable'
+                observed['http_status'] = response.get('http_status')
+            elif (order.get('client_order_id') != client_id or order.get('symbol') != row.get('symbol')
+                  or order.get('side') != side or not isinstance(order.get('status'), str)):
+                observed['lookup_status'] = 'identity_or_status_unverified'
+            else:
+                observed['lookup_status'] = 'observed'
+                observed['broker_status'] = order['status']
+                observed['filled_qty'] = order.get('filled_qty')
+    status = 'observed' if all(row['lookup_status'] == 'observed' for row in evidence) else 'incomplete'
+    return {'status': status, 'orders': evidence}
+
+
+def position_reconciliation(positions, database):
+    """Compare reported quantities from independently read broker and SQLite snapshots."""
+    trades = database.get('open_trades')
+    if positions is None or database.get('status') != 'ok' or trades is None or len(trades) >= 101:
+        return {'status': 'unknown'}
+    broker_quantities = {}
+    database_quantities = {}
+    try:
+        for position in positions:
+            symbol = position['symbol']
+            qty = number(position['qty'])
+            if not isinstance(symbol, str) or not symbol or symbol in broker_quantities or qty == 0:
+                return {'status': 'invalid_broker_position'}
+            broker_quantities[symbol] = qty
+        for trade in trades:
+            symbol = trade['symbol']
+            qty = number(trade['quantity'])
+            if not isinstance(symbol, str) or not symbol or qty <= 0:
+                return {'status': 'invalid_database_trade'}
+            sold_value = trade.get('partial_qty_sold')
+            sold = 0 if sold_value is None else number(sold_value)
+            if sold < 0 or sold > qty + 1e-7:
+                return {'status': 'invalid_database_trade'}
+            remaining = max(0, qty - sold)
+            database_quantities[symbol] = database_quantities.get(symbol, 0) + remaining
+            if not math.isfinite(database_quantities[symbol]):
+                return {'status': 'invalid_database_trade'}
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return {'status': 'invalid_input'}
+    differences = []
+    for symbol in sorted(broker_quantities.keys() | database_quantities.keys()):
+        broker_qty = broker_quantities.get(symbol, 0)
+        database_qty = database_quantities.get(symbol, 0)
+        if not math.isclose(broker_qty, database_qty, rel_tol=0, abs_tol=1e-7):
+            differences.append({'symbol': symbol, 'broker_qty': broker_qty, 'database_qty': database_qty})
+    return {'status': 'difference_observed' if differences else 'matched', 'differences': differences}
+
+
+def cycle_observation(connection, now):
+    row = connection.execute(
+        "SELECT last_completed_ms FROM evaluation_buckets "
+        "WHERE broker='alpaca' AND profile='ALPACA' AND last_completed_ms IS NOT NULL "
+        "ORDER BY bucket_start DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return {'status': 'no_completed_cycle'}
+    if type(row[0]) is not int or row[0] <= 0:
+        return {'status': 'invalid_timestamp'}
+    age = now.timestamp() - row[0] / 1000
+    if age < 0:
+        return {'status': 'future_timestamp'}
+    return {'status': 'observed', 'profile': 'ALPACA', 'last_completed_epoch_ms': row[0], 'age_seconds': age}
+
+
+def sqlite_observation(path,session_info,now):
     output={'status':'unavailable','broker':'alpaca','full_signal_order_correlation':'not_available_without_persisted_correlation_ids'}
     connection=None
     try:
         connection=sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True,timeout=2)
         connection.row_factory=sqlite3.Row;connection.execute('PRAGMA query_only=ON')
+        connection.execute('BEGIN')
         output['integrity_ok']=connection.execute('PRAGMA quick_check').fetchone()[0]=='ok'
         tables={r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        output['cycle'] = cycle_observation(connection, now) if 'evaluation_buckets' in tables else {'status': 'unavailable'}
         if 'trades' in tables:
             output['open_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' AND status='OPEN' LIMIT 101")]
             output['recent_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' ORDER BY id DESC LIMIT 100")]
@@ -243,7 +367,8 @@ def sqlite_observation(path,session_info):
 
 
 def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False):
-    now=(now or dt.datetime.now(UTC)).astimezone(UTC)
+    clock_now = (lambda: dt.datetime.now(UTC)) if now is None else (lambda: now)
+    now=clock_now().astimezone(UTC)
     day=now.astimezone(ET).date().isoformat()
     feed=settings.get('MONITOR_MARKET_FEED','iex') or 'iex'
     if feed not in ('iex','sip','delayed_sip'):raise ValueError('Unsupported observation feed')
@@ -282,6 +407,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
         result['market_bars']={'status':'not_requested_outside_observable_session'}
     orders=value(result,'orders',list);positions=value(result,'positions',list)
     result['orders_complete']=orders is not None and len(orders)<500
+    result['session_orders'] = session_orders(fetch, info, now)
     result['activities'] = account_activity_pages(fetch, day)
     activities = result['activities']['value']
     result['activities_complete'] = result['activities']['status'] == 'ok'
@@ -291,7 +417,9 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
     result['protection']=protection(positions,orders,result['orders_complete'])
     result['market_summary']=market_summary(value(result,'market_bars',dict),info,now,feed)
     result['equity_summary']=equity_summary(value(result,'portfolio_history',dict) or {},info,now)
-    result['database']=sqlite_observation(db_path,info)
+    result['database']=sqlite_observation(db_path,info,clock_now())
+    result['position_reconciliation'] = position_reconciliation(positions, result['database'])
+    result['durable_intent_orders'] = durable_intent_orders(fetch, result['database'])
     health=value(result,'health',dict) or {};pause=value(result,'paused',dict) or {}
     clock=value(result,'clock',dict) or {}
     regular=info.get('status') in ('opening_window','regular_session')

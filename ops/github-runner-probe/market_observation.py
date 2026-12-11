@@ -358,9 +358,13 @@ def position_reconciliation(positions, database):
                 return {'status': 'invalid_database_trade'}
             sold_value = trade.get('partial_qty_sold')
             sold = 0 if sold_value is None else number(sold_value)
-            if sold < 0 or sold > qty + 1e-7:
+            checkpoint = number(trade.get('observed_take_profit_qty', 0))
+            if sold < 0 or checkpoint < 0 or (sold > 0 and checkpoint > 0):
                 return {'status': 'invalid_database_trade'}
-            remaining = max(0, qty - sold)
+            exited = sold + checkpoint
+            if exited > qty + 1e-7:
+                return {'status': 'invalid_database_trade'}
+            remaining = max(0, qty - exited)
             database_quantities[symbol] = database_quantities.get(symbol, 0) + remaining
             if not math.isfinite(database_quantities[symbol]):
                 return {'status': 'invalid_database_trade'}

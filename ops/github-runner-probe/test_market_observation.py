@@ -91,6 +91,19 @@ class TradingCycleEvidenceTest(unittest.TestCase):
             self.assertEqual('future_timestamp',
                              market.cycle_observation(db, market.instant('1970-01-01T00:00:00Z'))['status'])
 
+    def test_checkpointed_take_profit_reduces_open_lot_once(self):
+        positions = [{'symbol': 'SPY', 'qty': '2'}]
+        lot = {'symbol': 'SPY', 'quantity': 3, 'observed_take_profit_qty': 1}
+
+        def status(**updates):
+            db = {'status': 'ok', 'open_trades': [dict(lot, **updates)]}
+            return market.position_reconciliation(positions, db)['status']
+
+        self.assertEqual('matched', status())
+        self.assertEqual('invalid_database_trade', status(partial_qty_sold=1))
+        self.assertEqual('invalid_database_trade', status(observed_take_profit_qty=4))
+        self.assertEqual('invalid_database_trade', status(observed_take_profit_qty=-1))
+
     def test_position_comparison_uses_residual_db_quantities_and_refuses_incomplete_data(self):
         positions = [{'symbol': 'SPY', 'qty': '2'}]
         db = {'status': 'ok', 'open_trades': [{'symbol': 'SPY', 'quantity': 1, 'partial_qty_sold': 0.5},

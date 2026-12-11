@@ -1473,7 +1473,7 @@ public class ProfileManager implements Runnable {
             java.time.Instant.now()
         );
 
-        logger.info("{} {}: Position tracked: Entry=${}, StopLoss=${}, TakeProfit={}",
+        logger.info("{} {}: BUY sized: ReferencePrice=${}, StopLoss=${}, TakeProfit={}",
             profilePrefix, symbol, currentPrice, stopLoss, takeProfit);
         
         // Used only after exact broker fill confirmation.
@@ -1573,8 +1573,9 @@ public class ProfileManager implements Runnable {
                     "WARN"
                 );
             } else {
-                // Full bracket protection applied
-                logger.info("{} {}: ✅ Bracket order with full SL/TP protection", profilePrefix, symbol);
+                // Alpaca activates bracket legs after the entry fills. Verify the fill separately.
+                logger.info("{} {}: broker acknowledged bracket; fill and active legs require verification",
+                    profilePrefix, symbol);
 
                 TradingWebSocketHandler.broadcastActivity(
                     String.format("[%s] BUY ORDER ACCEPTED (fill pending verification): %s %.3f shares @ $%.2f (Bracket submitted)",

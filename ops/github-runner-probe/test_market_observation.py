@@ -65,6 +65,21 @@ class SessionObservationTest(unittest.TestCase):
 
 
 class TradingCycleEvidenceTest(unittest.TestCase):
+    def test_durable_intent_evidence_requires_exact_broker_identity(self):
+        database = {'status': 'ok', 'broker_exit_intents': [],
+                    'broker_entry_intents': [{'client_order_id':'ref +1', 'symbol':'SPY', 'state':'ACKNOWLEDGED'}]}
+        def fetch(url):
+            parsed = urllib.parse.urlsplit(url)
+            self.assertEqual('/v2/orders:by_client_order_id', parsed.path)
+            self.assertEqual({'client_order_id':['ref +1']}, urllib.parse.parse_qs(parsed.query))
+            return {'client_order_id':'ref +1', 'symbol':'SPY', 'side':'buy', 'status':'filled', 'filled_qty':'2'}
+        result = market.durable_intent_orders(fetch, database)
+        self.assertEqual('observed', result['status'])
+        self.assertEqual('filled', result['orders'][0]['broker_status'])
+        for lookup in (lambda _: {}, lambda _: [], lambda _: dict(fetch(_), side='sell')):
+            self.assertEqual('incomplete', market.durable_intent_orders(lookup, database)['status'])
+        self.assertEqual('unknown_database', market.durable_intent_orders(fetch, {'status':'ok'})['status'])
+
     def test_completed_cycle_selects_alpaca_profile_and_uses_completion_timestamp(self):
         with sqlite3.connect(':memory:') as db:
             db.execute('CREATE TABLE evaluation_buckets (broker, profile, bucket_start, last_completed_ms)')

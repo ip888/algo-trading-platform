@@ -108,3 +108,8 @@ The position check compares broker-reported quantities with the sum of open
 SQLite lots. A difference may occur during an in-flight fill or reconciliation.
 The two reads have independent timestamps. Investigate persistent differences
 using the order history and durable intents before interpreting them as a defect.
+
+The observer looks up up to 20 retained entry and exit intents by their exact
+Alpaca client order IDs. Identity mismatches, lookup failures and truncated
+coverage are explicit. It reports order status and the observed filled quantity
+privately and leaves intent resolution to the trading reconciliation logic.

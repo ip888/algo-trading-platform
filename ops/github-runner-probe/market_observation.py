@@ -249,6 +249,40 @@ def session_orders(fetch, session_info, now):
     return {'status': 'truncated' if len(rows) == limit else 'ok', 'value': selected}
 
 
+def durable_intent_orders(fetch, database):
+    """Read broker evidence for retained SQLite intents without changing either system."""
+    keys = {'broker_entry_intents': 'buy', 'broker_exit_intents': 'sell'}
+    journals = {key: database.get(key) for key in keys}
+    if database.get('status') != 'ok' or any(not isinstance(rows, list) for rows in journals.values()):
+        return {'status': 'unknown_database', 'orders': []}
+    evidence = []
+    for key, side in keys.items():
+        for row in journals[key]:
+            if len(evidence) == 20:
+                return {'status': 'bounded_sample', 'orders': evidence}
+            client_id = row.get('client_order_id')
+            observed = {'client_order_id': client_id, 'side': side, 'sqlite_state': row.get('state')}
+            evidence.append(observed)
+            if not isinstance(client_id, str) or not client_id.strip():
+                observed['lookup_status'] = 'invalid_identity'
+                continue
+            query = urllib.parse.urlencode({'client_order_id': client_id})
+            response = attempt(fetch, TRADING + '/v2/orders:by_client_order_id?' + query)
+            order = value({'order': response}, 'order', dict)
+            if order is None:
+                observed['lookup_status'] = 'unavailable'
+                observed['http_status'] = response.get('http_status')
+            elif (order.get('client_order_id') != client_id or order.get('symbol') != row.get('symbol')
+                  or order.get('side') != side or not isinstance(order.get('status'), str)):
+                observed['lookup_status'] = 'identity_or_status_unverified'
+            else:
+                observed['lookup_status'] = 'observed'
+                observed['broker_status'] = order['status']
+                observed['filled_qty'] = order.get('filled_qty')
+    status = 'observed' if all(row['lookup_status'] == 'observed' for row in evidence) else 'incomplete'
+    return {'status': status, 'orders': evidence}
+
+
 def position_reconciliation(positions, database):
     """Compare reported quantities from independently read broker and SQLite snapshots."""
     trades = database.get('open_trades')
@@ -380,6 +414,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
     result['equity_summary']=equity_summary(value(result,'portfolio_history',dict) or {},info,now)
     result['database']=sqlite_observation(db_path,info,clock_now())
     result['position_reconciliation'] = position_reconciliation(positions, result['database'])
+    result['durable_intent_orders'] = durable_intent_orders(fetch, result['database'])
     health=value(result,'health',dict) or {};pause=value(result,'paused',dict) or {}
     clock=value(result,'clock',dict) or {}
     regular=info.get('status') in ('opening_window','regular_session')

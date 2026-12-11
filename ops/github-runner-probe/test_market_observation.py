@@ -118,6 +118,44 @@ class TradingCycleEvidenceTest(unittest.TestCase):
         self.assertEqual('invalid_order_identity', market.session_orders(lambda _: [order(1), order(1)], session, now)['status'])
 
 
+class CashFlowEvidenceTest(unittest.TestCase):
+    day = '2026-12-02'
+
+    def posting(self, kind, amount, **fields):
+        return {'activity_type': kind, 'net_amount': amount, 'date': self.day, **fields}
+
+    def test_cash_postings_are_signed_subtotal_only(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': [
+            self.posting('CSD', '10.01'), self.posting('CSD', '0.02'),
+            self.posting('CSW', '-0.03'), self.posting('DIV', '5'),
+            self.posting('ACATC', '100'),
+        ]}, self.day)
+        self.assertEqual('cash_postings_observed', result['status'])
+        self.assertEqual('10.00', result['broker_date_cash_postings']['signed_subtotal'])
+        self.assertEqual(3, result['broker_date_cash_postings']['count'])
+        self.assertIsNone(result['net_external_cash_flow'])
+        self.assertEqual('unknown', result['posting_finality'])
+
+    def test_bad_postings_or_incomplete_pages_do_not_produce_subtotals(self):
+        bad = [self.posting('CSW', '10'), self.posting('CSD', 'NaN'),
+               self.posting('CSD', '1') | {'date': '2026-12-03'},
+               self.posting('CSD', None), self.posting('CSD', '1e1000000')]
+        for row in bad:
+            with self.subTest(row=row):
+                result = market.cash_flow_evidence({'status': 'ok', 'value': [row]}, self.day)
+                self.assertEqual('unknown_cash_posting_fields', result['status'])
+                self.assertNotIn('broker_date_cash_postings', result)
+        result = market.cash_flow_evidence({'status': 'page_limit', 'value': [
+            self.posting('CSD', '10'),
+        ]}, self.day)
+        self.assertNotIn('broker_date_cash_postings', result)
+
+    def test_no_postings_does_not_verify_zero_external_cash_flow(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': []}, self.day)
+        self.assertEqual('no_CSD_or_CSW_observed', result['status'])
+        self.assertIsNone(result['net_external_cash_flow'])
+
+
 class ActivityPaginationTest(unittest.TestCase):
     def first_page(self):
         return [{'activity_type': 'FILL', 'id': f'activity::{index}'} for index in range(100)]
@@ -215,10 +253,25 @@ class MarketAndEquityObservationTest(unittest.TestCase):
                  'equity':[100,110,99]}
         result=market.equity_summary(history,self.info(),market.instant('2026-12-01T14:42:00Z'))
         self.assertAlmostEqual(.1,result['observed_unadjusted_drawdown'])
+        self.assertAlmostEqual(-.01,result['observed_unadjusted_equity_change'])
+        self.assertEqual('observed_unadjusted',result['status'])
+        self.assertTrue(result['coverage']['regular_session_to_cutoff_complete'])
         self.assertIsNone(result['performance_return'])
         self.assertEqual('unknown',result['cash_flow_adjustment'])
         self.assertEqual('unknown',result['fees'])
         self.assertEqual('unknown_or_insufficient',market.equity_summary({},self.info(),market.instant('2026-12-01T14:42:00Z'))['status'])
+
+    def test_fresh_equity_with_late_baseline_or_missing_sample_is_partial(self):
+        cutoff=market.instant('2026-12-01T14:42:00Z')
+        for minutes,lag,gaps in ((('35','40'),300,0),(('30','40'),0,1),(('30','35'),0,0)):
+            with self.subTest(minutes=minutes):
+                history={'timestamp':[market.instant('2026-12-01T14:'+minute+':00Z').timestamp() for minute in minutes],
+                         'equity':[100,101]}
+                result=market.equity_summary(history,self.info(),cutoff)
+                self.assertEqual('partial_unadjusted',result['status'])
+                self.assertEqual({'regular_session_to_cutoff_complete':False,'opening_baseline_lag_seconds':lag,
+                                  'irregular_interval_count':gaps},result['coverage'])
+                self.assertIsNone(result['performance_return'])
 
     def test_sqlite_reads_only_active_broker_without_writes(self):
         with tempfile.TemporaryDirectory() as directory:

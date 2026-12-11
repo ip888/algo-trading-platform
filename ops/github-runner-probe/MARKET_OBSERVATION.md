@@ -104,8 +104,8 @@ regular hours and requests all Alpaca order statuses. A response at the
 reported by Alpaca, so request failures that produced no order object still
 require the bot logs for diagnosis.
 
-The position check compares broker-reported quantities with the sum of open
-SQLite lots. A difference may occur during an in-flight fill or reconciliation.
+The position check compares broker-reported quantities with the unsold shares across
+open SQLite lots. A difference may occur during an in-flight fill or reconciliation.
 The two reads have independent timestamps. Investigate persistent differences
 using the order history and durable intents before interpreting them as a defect.
 

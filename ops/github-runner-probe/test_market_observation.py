@@ -93,10 +93,13 @@ class TradingCycleEvidenceTest(unittest.TestCase):
 
     def test_position_comparison_uses_residual_db_quantities_and_refuses_incomplete_data(self):
         positions = [{'symbol': 'SPY', 'qty': '2'}]
-        db = {'status': 'ok', 'open_trades': [{'symbol': 'SPY', 'quantity': 0.5},
-                                               {'symbol': 'SPY', 'quantity': 1.5}]}
+        db = {'status': 'ok', 'open_trades': [{'symbol': 'SPY', 'quantity': 1, 'partial_qty_sold': 0.5},
+                                               {'symbol': 'SPY', 'quantity': 1.5, 'partial_qty_sold': None},
+                                               {'symbol': 'QQQ', 'quantity': 1, 'partial_qty_sold': 1}]}
         self.assertEqual('matched', market.position_reconciliation(positions, db)['status'])
         self.assertEqual('difference_observed', market.position_reconciliation([], db)['status'])
+        invalid = dict(db, open_trades=[{'symbol':'SPY','quantity':1,'partial_qty_sold':2}])
+        self.assertEqual('invalid_database_trade', market.position_reconciliation(positions, invalid)['status'])
         self.assertEqual('unknown', market.position_reconciliation(None, db)['status'])
         self.assertEqual('unknown', market.position_reconciliation(positions, dict(db, open_trades=[{}]*101))['status'])
 

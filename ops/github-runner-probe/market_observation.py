@@ -302,7 +302,12 @@ def position_reconciliation(positions, database):
             qty = number(trade['quantity'])
             if not isinstance(symbol, str) or not symbol or qty <= 0:
                 return {'status': 'invalid_database_trade'}
-            database_quantities[symbol] = database_quantities.get(symbol, 0) + qty
+            sold_value = trade.get('partial_qty_sold')
+            sold = 0 if sold_value is None else number(sold_value)
+            if sold < 0 or sold > qty + 1e-7:
+                return {'status': 'invalid_database_trade'}
+            remaining = max(0, qty - sold)
+            database_quantities[symbol] = database_quantities.get(symbol, 0) + remaining
             if not math.isfinite(database_quantities[symbol]):
                 return {'status': 'invalid_database_trade'}
     except (TypeError, KeyError, ValueError, OverflowError):

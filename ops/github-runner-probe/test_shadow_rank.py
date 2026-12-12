@@ -58,3 +58,16 @@ class RankingTest(unittest.TestCase):
         self.assertAlmostEqual(.0495,row['ranked'])
         self.bars['ABC'].pop(10)
         self.assertEqual('incomplete',next(paired_windows(self.bars,self.targets,session,5))['status'])
+
+    def test_breakout_followup_is_not_inferred_before_close(self):
+        bars=[dict(t=m.stamp(self.start+dt.timedelta(minutes=i*5)),o=100,l=99,h=101,
+                   c=100,v=1) for i in range(16)]
+        bars[8].update(h=102,c=102)
+        before=m.shadow_breakout(bars,self.start,self.start+dt.timedelta(minutes=45))
+        self.assertIsNone(before['first_return_inside'])
+        self.assertFalse(before['followup_30m_complete'])
+        after=m.shadow_breakout(bars,self.start,self.start+dt.timedelta(minutes=75))
+        self.assertEqual('2026-12-11T15:15:00Z',after['first_break'])
+        self.assertEqual('2026-12-11T15:20:00Z',after['first_return_inside'])
+        self.assertTrue(after['followup_30m_complete'])
+        self.assertEqual('incomplete',m.shadow_breakout(bars[1:],self.start,self.at)['status'])

@@ -284,6 +284,34 @@ def rank_candidates(bars, targets, opened, at):
             'leader':ranking[0]['symbol'] if ranking[0]['positive'] else None}
 
 
+def shadow_breakout(bars, opened, at):
+    """Five-minute close proxy, never an instruction to trade or proof of a fill."""
+    step = dt.timedelta(minutes=5)
+    try:
+        series = {}
+        for bar in bars:
+            t = instant(bar['t'])
+            if not opened <= t < at:
+                continue
+            if (t-opened)%step or t in series or number(bar['v'])<=0:
+                raise ValueError()
+            o,h,l,c = [number(bar[k]) for k in 'ohlc']
+            if not 0 < l <= min(o,c) <= max(o,c) <= h:
+                raise ValueError()
+            series[t] = h,c
+        if len(series)*step != at-opened:
+            raise ValueError()
+        high = max(series[opened+i*step][0] for i in range(6))
+        closes = [(t+step,series[t][1]) for t in sorted(series)]
+        first = next((t for t,c in closes if 9*step<=t-opened<24*step and c>high*1.002),None)
+        back = next((t for t,c in closes if first and t>first and c<high),None)
+        return dict(status='observed',opening_high=high,first_break=stamp(first) if first else None,
+                    first_return_inside=stamp(back) if back else None,
+                    followup_30m_complete=bool(first and at-first>=6*step))
+    except (TypeError,KeyError,ValueError,OverflowError):
+        return {'status':'incomplete'}
+
+
 def shadow_universe(fetch, behavior, info, now, feed):
     raw = behavior.get('targetSymbols')
     if not isinstance(raw,str) or not raw.strip() or 'open' not in info:
@@ -297,14 +325,15 @@ def shadow_universe(fetch, behavior, info, now, feed):
     at = opened + ((min(now,instant(info['close']))-opened)//step)*step
     if at < opened+6*step:
         return {'status':'warming_up'}
-    query = urllib.parse.urlencode({'symbols':','.join(symbols),'start':stamp(at-6*step),
+    query = urllib.parse.urlencode({'symbols':','.join(symbols),'start':stamp(opened),
         'end':stamp(at-dt.timedelta(seconds=1)),'timeframe':'5Min','feed':feed,
-        'adjustment':'raw','sort':'asc','limit':500})
+        'adjustment':'raw','sort':'asc','limit':2500})
     response = attempt(fetch,DATA+'/v2/stocks/bars?'+query)
     data = value({'data':response},'data',dict)
     if not data or data.get('next_page_token') or not isinstance(data.get('bars'),dict):
         return {'status':'unknown_or_truncated'}
     return dict(rank_candidates(data['bars'],targets,opened,at),feed=feed,targets=targets,
+                breakouts={s:shadow_breakout(data['bars'].get(s,[]),opened,at) for s in targets},
                 bars=data['bars'],signal_eligibility_verified=False,shadow_only=True)
 
 

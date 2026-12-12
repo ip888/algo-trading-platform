@@ -245,6 +245,69 @@ def market_summary(bars,session_info,now,feed):
     return summary
 
 
+def rank_candidates(bars, targets, opened, at):
+    """Shadow only. Compare six consecutive completed 5m bars on a common clock."""
+    step = dt.timedelta(minutes=5)
+    if at < opened + 6*step or (at-opened)%step:
+        return {'status':'outside_window'}
+    windows, missing = {}, []
+    for symbol in dict.fromkeys([*BENCHMARKS, *targets]):
+        try:
+            window = {}
+            for bar in bars[symbol]:
+                t = instant(bar['t'])
+                if not at-6*step <= t < at:
+                    continue
+                if t in window or (t-opened)%step or number(bar['v'])<=0:
+                    raise ValueError()
+                o,h,l,c = [number(bar[k]) for k in 'ohlc']
+                if not 0 < l <= min(o,c) <= max(o,c) <= h:
+                    raise ValueError()
+                window[t] = (o,c)
+            start = window[at-6*step][0]
+            closes = [window[at-i*step][1] for i in range(6,0,-1)]
+            path = sum(abs(b-a) for a,b in zip([start]+closes,closes))
+            windows[symbol] = (closes[-1]/start-1, abs(closes[-1]-start)/path if path else 0)
+        except (TypeError,KeyError,ValueError,OverflowError):
+            missing.append(symbol)
+    if missing or not targets:
+        return {'status':'incomplete','missing':missing,'ranking':[]}
+    benchmark = sum(windows[s][0] for s in BENCHMARKS)/len(BENCHMARKS)
+    ranking = []
+    for s in dict.fromkeys(targets):
+        change, efficiency = windows[s]
+        excess = change-benchmark
+        ranking.append(dict(symbol=s,return_30m=change,excess=excess,efficiency=efficiency,
+                            score=excess*efficiency,positive=change>0 and excess>0))
+    ranking.sort(key=lambda row:(not row['positive'],-row['score'],row['symbol']))
+    return {'status':'observed','as_of':stamp(at),'ranking':ranking,
+            'leader':ranking[0]['symbol'] if ranking[0]['positive'] else None}
+
+
+def shadow_universe(fetch, behavior, info, now, feed):
+    raw = behavior.get('targetSymbols')
+    if not isinstance(raw,str) or not raw.strip() or 'open' not in info:
+        return {'status':'unknown_universe'}
+    targets = list(dict.fromkeys(s.strip() for s in raw.split(',')))
+    symbols = list(dict.fromkeys([*BENCHMARKS,*targets]))
+    if len(symbols)>30 or any(not s.isascii() or not s.isalpha() or len(s)>8 for s in symbols):
+        return {'status':'unsupported_universe'}
+    opened = instant(info['open'])
+    step = dt.timedelta(minutes=5)
+    at = opened + ((min(now,instant(info['close']))-opened)//step)*step
+    if at < opened+6*step:
+        return {'status':'warming_up'}
+    query = urllib.parse.urlencode({'symbols':','.join(symbols),'start':stamp(at-6*step),
+        'end':stamp(at-dt.timedelta(seconds=1)),'timeframe':'5Min','feed':feed,
+        'adjustment':'raw','sort':'asc','limit':500})
+    response = attempt(fetch,DATA+'/v2/stocks/bars?'+query)
+    data = value({'data':response},'data',dict)
+    if not data or data.get('next_page_token') or not isinstance(data.get('bars'),dict):
+        return {'status':'unknown_or_truncated'}
+    return dict(rank_candidates(data['bars'],targets,opened,at),feed=feed,targets=targets,
+                bars=data['bars'],signal_eligibility_verified=False,shadow_only=True)
+
+
 def prefill_context(fetch, fills, info, now, feed):
     """Retrospective comparison only. A fill timestamp is not the signal timestamp."""
     if 'open' not in info or 'close' not in info:
@@ -544,6 +607,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
     result['durable_intent_orders'] = durable_intent_orders(fetch, result['database'])
     result['prefill_context'] = (prefill_context(fetch,result['fills'],info,now,feed)
         if result['activities_complete'] else {'status':'unknown_activities'})
+    result['shadow_universe'] = shadow_universe(fetch,value(result,'behavior',dict) or {},info,now,feed)
     health=value(result,'health',dict) or {};pause=value(result,'paused',dict) or {}
     clock=value(result,'clock',dict) or {}
     regular=info.get('status') in ('opening_window','regular_session')

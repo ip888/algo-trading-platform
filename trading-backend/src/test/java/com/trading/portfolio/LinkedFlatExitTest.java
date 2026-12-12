@@ -168,6 +168,18 @@ class LinkedFlatExitTest {
         assertTrue(FlatExitReconciliation.partialTakeProfit(broker, lot, 1).isEmpty());
     }
 
+    @Test void fractionalProceedsCannotStayFlatWhenVolumeGrows(@TempDir Path dir) {
+        try (var db = new TradeDatabase(dir.resolve("decimal.db").toString())) {
+            db.recordTradeWithContext("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102,
+                    "UNKNOWN", 10, 50, "entry");
+            var lot = db.openReconciliationLots("alpaca").getFirst();
+            assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.29, 100));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 29));
+            assertEquals(0.29, db.openReconciliationLots("alpaca").getFirst().observedTargetQty());
+            assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 29.01));
+        }
+    }
+
     @Test void cumulativePartialObservationSurvivesRestartWithoutBookingAgain(@TempDir Path dir) {
         String path = dir.resolve("bracket.db").toString();
         ReconciliationLot lot;

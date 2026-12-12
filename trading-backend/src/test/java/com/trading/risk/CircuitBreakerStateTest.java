@@ -7,6 +7,38 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("CircuitBreakerState Tests (Tier 3.10)")
 class CircuitBreakerStateTest {
+    private CircuitBreakerState midday() {
+        return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
+                java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
+    }
+
+    @Test void repeatedRestartPreservesLossesAndTrip(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        for (int i=0; i<=3; i++) {
+            try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("restart.db").toString())) {
+                var cb = midday();
+                cb.observeLiveSession(db, "acct", 1000, true);
+                assertEquals(i, cb.getConsecutiveLosses());
+                assertEquals(i==3, cb.shouldHaltEntries());
+                if (i<3) cb.recordTrade(-1);
+            }
+        }
+    }
+
+    @Test void staleRecoveryCannotClaimChangedCheckpoint(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("race.db").toString())) {
+            var first = midday();
+            first.observeLiveSession(db, "acct", 1000, true);
+            var second = midday();
+            second.observeLiveSession(db, "acct", 1000, false);
+            first.recordTrade(-1);
+            second.observeLiveSession(db, "acct", 1000, true);
+            assertTrue(second.shouldHaltEntries());
+            var third = midday();
+            third.observeLiveSession(db, "acct", 1000, true);
+            assertEquals(1, third.getConsecutiveLosses());
+        }
+    }
+
 
     @Test
     @DisplayName("trips after N consecutive losses")

@@ -52,6 +52,7 @@ public final class CircuitBreakerState {
     // The DB row is single-writer by design (see saveRiskCheckpoint's writer guard), so such an
     // instance can verify state and resume trading but must not attempt to persist a checkpoint
     // under its own writer id — that write would always be rejected.
+    private TradeDatabase.OwnedCheckpoint pendingClaim;
     private boolean checkpointOwned = true;
 
 
@@ -217,15 +218,17 @@ public final class CircuitBreakerState {
                 return;
             }
             if (!today.equals(checkpointDate)) {
-                var previous = database.loadRiskCheckpoint("alpaca", account, today);
+                var previous = database.loadOwnedCheckpoint("alpaca", account, today);
                 rolloverIfNewDay(equity);
                 sessionDatabase = database;
                 checkpointAccount = account;
                 checkpointDate = today;
+                pendingClaim = null;
                 checkpointOwned = true;
                 if (today.equals(unboundTradeDate)) recoveryBlockedDate = today;
                 if (previous.isPresent()) {
-                    var state = previous.get();
+                    pendingClaim = previous.get();
+                    var state = pendingClaim.state();
                     sessionStartEquity = state.baseline();
                     sessionLowEquity = state.low();
                     consecutiveLosses = state.losses();
@@ -247,6 +250,15 @@ public final class CircuitBreakerState {
             // release it rather than leaving entries halted until the next NY session for no
             // remaining reason.
             if (brokerReconciled && today.equals(recoveryBlockedDate)) {
+                if (!checkpointOwned) {
+                    if (pendingClaim == null || !database.claimRiskCheckpoint(account, today, pendingClaim,
+                            checkpointWriter, sessionLowEquity)) {
+                        pendingClaim = null;
+                        return;
+                    }
+                    checkpointOwned = true;
+                    pendingClaim = null;
+                }
                 recoveryBlockedDate = null;
             }
             if (!today.equals(recoveryBlockedDate)) saveCheckpoint();
@@ -264,9 +276,6 @@ public final class CircuitBreakerState {
     }
 
     private void saveCheckpoint() {
-        // Not this instance's row to write (adopted another writer's checkpoint) — the
-        // write would be rejected anyway; verified state still governs shouldHaltEntries()
-        // in memory, it just isn't persisted under this instance's writer id.
         if (!checkpointOwned) return;
         sessionDatabase.saveRiskCheckpoint("alpaca", checkpointAccount, checkpointDate, checkpointWriter,
                 new SessionRiskCheckpoint(sessionStartEquity, sessionLowEquity, consecutiveLosses));

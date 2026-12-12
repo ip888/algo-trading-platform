@@ -65,11 +65,41 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public record OwnedCheckpoint(SessionRiskCheckpoint state, String writer) {}
+
+    public boolean claimRiskCheckpoint(String account, java.time.LocalDate day, OwnedCheckpoint prior,
+                                       String writer, double low) {
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE session_risk_checkpoints SET writer=?, low=min(low,?)
+                WHERE broker='alpaca' AND account=? AND day=? AND writer=? AND baseline=? AND low=? AND losses=?
+                """)) {
+            stmt.setString(1, writer);
+            stmt.setDouble(2, low);
+            stmt.setString(3, account);
+            stmt.setString(4, day.toString());
+            stmt.setString(5, prior.writer());
+            stmt.setDouble(6, prior.state().baseline());
+            stmt.setDouble(7, prior.state().low());
+            stmt.setInt(8, prior.state().losses());
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot claim session checkpoint", failure);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public java.util.Optional<SessionRiskCheckpoint> loadRiskCheckpoint(String broker, String account,
+            java.time.LocalDate date) {
+        return loadOwnedCheckpoint(broker, account, date).map(OwnedCheckpoint::state);
+    }
+
+    public java.util.Optional<OwnedCheckpoint> loadOwnedCheckpoint(String broker, String account,
             java.time.LocalDate date) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
-                SELECT baseline, low, losses FROM session_risk_checkpoints
+                SELECT baseline, low, losses, writer FROM session_risk_checkpoints
                 WHERE broker = ? AND account = ? AND day = ?
                 """)) {
             stmt.setString(1, broker);
@@ -77,7 +107,7 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(3, date.toString());
             try (var rows = stmt.executeQuery()) {
                 if (!rows.next()) return java.util.Optional.empty();
-                return java.util.Optional.of(new SessionRiskCheckpoint(rows.getDouble(1), rows.getDouble(2), rows.getInt(3)));
+                return java.util.Optional.of(new OwnedCheckpoint(new SessionRiskCheckpoint(rows.getDouble(1), rows.getDouble(2), rows.getInt(3)), rows.getString(4)));
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot read session risk checkpoint", e);
@@ -1755,9 +1785,7 @@ public class TradeDatabase implements AutoCloseable {
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
                   AND quantity=? AND COALESCE(partial_qty_sold,0)=0
                   AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
-                  AND ((observed_take_profit_qty<? AND
-                        (observed_take_profit_qty=0 OR observed_take_profit_qty*observed_take_profit_avg_price < ?2*?3))
-                       OR (observed_take_profit_qty=? AND observed_take_profit_avg_price=?))
+                  AND observed_take_profit_qty=? AND observed_take_profit_avg_price IS ?
                   AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
                   AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
                 """)) {
@@ -1770,11 +1798,30 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(7, lot.entryClientId());
             stmt.setDouble(8, lot.quantity());
             stmt.setString(9, orderId);
-            stmt.setDouble(10, quantity);
-            stmt.setDouble(11, quantity);
-            stmt.setDouble(12, averagePrice);
-            stmt.setString(13, lot.symbol());
-            stmt.setString(14, broker);
+            // Compare decimal proceeds, then atomically require the same checkpoint.
+            // A caller may still hold a lot snapshot from before the previous fill.
+            try (var read = connection.prepareStatement(
+                    "SELECT observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
+                read.setLong(1, lot.id());
+                try (var row = read.executeQuery()) {
+                    if (!row.next()) return false;
+                    double previous = row.getDouble(1);
+                    if (row.wasNull() || !Double.isFinite(previous) || previous < 0 || previous > quantity) return false;
+                    double price = row.getDouble(2);
+                    boolean missing = row.wasNull();
+                    if (previous > 0) {
+                        if (missing || !Double.isFinite(price) || price <= 0) return false;
+                        var before = java.math.BigDecimal.valueOf(previous).multiply(java.math.BigDecimal.valueOf(price));
+                        var after = java.math.BigDecimal.valueOf(quantity).multiply(java.math.BigDecimal.valueOf(averagePrice));
+                        if (after.compareTo(before) != Double.compare(quantity, previous)) return false;
+                    }
+                    stmt.setDouble(10, previous);
+                    if (missing) stmt.setNull(11, java.sql.Types.REAL);
+                    else stmt.setDouble(11, price);
+                }
+            }
+            stmt.setString(12, lot.symbol());
+            stmt.setString(13, broker);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot checkpoint broker take-profit evidence", e);

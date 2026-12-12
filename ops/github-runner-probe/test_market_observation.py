@@ -64,6 +64,111 @@ class SessionObservationTest(unittest.TestCase):
         self.assertIsNone(result['cash_flow_evidence']['net_external_cash_flow'])
 
 
+class TradingCycleEvidenceTest(unittest.TestCase):
+    def test_durable_intent_evidence_requires_exact_broker_identity(self):
+        database = {'status': 'ok', 'broker_exit_intents': [],
+                    'broker_entry_intents': [{'client_order_id':'ref +1', 'symbol':'SPY', 'state':'ACKNOWLEDGED'}]}
+        def fetch(url):
+            parsed = urllib.parse.urlsplit(url)
+            self.assertEqual('/v2/orders:by_client_order_id', parsed.path)
+            self.assertEqual({'client_order_id':['ref +1']}, urllib.parse.parse_qs(parsed.query))
+            return {'client_order_id':'ref +1', 'symbol':'SPY', 'side':'buy', 'status':'filled', 'filled_qty':'2'}
+        result = market.durable_intent_orders(fetch, database)
+        self.assertEqual('observed', result['status'])
+        self.assertEqual('filled', result['orders'][0]['broker_status'])
+        for lookup in (lambda _: {}, lambda _: [], lambda _: dict(fetch(_), side='sell')):
+            self.assertEqual('incomplete', market.durable_intent_orders(lookup, database)['status'])
+        self.assertEqual('unknown_database', market.durable_intent_orders(fetch, {'status':'ok'})['status'])
+
+    def test_completed_cycle_selects_alpaca_profile_and_uses_completion_timestamp(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('CREATE TABLE evaluation_buckets (broker, profile, bucket_start, last_completed_ms)')
+            db.executemany('INSERT INTO evaluation_buckets VALUES(?,?,?,?)', [
+                ('alpaca', 'ALPACA', 1, 1000), ('alpaca', 'ALPACA', 2, None),
+                ('tradier', 'ALPACA', 2, 2000), ('alpaca', 'OTHER', 3, 3000),
+            ])
+            self.assertEqual(2, market.cycle_observation(db, market.instant('1970-01-01T00:00:03Z'))['age_seconds'])
+            self.assertEqual('future_timestamp',
+                             market.cycle_observation(db, market.instant('1970-01-01T00:00:00Z'))['status'])
+
+    def test_checkpointed_take_profit_reduces_open_lot_once(self):
+        positions = [{'symbol': 'SPY', 'qty': '2'}]
+        lot = {'symbol': 'SPY', 'quantity': 3, 'observed_take_profit_qty': 1}
+
+        def status(**updates):
+            db = {'status': 'ok', 'open_trades': [dict(lot, **updates)]}
+            return market.position_reconciliation(positions, db)['status']
+
+        self.assertEqual('matched', status())
+        self.assertEqual('invalid_database_trade', status(partial_qty_sold=1))
+        self.assertEqual('invalid_database_trade', status(observed_take_profit_qty=4))
+        self.assertEqual('invalid_database_trade', status(observed_take_profit_qty=-1))
+
+    def test_position_comparison_uses_residual_db_quantities_and_refuses_incomplete_data(self):
+        positions = [{'symbol': 'SPY', 'qty': '2'}]
+        db = {'status': 'ok', 'open_trades': [{'symbol': 'SPY', 'quantity': 1, 'partial_qty_sold': 0.5},
+                                               {'symbol': 'SPY', 'quantity': 1.5, 'partial_qty_sold': None},
+                                               {'symbol': 'QQQ', 'quantity': 1, 'partial_qty_sold': 1}]}
+        self.assertEqual('matched', market.position_reconciliation(positions, db)['status'])
+        self.assertEqual('difference_observed', market.position_reconciliation([], db)['status'])
+        invalid = dict(db, open_trades=[{'symbol':'SPY','quantity':1,'partial_qty_sold':2}])
+        self.assertEqual('invalid_database_trade', market.position_reconciliation(positions, invalid)['status'])
+        self.assertEqual('unknown', market.position_reconciliation(None, db)['status'])
+        self.assertEqual('unknown', market.position_reconciliation(positions, dict(db, open_trades=[{}]*101))['status'])
+
+    def test_session_orders_include_terminal_status_and_treat_response_cap_as_incomplete(self):
+        now = market.instant('2026-12-01T16:00:00Z')
+        session = market.session([{'date':'2026-12-01','open':'09:30','close':'16:00'}], now, 45)
+        def order(n):
+            return {'id': str(n), 'status': 'canceled', 'submitted_at': session['open']}
+        def fetch(url):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            self.assertEqual(['all'], query['status'])
+            self.assertLess(market.instant(query['after'][0]), market.instant(session['open']))
+            return [order(1)]
+        self.assertEqual({'status': 'ok', 'value': [order(1)]}, market.session_orders(fetch, session, now))
+        self.assertEqual('truncated', market.session_orders(lambda _: [order(i) for i in range(500)], session, now)['status'])
+        self.assertEqual('invalid_order_identity', market.session_orders(lambda _: [order(1), order(1)], session, now)['status'])
+
+
+class CashFlowEvidenceTest(unittest.TestCase):
+    day = '2026-12-02'
+
+    def posting(self, kind, amount, **fields):
+        return {'activity_type': kind, 'net_amount': amount, 'date': self.day, **fields}
+
+    def test_cash_postings_are_signed_subtotal_only(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': [
+            self.posting('CSD', '10.01'), self.posting('CSD', '0.02'),
+            self.posting('CSW', '-0.03'), self.posting('DIV', '5'),
+            self.posting('ACATC', '100'),
+        ]}, self.day)
+        self.assertEqual('cash_postings_observed', result['status'])
+        self.assertEqual('10.00', result['broker_date_cash_postings']['signed_subtotal'])
+        self.assertEqual(3, result['broker_date_cash_postings']['count'])
+        self.assertIsNone(result['net_external_cash_flow'])
+        self.assertEqual('unknown', result['posting_finality'])
+
+    def test_bad_postings_or_incomplete_pages_do_not_produce_subtotals(self):
+        bad = [self.posting('CSW', '10'), self.posting('CSD', 'NaN'),
+               self.posting('CSD', '1') | {'date': '2026-12-03'},
+               self.posting('CSD', None), self.posting('CSD', '1e1000000')]
+        for row in bad:
+            with self.subTest(row=row):
+                result = market.cash_flow_evidence({'status': 'ok', 'value': [row]}, self.day)
+                self.assertEqual('unknown_cash_posting_fields', result['status'])
+                self.assertNotIn('broker_date_cash_postings', result)
+        result = market.cash_flow_evidence({'status': 'page_limit', 'value': [
+            self.posting('CSD', '10'),
+        ]}, self.day)
+        self.assertNotIn('broker_date_cash_postings', result)
+
+    def test_no_postings_does_not_verify_zero_external_cash_flow(self):
+        result = market.cash_flow_evidence({'status': 'ok', 'value': []}, self.day)
+        self.assertEqual('no_CSD_or_CSW_observed', result['status'])
+        self.assertIsNone(result['net_external_cash_flow'])
+
+
 class ActivityPaginationTest(unittest.TestCase):
     def first_page(self):
         return [{'activity_type': 'FILL', 'id': f'activity::{index}'} for index in range(100)]
@@ -123,6 +228,13 @@ class ProtectionObservationTest(unittest.TestCase):
                 self.assertEqual('attention_required',market.protection(self.positions(),[order],True)['status'])
         self.assertEqual('unknown_order_or_position_coverage',market.protection(self.positions(),[],False)['status'])
 
+    def test_only_one_working_stop_for_exact_residual(self):
+        for orders in ([self.stop(status='accepted')], [self.stop(qty='1'),self.stop(id='other',qty='1')],
+                       [self.stop(qty='2.000000001')], [self.stop(qty='1',filled_qty='-1')]):
+            self.assertNotEqual('observed',market.protection(self.positions(),orders,True)['status'])
+        residual=self.stop(status='partially_filled',qty='3',filled_qty='1')
+        self.assertEqual('observed',market.protection(self.positions(),[residual],True)['status'])
+
     def test_conflicting_identity_invalid_quantities_and_leg_schema_are_unknown(self):
         self.assertEqual('unknown_order_identity',market.protection(self.positions(),[self.stop(),self.stop(status='canceled')],True)['status'])
         self.assertEqual('unknown_position_or_order_fields',market.protection(self.positions(),[self.stop(qty='nan')],True)['status'])
@@ -161,10 +273,25 @@ class MarketAndEquityObservationTest(unittest.TestCase):
                  'equity':[100,110,99]}
         result=market.equity_summary(history,self.info(),market.instant('2026-12-01T14:42:00Z'))
         self.assertAlmostEqual(.1,result['observed_unadjusted_drawdown'])
+        self.assertAlmostEqual(-.01,result['observed_unadjusted_equity_change'])
+        self.assertEqual('observed_unadjusted',result['status'])
+        self.assertTrue(result['coverage']['regular_session_to_cutoff_complete'])
         self.assertIsNone(result['performance_return'])
         self.assertEqual('unknown',result['cash_flow_adjustment'])
         self.assertEqual('unknown',result['fees'])
         self.assertEqual('unknown_or_insufficient',market.equity_summary({},self.info(),market.instant('2026-12-01T14:42:00Z'))['status'])
+
+    def test_fresh_equity_with_late_baseline_or_missing_sample_is_partial(self):
+        cutoff=market.instant('2026-12-01T14:42:00Z')
+        for minutes,lag,gaps in ((('35','40'),300,0),(('30','40'),0,1),(('30','35'),0,0)):
+            with self.subTest(minutes=minutes):
+                history={'timestamp':[market.instant('2026-12-01T14:'+minute+':00Z').timestamp() for minute in minutes],
+                         'equity':[100,101]}
+                result=market.equity_summary(history,self.info(),cutoff)
+                self.assertEqual('partial_unadjusted',result['status'])
+                self.assertEqual({'regular_session_to_cutoff_complete':False,'opening_baseline_lag_seconds':lag,
+                                  'irregular_interval_count':gaps},result['coverage'])
+                self.assertIsNone(result['performance_return'])
 
     def test_sqlite_reads_only_active_broker_without_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,7 +301,8 @@ class MarketAndEquityObservationTest(unittest.TestCase):
             db.executemany('INSERT INTO trades VALUES(?,?,?,?)',[(1,'tradier','OPEN',0),(2,'alpaca','OPEN',0)])
             db.commit();db.close()
             before=path.read_bytes()
-            result=market.sqlite_observation(path,self.info())
+            now=market.instant('2026-12-01T15:00:00Z')
+            result=market.sqlite_observation(path,self.info(),now)
             self.assertEqual([2],[row['id'] for row in result['open_trades']])
             self.assertEqual(before,path.read_bytes())
             self.assertTrue(result['integrity_ok'])

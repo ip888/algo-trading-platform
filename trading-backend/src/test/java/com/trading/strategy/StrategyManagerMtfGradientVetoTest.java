@@ -81,6 +81,33 @@ class StrategyManagerMtfGradientVetoTest {
         when(mockClient.getMarketHistory(anyString(), anyInt())).thenReturn(macdBuyBars());
     }
 
+    @Test
+    void highConfidenceBuyBelowSma50LogsInputsAndReturnsHold() throws Exception {
+        var base = Instant.parse("2026-01-01T05:00:00Z");
+        var bars = new ArrayList<Bar>();
+        for (int i = 0; i < 52; i++) {
+            bars.add(new Bar(base.plusSeconds(i * 86400L), 100, 100, 100, 100, 1000));
+        }
+        manager.setNowSupplier(() -> java.time.ZonedDateTime.parse("2026-03-02T13:00:00-05:00"));
+        when(mockClient.getMarketHistory("SPY", 100)).thenReturn(bars);
+        when(mockMtf.analyze("SPY")).thenReturn(mtfAt("SPY", 0.90, MultiTimeframeAnalyzer.SignalType.BUY));
+
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(StrategyManager.class);
+        var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            assertEquals(new TradingSignal.Hold("Downtrend — blocking BUY"),
+                manager.evaluate("SPY", 99.75, 0, MarketRegime.STRONG_BULL));
+            assertTrue(events.list.stream().map(event -> event.getFormattedMessage()).anyMatch(
+                message -> message.contains("trend_veto=BELOW_SMA50 price=99.75 sma=100.0")
+                    && message.contains("history_through=" + bars.getLast().timestamp() + " bars=52")));
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
+
     @Nested
     @DisplayName("Veto fires in 0.6–0.7 window when MTF disagrees with BUY")
     class VetoFires {

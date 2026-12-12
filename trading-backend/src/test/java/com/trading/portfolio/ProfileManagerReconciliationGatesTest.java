@@ -40,6 +40,32 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         return (boolean) m.invoke(profileManager, "[MAIN]");
     }
 
+    @Test void checkpointsPartialTargetWhileResidualStopIsUnverified() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("AAPL", 1, 100, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        var bracket = (com.fasterxml.jackson.databind.node.ObjectNode) MAPPER.readTree("""
+                {"id":"parent","client_order_id":"entry","side":"buy","symbol":"AAPL",
+                 "order_class":"bracket","status":"filled","qty":"2","filled_qty":"2","legs":[
+                  {"id":"target","symbol":"AAPL","side":"sell","type":"limit","status":"partially_filled",
+                   "qty":"2","filled_qty":"1","filled_avg_price":"105"},
+                  {"id":"stop","symbol":"AAPL","side":"sell","type":"stop","status":"pending_replace",
+                   "qty":"1","filled_qty":"0","stop_price":"98"}]}
+                """);
+        when(mockClient.getOrderByClientOrderId("entry")).thenReturn(bracket);
+        when(mockClient.getOrderById("parent")).thenReturn(bracket);
+        when(mockDatabase.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105)).thenReturn(true);
+
+        assertFalse(invokeReconcile());
+        verify(mockDatabase).checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105);
+        verify(mockClient, never()).cancelOrder(anyString());
+
+        ((com.fasterxml.jackson.databind.node.ObjectNode) bracket.path("legs").get(1)).put("status", "new");
+        assertTrue(invokeReconcile());
+    }
+
     @Test void durableFlatWithEmptyOrdersRequiresLinkedEvidenceAndNeverCancels() throws Exception {
         setUpOrphan("AAPL", 100, 1);
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 1, 0, null, null);
@@ -134,6 +160,36 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         verify(mockDatabase).closeReconciledLot(eq("alpaca"), eq(lot), eq(Instant.parse("2026-12-03T16:18:06.465Z")), eq(106.825));
         var riskGate = (RiskGate) getField("riskGate");
         assertEquals(106.825, riskGate.lastExitPrices().get("ORCL"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"entry", "exit", "unlinkedExit"})
+    void retainedIntentCannotBeBypassedByEqualQuantityHistory(String kind) throws Exception {
+        setUpOrphan("ORCL", 107.66, 2.0);
+        var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2, 0,
+                null, kind.equals("exit") ? "tracked" : null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("ORCL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        if (kind.equals("entry")) {
+            // Retained bracket has a different intended quantity.
+            when(mockDatabase.getBrokerEntryIntent("alpaca", "ORCL")).thenReturn(
+                    new TradeDatabase.BrokerEntryIntent("alpaca", "ORCL", "atp_old", "ACKNOWLEDGED", 3, 105, 110));
+        } else if (kind.equals("unlinkedExit")) {
+            when(mockDatabase.getBrokerExitIntent("alpaca", "ORCL")).thenReturn(
+                    new TradeDatabase.BrokerExitIntent("tracked", 2, "UNKNOWN"));
+        }
+        when(mockClient.getOrderHistory("ORCL", 50)).thenReturn(MAPPER.readTree("""
+                [{"id":"unrelated","symbol":"ORCL","side":"sell","status":"filled","filled_qty":"2",
+                  "filled_avg_price":"106.825","filled_at":"2026-12-03T16:18:06.465Z"}]
+                """));
+        when(mockDatabase.closeReconciledLot(eq("alpaca"), eq(lot), any(), eq(106.825))).thenReturn(true);
+
+        assertFalse(invokeReconcile());
+        verify(mockClient, never()).getOrderHistory("ORCL", 50);
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble(), any());
+        assertFalse(((RiskGate) getField("riskGate")).lastExitPrices().containsKey("ORCL"));
     }
 
     @Test void legacyLotWithNoEntryClientIdStaysBlockedWithoutAMatchingHistoricalFill() throws Exception {

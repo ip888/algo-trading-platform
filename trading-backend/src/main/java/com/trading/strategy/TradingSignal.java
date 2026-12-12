@@ -6,6 +6,8 @@ package com.trading.strategy;
  */
 public sealed interface TradingSignal permits TradingSignal.Buy, TradingSignal.Sell, TradingSignal.Hold, TradingSignal.ScalpBuy {
 
+    String reason();
+
     record Buy(String reason) implements TradingSignal {}
 
     record Sell(String reason) implements TradingSignal {}

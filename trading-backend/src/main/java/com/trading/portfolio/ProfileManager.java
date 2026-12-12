@@ -1733,6 +1733,7 @@ public class ProfileManager implements Runnable {
             boolean durable = client.hasDurableSellSafety();
             if (durable) {
                 var lots = database.openReconciliationLots(brokerName);
+                var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
@@ -1756,6 +1757,13 @@ public class ProfileManager implements Runnable {
                     var amendment = database.getExitAmendment(lot.id());
                     var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
                             ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
+                    // Only genuinely unlinked, broker-flat lots may use history. Rejected
+                    // bracket/amendment evidence must never downgrade to quantity matching.
+                    if (amendment == null && legacyIntent == null && lot.entryClientId() == null
+                            && lot.exitClientId() == null && lot.alreadySold() == 0 && lot.observedTargetId() == null
+                            && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
+                        legacyHistoryCandidates.add(lot.id());
+                    }
                     var fill = amendment != null
                             ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
                                     amendment.stopId(), amendment.clientId(), amendment.replacementId())
@@ -1774,13 +1782,11 @@ public class ProfileManager implements Runnable {
                     exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");
                 }
 
-                // A lot with no entry_client_order_id predates that column being persisted
-                // (one-time migration gap) and can never be resolved by the clientId-based
-                // path above, no matter how many cycles run. Every trade recorded since has
-                // this id, so this fallback only ever reaches genuinely legacy rows — it does
-                // not relax verification for any current or future trade.
+                // Recheck the journals immediately before using the migration fallback.
                 for (var lot : lots) {
-                    if (lot.entryClientId() != null || lot.alreadySold() != 0 || !unresolved.contains(lot.symbol())) continue;
+                    if (!legacyHistoryCandidates.contains(lot.id()) || !unresolved.contains(lot.symbol())
+                            || database.getBrokerEntryIntent(brokerName, lot.symbol()) != null
+                            || database.getBrokerExitIntent(brokerName, lot.symbol()) != null) continue;
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var history = client.getOrderHistory(lot.symbol(), 50);

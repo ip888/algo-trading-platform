@@ -162,6 +162,36 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertEquals(106.825, riskGate.lastExitPrices().get("ORCL"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"entry", "exit", "unlinkedExit"})
+    void retainedIntentCannotBeBypassedByEqualQuantityHistory(String kind) throws Exception {
+        setUpOrphan("ORCL", 107.66, 2.0);
+        var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2, 0,
+                null, kind.equals("exit") ? "tracked" : null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("ORCL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        if (kind.equals("entry")) {
+            // Retained bracket has a different intended quantity.
+            when(mockDatabase.getBrokerEntryIntent("alpaca", "ORCL")).thenReturn(
+                    new TradeDatabase.BrokerEntryIntent("alpaca", "ORCL", "atp_old", "ACKNOWLEDGED", 3, 105, 110));
+        } else if (kind.equals("unlinkedExit")) {
+            when(mockDatabase.getBrokerExitIntent("alpaca", "ORCL")).thenReturn(
+                    new TradeDatabase.BrokerExitIntent("tracked", 2, "UNKNOWN"));
+        }
+        when(mockClient.getOrderHistory("ORCL", 50)).thenReturn(MAPPER.readTree("""
+                [{"id":"unrelated","symbol":"ORCL","side":"sell","status":"filled","filled_qty":"2",
+                  "filled_avg_price":"106.825","filled_at":"2026-12-03T16:18:06.465Z"}]
+                """));
+        when(mockDatabase.closeReconciledLot(eq("alpaca"), eq(lot), any(), eq(106.825))).thenReturn(true);
+
+        assertFalse(invokeReconcile());
+        verify(mockClient, never()).getOrderHistory("ORCL", 50);
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble(), any());
+        assertFalse(((RiskGate) getField("riskGate")).lastExitPrices().containsKey("ORCL"));
+    }
+
     @Test void legacyLotWithNoEntryClientIdStaysBlockedWithoutAMatchingHistoricalFill() throws Exception {
         setUpOrphan("ORCL", 107.66, 2.0);
         var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);

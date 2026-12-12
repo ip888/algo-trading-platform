@@ -184,6 +184,8 @@ class LinkedFlatExitTest {
             assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 105));
             assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "other", 1, 105));
             assertTrue(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1.5, 60));
+            assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 1.5, 70));
             assertFalse(db.checkpointPartialTakeProfit("alpaca", lot, "target", 0.5, 104));
             assertEquals(0, db.openReconciliationLots("alpaca").getFirst().alreadySold());
             assertFalse(db.closeReconciledLot("alpaca", lot, sold, 102));
@@ -209,7 +211,16 @@ class LinkedFlatExitTest {
         var checkpoint = new ReconciliationLot(1, "SPY", opened, 100, 2, 0, "entry", null,
                 "target", 1, 105);
         assertEquals(102, FlatExitReconciliation.linkedFill(broker, checkpoint, observed).orElseThrow().price());
-        target.put("filled_avg_price", "104");
+        var stop = (com.fasterxml.jackson.databind.node.ObjectNode) legs.get(1);
+        stop.put("qty", "0.5").put("filled_qty", "0.5");
+        target.put("filled_qty", "1.5").put("filled_avg_price", "60");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
+        target.put("filled_avg_price", "70");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
+        target.put("filled_avg_price", "100");
+        assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isPresent());
+        stop.put("qty", "1").put("filled_qty", "1");
+        target.put("filled_qty", "1").put("filled_avg_price", "104");
         assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());
         target.put("filled_avg_price", "105").put("id", "unrelated");
         assertTrue(FlatExitReconciliation.linkedFill(broker, checkpoint, observed).isEmpty());

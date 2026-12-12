@@ -1755,7 +1755,9 @@ public class TradeDatabase implements AutoCloseable {
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
                   AND quantity=? AND COALESCE(partial_qty_sold,0)=0
                   AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
-                  AND (observed_take_profit_qty<? OR (observed_take_profit_qty=? AND observed_take_profit_avg_price=?))
+                  AND ((observed_take_profit_qty<? AND
+                        (observed_take_profit_qty=0 OR observed_take_profit_qty*observed_take_profit_avg_price < ?2*?3))
+                       OR (observed_take_profit_qty=? AND observed_take_profit_avg_price=?))
                   AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
                   AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
                 """)) {

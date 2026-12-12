@@ -12,6 +12,31 @@ class CircuitBreakerStateTest {
                 java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
     }
 
+    @Test void unchangedCheckpointDoesNotAuthorizeTakeover(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        String file = dir.resolve("ownership.db").toString();
+        try (var db = new com.trading.persistence.TradeDatabase(file);
+             var other = new com.trading.persistence.TradeDatabase(file)) {
+            var owner = midday();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            owner.recordTrade(-1);
+            for (var connection : java.util.List.of(db, other)) {
+                var contender = midday();
+                contender.observeLiveSession(connection, "acct", 1000, true);
+                assertTrue(contender.shouldHaltEntries());
+            }
+            owner.recordTrade(-1);
+            assertFalse(owner.shouldHaltEntries());
+        }
+        try (var reopened = new com.trading.persistence.TradeDatabase(file)) {
+            var successor = midday();
+            successor.observeLiveSession(reopened, "acct", 1000, true);
+            assertFalse(successor.shouldHaltEntries());
+            assertEquals(2, successor.getConsecutiveLosses());
+            successor.recordTrade(-1);
+            assertTrue(successor.shouldHaltEntries());
+        }
+    }
+
     @Test void repeatedRestartPreservesLossesAndTrip(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
         for (int i=0; i<=3; i++) {
             try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("restart.db").toString())) {

@@ -249,6 +249,11 @@ public final class CircuitBreakerState {
             // state. A clean broker reconciliation THIS cycle is exactly that verification —
             // release it rather than leaving entries halted until the next NY session for no
             // remaining reason.
+            // Reconciliation and checkpoint CAS cannot establish that the old writer stopped.
+            if (database != sessionDatabase || !database.reserveRiskWriter(account, checkpointWriter)) {
+                recoveryBlockedDate = today;
+                return;
+            }
             if (brokerReconciled && today.equals(recoveryBlockedDate)) {
                 if (!checkpointOwned) {
                     if (pendingClaim == null || !database.claimRiskCheckpoint(account, today, pendingClaim,

@@ -37,7 +37,41 @@ public class TradeDatabase implements AutoCloseable {
         this(resolveDbPath());
     }
     
+    // A dedicated SQLite reservation excludes other processes without locking trades.db.
+    // No checkpoint data is stored in the lock file. SQLite releases it on process death.
+    private final String riskLockUrl;
+    private Connection riskReservation;
+    private final java.util.Map<String,String> riskOwners = new java.util.HashMap<>();
+
+    public boolean reserveRiskWriter(String account, String writer) {
+        long stamp = lock.writeLock();
+        try {
+            if (connection.isClosed()) throw new IllegalStateException("Closed risk store");
+            if (riskReservation == null) {
+                Connection candidate = DriverManager.getConnection(riskLockUrl);
+                try {
+                    try (var stmt = candidate.createStatement()) {
+                        stmt.execute("PRAGMA busy_timeout=0");
+                        stmt.execute("BEGIN IMMEDIATE");
+                    }
+                    riskReservation = candidate;
+                } catch (SQLException failure) {
+                    candidate.close();
+                    if (failure.getErrorCode() == 5) return false; // SQLITE_BUSY
+                    throw failure;
+                }
+            }
+            return writer.equals(riskOwners.computeIfAbsent(account, ignored -> writer));
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Risk ownership unavailable", failure);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public TradeDatabase(String dbPath) {
+        riskLockUrl = "jdbc:sqlite:" + (":memory:".equals(dbPath) ? dbPath :
+                java.nio.file.Path.of(dbPath).toAbsolutePath().normalize() + ".risk-lock");
         String dbUrl = "jdbc:sqlite:" + dbPath;
         try {
             connection = DriverManager.getConnection(dbUrl);
@@ -1403,6 +1437,7 @@ public class TradeDatabase implements AutoCloseable {
         try {
             if (connection != null && !connection.isClosed()) {
                 connection.close();
+                if (riskReservation != null) riskReservation.close();
                 logger.info("Database connection closed");
             }
         } catch (SQLException e) {

@@ -64,9 +64,11 @@ def choose(series, i, symbols=SYMBOLS):
                 confirm=pick,bull=pick if bull else None, reversal=pick,**{'30m':pick,'120m':pick})
 
 
-def outcome(bars, i, rule, cost=5):
+def outcome(bars, i, rule, cost=5, delay=1):
     # Wait an entire extra bar after signal. Gap through stop fills at worse open.
-    start = i+1
+    if delay not in (1,2):
+        raise ValueError("Expected one or two bars of latency")
+    start = i+delay
     limit = start+{'30m':6,'120m':24}.get(rule,12)
     high = max(bars[k]['h'] for k in range(6))
     if not valid(bars.get(start)):
@@ -76,11 +78,13 @@ def outcome(bars, i, rule, cost=5):
     reversal_at = None
     for k in range(start,limit+1):
         b = bars.get(k)
+        if k==limit or k==reversal_at:
+            price = b.get('o') if b else None
+            if not isinstance(price,(float,int)) or not math.isfinite(price) or price<=0:
+                return None
+            break
         if not valid(b):
             return None
-        if k==limit or k==reversal_at:
-            price = b['o']
-            break
         if b['l']<=sl:
             price = min(b['o'],sl)
             break
@@ -156,3 +160,4 @@ def report(days):
 
 if __name__=='__main__':
     report(load(sys.argv[1]))
+

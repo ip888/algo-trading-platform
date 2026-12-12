@@ -43,3 +43,19 @@ class ComparisonTest(unittest.TestCase):
         session={'open':bars['SPY'][0]['t'],'close':bars['SPY'][20]['t']}
         row,=paired_windows(bars,['SPY','QQQ'],session,5)
         self.assertEqual('paired',row['status'])
+
+    def test_net_expectancy_and_session_mean_use_distinct_denominators(self):
+        x=metrics([{'A':10},{'A':-2},{},{'A':-3}],'A')
+        self.assertEqual((5,1.67,1.25,-5),
+                         (x['net'],x['expectancy'],x['per_session'],x['worst_leave_one_out']))
+        self.assertEqual(0,x['pf_without_best'])
+        self.assertIsNone(metrics([],'A')['net'])
+        self.assertEqual(0,metrics([{}],'A')['net'])
+        self.assertIsNone(metrics([{}],'A')['expectancy'])
+
+    def test_skip_benefit_is_paired_with_same_day_control(self):
+        from orb_comparison import paired_advantage
+        rows=[{'F':5,'A':5},{'A':-12},{'A':8},{}]
+        self.assertEqual(dict(net=4,changed=2,worst_leave_one_day_out=-8),
+                         paired_advantage(rows,'F'))
+        self.assertIsNone(paired_advantage([],'F'))

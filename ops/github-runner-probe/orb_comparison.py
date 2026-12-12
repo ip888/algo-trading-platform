@@ -70,8 +70,21 @@ def metrics(rows,key):
     loss=[v for v in trades if v<0]
     mean=lambda a:round(statistics.mean(a),2) if a else None
     return dict(n=len(trades),wins=len(win),losses=len(loss),cash=len(rows)-len(trades),
-                avg_win=mean(win),avg_loss=mean(loss),streak=worst,net=mean(trades),
+                avg_win=mean(win),avg_loss=mean(loss),streak=worst,
+                net=round(pnl,2) if rows else None,expectancy=mean(trades),
+                per_session=round(pnl/len(rows),2) if rows else None,
+                worst_leave_one_out=round(pnl-max(trades),2) if len(trades)>1 else None,
+                pf_without_best=round((sum(win)-max(win))/-sum(loss),2) if win and loss else None,
                 pf=round(sum(win)/-sum(loss),2) if loss else None,dd=round(dd,2))
+
+
+def paired_advantage(rows,key,control='A'):
+    """Fixed notional, cash earns zero. Missing days must be excluded upstream."""
+    delta=[r.get(key,0)-r.get(control,0) for r in rows]
+    if not delta:
+        return None
+    return dict(net=round(sum(delta),2),changed=sum(d!=0 for d in delta),
+                worst_leave_one_day_out=round(sum(delta)-max(delta),2) if len(delta)>1 else None)
 
 
 if __name__=='__main__':
@@ -86,4 +99,5 @@ if __name__=='__main__':
             alternate=[compare(days[d],15-cost,3-delay) for d in dates[start:end] if d not in BLACKOUT and d!="2026-11-27"]
             paired=[r for r,a in zip(rows,alternate) if r is not None and a is not None]
             for key in [*'ABCDEF','SPY','QQQ']:
-                print(cost,start,end,len(paired),len(rows),key,metrics(paired,key))
+                print(cost,start,end,len(paired),len(rows),key,metrics(paired,key),
+                      paired_advantage(paired,key))

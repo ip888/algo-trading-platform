@@ -228,6 +228,13 @@ class ProtectionObservationTest(unittest.TestCase):
                 self.assertEqual('attention_required',market.protection(self.positions(),[order],True)['status'])
         self.assertEqual('unknown_order_or_position_coverage',market.protection(self.positions(),[],False)['status'])
 
+    def test_only_one_working_stop_for_exact_residual(self):
+        for orders in ([self.stop(status='accepted')], [self.stop(qty='1'),self.stop(id='other',qty='1')],
+                       [self.stop(qty='2.000000001')], [self.stop(qty='1',filled_qty='-1')]):
+            self.assertNotEqual('observed',market.protection(self.positions(),orders,True)['status'])
+        residual=self.stop(status='partially_filled',qty='3',filled_qty='1')
+        self.assertEqual('observed',market.protection(self.positions(),[residual],True)['status'])
+
     def test_conflicting_identity_invalid_quantities_and_leg_schema_are_unknown(self):
         self.assertEqual('unknown_order_identity',market.protection(self.positions(),[self.stop(),self.stop(status='canceled')],True)['status'])
         self.assertEqual('unknown_position_or_order_fields',market.protection(self.positions(),[self.stop(qty='nan')],True)['status'])

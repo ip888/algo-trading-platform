@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.*;
 import java.util.List;
+import java.util.HashSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -31,9 +32,9 @@ import java.util.concurrent.ConcurrentHashMap;
 public class OpeningRangeBreakoutStrategy {
     private static final Logger logger = LoggerFactory.getLogger(OpeningRangeBreakoutStrategy.class);
 
-    // 9:30–10:00am (30 min) defines the range; window end is hardcoded as LocalTime.of(10, 0)
-    private static final int ORB_FETCH_BARS = 40;        // fetch slightly more than needed
-    private static final int MIN_BARS_REQUIRED = 5;      // reject if fewer than 5 bars in window
+    // A cold start at 11:29 ET must still include 09:30, even with a forming bar.
+    private static final int ORB_FETCH_BARS = 121;
+    private static final int OPENING_MINUTES = 30;
     private static final ZoneId ET = ZoneId.of("America/New_York");
 
     // Breakout confirmation: price must exceed range boundary by this % to avoid false breakouts.
@@ -67,7 +68,10 @@ public class OpeningRangeBreakoutStrategy {
      */
     public TradingSignal evaluate(String symbol, double currentPrice, double positionQty,
                                   BrokerClient client) {
-        var etNow = nowSupplier.get();
+        if (!Double.isFinite(currentPrice) || currentPrice <= 0) {
+            return new TradingSignal.Hold("Invalid ORB price");
+        }
+        var etNow = nowSupplier.get().withZoneSameInstant(ET);
         var today = etNow.toLocalDate();
         var currentTime = etNow.toLocalTime();
 
@@ -127,14 +131,14 @@ public class OpeningRangeBreakoutStrategy {
 
     /** True if ORB BUY signals are currently active (10:00–11:30am ET). */
     public boolean isActiveWindow() {
-        var t = nowSupplier.get().toLocalTime();
+        var t = nowSupplier.get().withZoneSameInstant(ET).toLocalTime();
         return !t.isBefore(LocalTime.of(10, 0)) && t.isBefore(LocalTime.of(11, 30));
     }
 
     /** True if an ORB level has been computed for this symbol today. */
     public boolean hasLevel(String symbol) {
         var level = levels.get(symbol);
-        return level != null && level.date().equals(nowSupplier.get().toLocalDate());
+        return level != null && level.date().equals(nowSupplier.get().withZoneSameInstant(ET).toLocalDate());
     }
 
     /** Visible for the backtest harness — clears cached ORB levels between simulated trading days. */
@@ -152,18 +156,26 @@ public class OpeningRangeBreakoutStrategy {
 
             double high = Double.MIN_VALUE;
             double low = Double.MAX_VALUE;
-            int count = 0;
+            var minutes = new HashSet<Instant>();
             for (Bar bar : bars) {
                 Instant t = bar.timestamp();
                 if (!t.isBefore(openInstant) && t.isBefore(orbEndInstant)) {
+                    // Missing or conflicting minutes can hide the true high or low.
+                    // Never cache a partial range, even when the feed is sparse.
+                    if (t.getNano() != 0 || t.getEpochSecond() % 60 != 0 || !minutes.add(t)
+                            || !Double.isFinite(bar.high()) || !Double.isFinite(bar.low())
+                            || !Double.isFinite(bar.open()) || !Double.isFinite(bar.close())
+                            || bar.low() <= 0 || bar.low() > Math.min(bar.open(), bar.close())
+                            || bar.high() < Math.max(bar.open(), bar.close()) || bar.volume() <= 0) {
+                        return null;
+                    }
                     high = Math.max(high, bar.high());
                     low = Math.min(low, bar.low());
-                    count++;
                 }
             }
 
-            if (count < MIN_BARS_REQUIRED || high == Double.MIN_VALUE) {
-                logger.debug("ORB {} — insufficient bars in opening window ({} bars)", symbol, count);
+            if (minutes.size() != OPENING_MINUTES) {
+                logger.debug("ORB {} — insufficient bars in opening window ({} bars)", symbol, minutes.size());
                 return null;
             }
 

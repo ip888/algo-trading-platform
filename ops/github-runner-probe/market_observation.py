@@ -170,7 +170,7 @@ def flatten_orders(orders):
         legs=parent.get('legs') or []
         if not isinstance(legs,list):valid=False;continue
         for order in [parent]+legs:
-            if not isinstance(order,dict) or not isinstance(order.get('id'),str) or not order['id']:
+            if not isinstance(order,dict) or not isinstance(order.get('id'),str) or not order['id'].strip():
                 valid=False;continue
             if order['id'] in unique and any(unique[order['id']].get(k)!=order.get(k) for k in fields):
                 valid=False
@@ -193,16 +193,24 @@ def protection(positions,orders,complete):
             for order in flattened:
                 if order.get('symbol')!=symbol or order.get('side')!=side:continue
                 if order.get('type') not in ('stop','stop_limit','trailing_stop'):continue
-                if order.get('status') not in ('new','accepted','partially_filled'):continue
-                remaining=number(order.get('qty'))-number(order.get('filled_qty'))
-                price=number(order.get('stop_price')) if order.get('type')!='trailing_stop' else None
-                if remaining<=0 or (price is not None and price<=0):continue
-                stops.append({'id':order['id'],'remaining':remaining,'type':order['type']})
-            coverage=sum(o['remaining'] for o in stops)
-            status='observed' if abs(coverage-required)<=1e-7 else 'insufficient' if coverage<required else 'excess_or_ambiguous'
+                if order.get('status') not in ('new','partially_filled'):continue
+                partial = order['status']=='partially_filled'
+                qty = Decimal(str(order.get('qty')))
+                filled = Decimal(str(order.get('filled_qty',None if partial else 0)))
+                price = Decimal(str(order.get('stop_price')))
+                if not all(v.is_finite() for v in (qty,filled,price)):
+                    raise ValueError()
+                if filled<0 or filled>=qty or (filled>0)!=partial or price<=0:
+                    return {'status':'attention_required'}
+                stops.append({'id':order['id'],'remaining':qty-filled,'type':order['type']})
+            coverage=sum((o['remaining'] for o in stops),Decimal(0))
+            needed=abs(Decimal(str(pos['qty'])))
+            status='observed' if len(stops)==1 and coverage==needed else 'insufficient' if coverage<needed else 'excess_or_ambiguous'
+            for stop in stops:stop['remaining']=float(stop['remaining'])
+            coverage=float(coverage)
             findings.append({'symbol':symbol,'position_quantity':required,'stop_quantity':coverage,
                              'status':status,'orders':stops})
-        except (KeyError,ValueError,TypeError):return {'status':'unknown_position_or_order_fields'}
+        except (KeyError,ValueError,TypeError,InvalidOperation):return {'status':'unknown_position_or_order_fields'}
     return {'status':'observed' if all(p['status']=='observed' for p in findings) else 'attention_required',
             'positions':findings,'execution_guaranteed':False}
 
@@ -235,6 +243,63 @@ def market_summary(bars,session_info,now,feed):
         except (ValueError,TypeError,KeyError):summary['symbols'][symbol]={'status':'unknown_or_incomplete'}
     summary['status']='available' if all(s['status']=='fresh' for s in summary['symbols'].values()) else 'incomplete'
     return summary
+
+
+def prefill_context(fetch, fills, info, now, feed):
+    """Retrospective comparison only. A fill timestamp is not the signal timestamp."""
+    if 'open' not in info or 'close' not in info:
+        return {'status':'unknown_session'}
+    opened, cutoff = instant(info['open']), min(now, instant(info['close']))
+    entries = []
+    invalid = False
+    for fill in fills:
+        if fill.get('side') != 'buy':
+            continue
+        try:
+            at = instant(fill['transaction_time'])
+            symbol = fill['symbol']
+            if not isinstance(symbol,str) or not symbol.isascii() or not symbol.isalpha():
+                raise ValueError()
+            if opened <= at < instant(info['close']) and at <= cutoff:
+                entries.append((at,symbol))
+        except (ValueError,KeyError,TypeError):
+            invalid = True
+    if not entries:
+        return {'status':'invalid_fill' if invalid else 'no_observed_regular_buys'}
+    symbols = list(dict.fromkeys(BENCHMARKS + tuple(s for _,s in sorted(entries))))
+    query = urllib.parse.urlencode({'symbols':','.join(symbols[:10]),'timeframe':'1Min',
+        'start':info['open'],'end':stamp(max(t for t,_ in entries)), 'feed':feed,
+        'adjustment':'raw','sort':'asc','limit':4000})
+    response = attempt(fetch,DATA+'/v2/stocks/bars?'+query)
+    payload = value({'data':response},'data',dict)
+    if not payload or payload.get('next_page_token') or not isinstance(payload.get('bars'),dict):
+        return {'status':'unknown_or_truncated'}
+    rows = []
+    minute = dt.timedelta(minutes=1)
+    for at,symbol in sorted(entries)[:50]:
+        end = at.replace(second=0,microsecond=0)
+        row = {'symbol':symbol,'fill_time':stamp(at),'end_exclusive':stamp(end),'status':'incomplete'}
+        rows.append(row)
+        try:
+            returns = {}
+            for s in dict.fromkeys((symbol,)+BENCHMARKS):
+                bars = sorted((instant(b['t']),b) for b in payload['bars'][s] if opened <= instant(b['t']) < end)
+                if not bars or len(bars)*minute != end-opened or any(
+                        t != opened+i*minute for i,(t,_) in enumerate(bars)):
+                    raise ValueError()
+                start, last = number(bars[0][1]['o']), number(bars[-1][1]['c'])
+                if min(start,last)<=0:raise ValueError()
+                returns[s] = last/start-1
+                if s == symbol and len(bars)>=30:
+                    highs = [number(b['h']) for _,b in bars[:30]]
+                    if min(highs)<=0:raise ValueError()
+                    row['opening_30m_high'] = max(highs)
+            row.update(status='observed',open_to_last_completed_return=returns)
+        except (ValueError,TypeError,KeyError,IndexError):
+            continue
+    complete = not invalid and len(entries)<=50 and len(symbols)<=10 and all(r['status']=='observed' for r in rows)
+    return {'status':'observed' if complete else 'incomplete','feed':feed,'rows':rows,
+            'decision_time_verified':False}
 
 
 def equity_summary(history,session_info,now):
@@ -448,7 +513,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
         result['completed']=True
         return result
     for key,path in (('account','/v2/account'),('positions','/v2/positions'),
-                     ('orders','/v2/orders?status=open&nested=true&limit=500')):
+                     ('orders','/v2/orders?status=open&nested=false&limit=500')):
         result[key]=attempt(fetch,TRADING+path)
     for key,path in (('health','/api/health'),('heartbeat','/api/heartbeat'),('paused','/api/trading/paused'),('behavior','/api/bot/behavior')):
         result[key]=attempt(fetch,'http://127.0.0.1:8080'+path)
@@ -477,6 +542,8 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
     result['database']=sqlite_observation(db_path,info,clock_now())
     result['position_reconciliation'] = position_reconciliation(positions, result['database'])
     result['durable_intent_orders'] = durable_intent_orders(fetch, result['database'])
+    result['prefill_context'] = (prefill_context(fetch,result['fills'],info,now,feed)
+        if result['activities_complete'] else {'status':'unknown_activities'})
     health=value(result,'health',dict) or {};pause=value(result,'paused',dict) or {}
     clock=value(result,'clock',dict) or {}
     regular=info.get('status') in ('opening_window','regular_session')

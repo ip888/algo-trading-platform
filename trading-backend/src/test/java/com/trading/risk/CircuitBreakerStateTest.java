@@ -12,6 +12,32 @@ class CircuitBreakerStateTest {
                 java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
     }
 
+    @Test void fileSymlinkCannotBypassRiskReservation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws java.io.IOException {
+        var file = dir.resolve("trades.db");
+        var alias = dir.resolve("alias.db");
+        try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
+            java.nio.file.Files.createSymbolicLink(alias, file.getFileName());
+            var owner = midday();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            owner.recordTrade(-1);
+            try (var other = new com.trading.persistence.TradeDatabase(alias.toString())) {
+                var contender = midday();
+                contender.observeLiveSession(other, "acct", 1000, true);
+                assertTrue(contender.shouldHaltEntries());
+                assertFalse(java.nio.file.Files.exists(dir.resolve("alias.db.risk-lock")));
+                owner.recordTrade(-1);
+                assertFalse(owner.shouldHaltEntries());
+            }
+        }
+        try (var db = new com.trading.persistence.TradeDatabase(alias.toString())) {
+            var successor = midday();
+            successor.observeLiveSession(db, "acct", 1000, true);
+            assertEquals(2, successor.getConsecutiveLosses());
+            assertFalse(successor.shouldHaltEntries());
+        }
+    }
+
     @Test void unchangedCheckpointDoesNotAuthorizeTakeover(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
         String file = dir.resolve("ownership.db").toString();
         try (var db = new com.trading.persistence.TradeDatabase(file);

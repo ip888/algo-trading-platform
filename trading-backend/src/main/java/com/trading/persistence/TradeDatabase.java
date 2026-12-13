@@ -69,19 +69,43 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    private static String reservationUrl(Connection db, String requestedPath) throws SQLException {
+        if (":memory:".equals(requestedPath)) return "jdbc:sqlite::memory:";
+        // Use SQLite's opened file, not the caller's alias or a possibly retargeted symlink.
+        try (var stmt = db.createStatement(); var rows = stmt.executeQuery("PRAGMA database_list")) {
+            while (rows.next()) {
+                if (!"main".equals(rows.getString("name"))) continue;
+                String file = rows.getString("file");
+                if (file == null || file.isBlank()) break;
+                return "jdbc:sqlite:" + java.nio.file.Path.of(file).toRealPath() + ".risk-lock";
+            }
+        } catch (java.io.IOException e) {
+            throw new SQLException("Cannot resolve risk store", e);
+        }
+        throw new SQLException("Missing main database path");
+    }
+
     public TradeDatabase(String dbPath) {
-        riskLockUrl = "jdbc:sqlite:" + (":memory:".equals(dbPath) ? dbPath :
-                java.nio.file.Path.of(dbPath).toAbsolutePath().normalize() + ".risk-lock");
         String dbUrl = "jdbc:sqlite:" + dbPath;
         try {
             connection = DriverManager.getConnection(dbUrl);
-            createTables();
+            try {
+                riskLockUrl = reservationUrl(connection, dbPath);
+                createTables();
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
             logger.info("Trade database initialized: {} with StampedLock concurrency", dbPath);
         } catch (SQLException e) {
             throw new RuntimeException("Failed to initialize database", e);
         }
     }
-    
+
     /** Store a newly observed trip and return this account's first committed trip for the session. */
     public java.util.Optional<TripReason> syncSessionTrip(String broker, String accountId,
             java.time.LocalDate date, TripReason current) {

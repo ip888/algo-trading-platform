@@ -64,9 +64,11 @@ def choose(series, i, symbols=SYMBOLS):
                 confirm=pick,bull=pick if bull else None, reversal=pick,**{'30m':pick,'120m':pick})
 
 
-def outcome(bars, i, rule, cost=5):
+def outcome(bars, i, rule, cost=5, delay=1):
     # Wait an entire extra bar after signal. Gap through stop fills at worse open.
-    start = i+1
+    if delay not in (1,2):
+        raise ValueError("Expected one or two bars of latency")
+    start = i+delay
     limit = start+{'30m':6,'120m':24}.get(rule,12)
     high = max(bars[k]['h'] for k in range(6))
     if not valid(bars.get(start)):
@@ -76,11 +78,13 @@ def outcome(bars, i, rule, cost=5):
     reversal_at = None
     for k in range(start,limit+1):
         b = bars.get(k)
+        if k==limit or k==reversal_at:
+            price = b.get('o') if b else None
+            if not isinstance(price,(float,int)) or not math.isfinite(price) or price<=0:
+                return None
+            break
         if not valid(b):
             return None
-        if k==limit or k==reversal_at:
-            price = b['o']
-            break
         if b['l']<=sl:
             price = min(b['o'],sl)
             break
@@ -120,23 +124,51 @@ def breakouts(bars, cost=5):
             return None
         if bars[i-1]['c'] <= high*1.002:
             continue
-        if any(not valid(bars.get(j)) for j in range(i,i+14)):
+        if any(not valid(bars.get(j)) for j in range(i,i+6)):
             return None
-        return dict(index=i, failed=any(bars[j]['c']<high for j in range(i,i+6)),
+        exits = [outcome(bars,i,r,cost) for r in ('first','slow','reversal')]
+        if None in exits:
+            return None
+        return dict(index=i, context=context(bars,i), failed=any(bars[j]['c']<high for j in range(i,i+6)),
                     regained=bars[i+5]['c']>high*1.002,
                     delayed_below=bars[i+1]['o']<=high*1.002,
-                    base=outcome(bars,i,'first',cost), slow=outcome(bars,i,'slow',cost), reversal=outcome(bars,i,'reversal',cost))
+                    base=exits[0], slow=exits[1], reversal=exits[2])
     return {}
+
+
+def context(bars,i):
+    """Six completed bars. Simple ATR in bp and mean dollar turnover, not spread."""
+    if any(not valid(bars.get(j)) for j in range(i-7,i)):
+        return None
+    tr = turnover = 0
+    for j in range(i-6,i):
+        prev = bars[j-1]['c']
+        b = bars[j]
+        tr += max(b['h'],prev)-min(b['l'],prev)
+        turnover += b['v']*b['c']
+    return tr*10000/(6*bars[i-1]['c']), turnover/6
 
 
 def breakout_report(days, dates):
     observations = [breakouts(days[d].get(s,{})) for d in dates for s in SYMBOLS]
     signals = [x for x in observations if x]
     print('missing',observations.count(None),'signals',len(signals))
+    # Descriptive strata only. Symbol-days are correlated, not independent trades.
+    known = [x for x in signals if x['context'] is not None]
+    print('unknown context',len(signals)-len(known))
+    for name,feature,threshold in [('decision_index_18_is_11_ET',lambda x:x['index'],18),
+                                   ('atr6_bp',lambda x:x['context'][0],25),
+                                   ('turnover_usd',lambda x:x['context'][1],10_000_000)]:
+        for lower in (True,False):
+            group = [x for x in known if (feature(x)<threshold)==lower]
+            print(name,'<' if lower else '>=',threshold,len(group),
+                  'failed',sum(x['failed'] for x in group),
+                  'mean_delta_bp',{k:round(sum(x[k]-x['base'] for x in group)/len(group),2)
+                                   for k in ('reversal','slow')} if group else None)
     for label,rows in [('all',signals),('back_inside_30m',[x for x in signals if x['failed']]),
                        ('delayed_below',[x for x in signals if x['delayed_below']])]:
         if rows:
-            print(label,len(rows),'recovered',sum(x['regained'] for x in rows),
+            print(label,len(rows),'above_at_30m',sum(x['regained'] for x in rows),
                   'mean_bps', {k:round(sum(x[k] for x in rows)/len(rows),2) for k in ('base','reversal','slow')})
 
 
@@ -156,3 +188,4 @@ def report(days):
 
 if __name__=='__main__':
     report(load(sys.argv[1]))
+

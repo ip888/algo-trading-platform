@@ -30,7 +30,7 @@ def signals(series,i):
                 F=picks['first'] if rising else None)
 
 
-def compare(series,cost,delay):
+def compare(series,cost,delay,keys=None):
     # Match at the first opportunity. A veto stays in cash for this day.
     for i in range(9,24):
         if any(not valid(series.get(s,{}).get(i-7)) for s in SYMBOLS):
@@ -43,6 +43,8 @@ def compare(series,cost,delay):
         choices.update(SPY='SPY',QQQ='QQQ')
         row={}
         for key,s in choices.items():
+            if keys is not None and key not in keys:
+                continue
             if s:
                 value=outcome(series[s],i,'reversal' if key=='D' else 'first',cost,delay)
                 if value is None:
@@ -98,6 +100,14 @@ if __name__=='__main__':
                   if d not in BLACKOUT and d!='2026-11-27']
             alternate=[compare(days[d],15-cost,3-delay) for d in dates[start:end] if d not in BLACKOUT and d!="2026-11-27"]
             paired=[r for r,a in zip(rows,alternate) if r is not None and a is not None]
+            # Sensitivity only. Preserve the full pre-entry data requirement.
+            # Missing exits of unrelated alternatives must not decide the A/F comparison.
+            eligible=[days[d] for d in dates[start:end] if d not in BLACKOUT and d!='2026-11-27']
+            af=[compare(day,cost,delay,keys=('A','F')) for day in eligible
+                if compare(day,15-cost,3-delay,keys=('A','F')) is not None]
+            af=[row for row in af if row is not None]
+            print('AF sensitivity',cost,start,end,len(af),len(rows),metrics(af,'A'),
+                  metrics(af,'F'),paired_advantage(af,'F'))
             for key in [*'ABCDEF','SPY','QQQ']:
                 print(cost,start,end,len(paired),len(rows),key,metrics(paired,key),
                       paired_advantage(paired,key))

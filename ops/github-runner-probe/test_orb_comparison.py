@@ -59,3 +59,14 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(dict(net=4,changed=2,worst_leave_one_day_out=-8),
                          paired_advantage(rows,'F'))
         self.assertIsNone(paired_advantage([],'F'))
+
+    def test_missing_benchmark_exit_cannot_select_regime_sample(self):
+        self.data['QQQ'][11]['v']=0
+        self.assertIsNone(compare(self.data,5,1))
+        self.assertEqual({'A':-5},compare(self.data,5,1,keys=('A','F')))
+        self.data['NVDA'][11]['v']=0
+        self.assertIsNone(compare(self.data,5,1,keys=('A','F')))
+
+    def test_regime_requires_both_benchmarks_at_decision(self):
+        self.data['QQQ'][8]['v']=0
+        self.assertIsNone(compare(self.data,5,1,keys=('A','F')))

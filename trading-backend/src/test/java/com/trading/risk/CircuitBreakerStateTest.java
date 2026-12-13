@@ -50,20 +50,42 @@ class CircuitBreakerStateTest {
     }
 
     @Test void staleRecoveryCannotClaimChangedCheckpoint(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
-        try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("race.db").toString())) {
-            var first = midday();
-            first.observeLiveSession(db, "acct", 1000, true);
+        String file = dir.resolve("race.db").toString();
+        var date = java.time.LocalDate.of(2026, 12, 3);
+        try (var contender = new com.trading.persistence.TradeDatabase(file) {
+            int attempts;
+            @Override public boolean claimRiskCheckpoint(String account, java.time.LocalDate day,
+                    OwnedCheckpoint prior, String writer, double low) {
+                attempts++;
+                assertEquals(0, prior.state().losses());
+                return super.claimRiskCheckpoint(account, day, prior, writer, low);
+            }
+        }) {
             var second = midday();
-            second.observeLiveSession(db, "acct", 1000, false);
-            first.recordTrade(-1);
-            second.observeLiveSession(db, "acct", 1000, true);
+            com.trading.persistence.TradeDatabase.OwnedCheckpoint changed;
+            try (var owner = new com.trading.persistence.TradeDatabase(file)) {
+                var first = midday();
+                first.observeLiveSession(owner, "acct", 1000, true);
+                second.observeLiveSession(contender, "acct", 1000, false);
+                assertTrue(second.shouldHaltEntries());
+                assertEquals(0, contender.attempts);
+                first.recordTrade(-1);
+                changed = owner.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow();
+                assertEquals(1, changed.state().losses());
+            }
+            // Reservation is free now. Only the stale snapshot must prevent takeover.
+            second.observeLiveSession(contender, "acct", 1000, true);
+            assertEquals(1, contender.attempts);
             assertTrue(second.shouldHaltEntries());
+            assertEquals(changed, contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow());
+        }
+        try (var reopened = new com.trading.persistence.TradeDatabase(file)) {
             var third = midday();
-            third.observeLiveSession(db, "acct", 1000, true);
+            third.observeLiveSession(reopened, "acct", 1000, true);
             assertEquals(1, third.getConsecutiveLosses());
+            assertFalse(third.shouldHaltEntries());
         }
     }
-
 
     @Test
     @DisplayName("trips after N consecutive losses")

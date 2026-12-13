@@ -12,6 +12,26 @@ class CircuitBreakerStateTest {
                 java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
     }
 
+    @Test void hardLinkCannotOpenSecondRiskStore(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws java.io.IOException {
+        var file = dir.resolve("trades.db");
+        var alias = dir.resolve("other.db");
+        try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
+            var owner = midday();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            java.nio.file.Files.createLink(alias, file);
+            var failure = assertThrows(RuntimeException.class, () -> {
+                try (var unexpected = new com.trading.persistence.TradeDatabase(alias.toString())) {
+                    fail("Opened a multiply linked SQLite database");
+                }
+            });
+            assertTrue(failure.getCause().getMessage().contains("multiple links"));
+            java.nio.file.Files.delete(alias);
+            owner.recordTrade(-1);
+            assertFalse(owner.shouldHaltEntries());
+        }
+    }
+
     @Test void fileSymlinkCannotBypassRiskReservation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
             throws java.io.IOException {
         var file = dir.resolve("trades.db");
@@ -103,7 +123,16 @@ class CircuitBreakerStateTest {
             second.observeLiveSession(contender, "acct", 1000, true);
             assertEquals(1, contender.attempts);
             assertTrue(second.shouldHaltEntries());
-            assertEquals(changed, contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow());
+            second.observeLiveSession(contender, "acct", 1000, true);
+            assertTrue(second.shouldHaltEntries());
+            assertEquals(1, contender.attempts);
+            try (var fresh = new com.trading.persistence.TradeDatabase(file)) {
+                var successor = midday();
+                successor.observeLiveSession(fresh, "acct", 1000, true);
+                assertFalse(successor.shouldHaltEntries());
+                assertEquals(1, successor.getConsecutiveLosses());
+            }
+            assertEquals(changed.state(), contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow().state());
         }
         try (var reopened = new com.trading.persistence.TradeDatabase(file)) {
             var third = midday();

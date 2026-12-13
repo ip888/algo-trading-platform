@@ -126,6 +126,7 @@ class CircuitBreakerStateTest {
             second.observeLiveSession(contender, "acct", 1000, true);
             assertTrue(second.shouldHaltEntries());
             assertEquals(1, contender.attempts);
+            assertEquals(changed, contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow());
             try (var fresh = new com.trading.persistence.TradeDatabase(file)) {
                 var successor = midday();
                 successor.observeLiveSession(fresh, "acct", 1000, true);

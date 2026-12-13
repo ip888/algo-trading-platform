@@ -250,7 +250,8 @@ public final class CircuitBreakerState {
             // release it rather than leaving entries halted until the next NY session for no
             // remaining reason.
             // Reconciliation and checkpoint CAS cannot establish that the old writer stopped.
-            if (database != sessionDatabase || !database.reserveRiskWriter(account, checkpointWriter)) {
+            if ((!checkpointOwned && pendingClaim == null) || database != sessionDatabase
+                    || !database.reserveRiskWriter(account, checkpointWriter)) {
                 recoveryBlockedDate = today;
                 return;
             }

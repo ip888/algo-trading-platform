@@ -77,7 +77,12 @@ public class TradeDatabase implements AutoCloseable {
                 if (!"main".equals(rows.getString("name"))) continue;
                 String file = rows.getString("file");
                 if (file == null || file.isBlank()) break;
-                return "jdbc:sqlite:" + java.nio.file.Path.of(file).toRealPath() + ".risk-lock";
+                var path = java.nio.file.Path.of(file).toRealPath();
+                // Hard links do not share a canonical path or a SQLite journal name.
+                if (!Integer.valueOf(1).equals(java.nio.file.Files.getAttribute(path, "unix:nlink"))) {
+                    throw new SQLException("Unsafe risk store with multiple links");
+                }
+                return "jdbc:sqlite:" + path + ".risk-lock";
             }
         } catch (java.io.IOException e) {
             throw new SQLException("Cannot resolve risk store", e);
@@ -140,7 +145,13 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setDouble(6, prior.state().baseline());
             stmt.setDouble(7, prior.state().low());
             stmt.setInt(8, prior.state().losses());
-            return stmt.executeUpdate() == 1;
+            if (stmt.executeUpdate() == 1) return true;
+            // A stale snapshot cannot be retried. Preserve unrelated accounts on this connection.
+            if (riskOwners.remove(account, writer) && riskOwners.isEmpty() && riskReservation != null) {
+                riskReservation.close();
+                riskReservation = null;
+            }
+            return false;
         } catch (SQLException failure) {
             throw new IllegalStateException("Cannot claim session checkpoint", failure);
         } finally {

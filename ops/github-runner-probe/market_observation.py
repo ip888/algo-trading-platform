@@ -692,6 +692,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
                       'db_integrity_ok':result['database'].get('integrity_ok') is True,
                       'clock_consistent':type(clock.get('is_open')) is bool and clock['is_open']==regular,
                       'full_signal_order_correlation_available':False}
+    result['capture_finished_at']=stamp(clock_now())
     result['completed']=True
     return result
 

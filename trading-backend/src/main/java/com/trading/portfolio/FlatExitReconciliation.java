@@ -145,8 +145,9 @@ final class FlatExitReconciliation {
             }
             var checkpointSize = BigDecimal.valueOf(lot.observedTargetQty());
             int volumeDelta = observed.quantity().compareTo(checkpointSize);
-            if (volumeDelta < 0 || (volumeDelta == 0 && observed.proceeds().compareTo(
-                    checkpointSize.multiply(BigDecimal.valueOf(lot.observedTargetPrice()))) != 0)) return Optional.empty();
+            int proceedsDelta = observed.proceeds().compareTo(
+                    checkpointSize.multiply(BigDecimal.valueOf(lot.observedTargetPrice())));
+            if (volumeDelta < 0 || proceedsDelta != volumeDelta) return Optional.empty();
         }
         var total = left.quantity().add(right.quantity());
         if (total.compareTo(BigDecimal.valueOf(lot.quantity())) != 0

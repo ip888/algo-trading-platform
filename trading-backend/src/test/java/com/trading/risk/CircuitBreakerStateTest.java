@@ -7,6 +7,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("CircuitBreakerState Tests (Tier 3.10)")
 class CircuitBreakerStateTest {
+    private CircuitBreakerState premarket() {
+        return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
+                java.time.Instant.parse("2026-12-03T13:00:00Z"), java.time.ZoneOffset.UTC));
+    }
+
     private CircuitBreakerState midday() {
         return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
                 java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
@@ -17,7 +22,7 @@ class CircuitBreakerStateTest {
         var file = dir.resolve("trades.db");
         var alias = dir.resolve("other.db");
         try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
-            var owner = midday();
+            var owner = premarket();
             owner.observeLiveSession(db, "acct", 1000, true);
             java.nio.file.Files.createLink(alias, file);
             var failure = assertThrows(RuntimeException.class, () -> {
@@ -38,7 +43,7 @@ class CircuitBreakerStateTest {
         var alias = dir.resolve("alias.db");
         try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
             java.nio.file.Files.createSymbolicLink(alias, file.getFileName());
-            var owner = midday();
+            var owner = premarket();
             owner.observeLiveSession(db, "acct", 1000, true);
             owner.recordTrade(-1);
             try (var other = new com.trading.persistence.TradeDatabase(alias.toString())) {
@@ -62,7 +67,7 @@ class CircuitBreakerStateTest {
         String file = dir.resolve("ownership.db").toString();
         try (var db = new com.trading.persistence.TradeDatabase(file);
              var other = new com.trading.persistence.TradeDatabase(file)) {
-            var owner = midday();
+            var owner = premarket();
             owner.observeLiveSession(db, "acct", 1000, true);
             owner.recordTrade(-1);
             for (var connection : java.util.List.of(db, other)) {
@@ -86,7 +91,7 @@ class CircuitBreakerStateTest {
     @Test void repeatedRestartPreservesLossesAndTrip(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
         for (int i=0; i<=3; i++) {
             try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("restart.db").toString())) {
-                var cb = midday();
+                var cb = i == 0 ? premarket() : midday();
                 cb.observeLiveSession(db, "acct", 1000, true);
                 assertEquals(i, cb.getConsecutiveLosses());
                 assertEquals(i==3, cb.shouldHaltEntries());
@@ -110,7 +115,7 @@ class CircuitBreakerStateTest {
             var second = midday();
             com.trading.persistence.TradeDatabase.OwnedCheckpoint changed;
             try (var owner = new com.trading.persistence.TradeDatabase(file)) {
-                var first = midday();
+                var first = premarket();
                 first.observeLiveSession(owner, "acct", 1000, true);
                 second.observeLiveSession(contender, "acct", 1000, false);
                 assertTrue(second.shouldHaltEntries());

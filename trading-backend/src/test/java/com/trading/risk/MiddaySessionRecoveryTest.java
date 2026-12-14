@@ -115,4 +115,18 @@ class MiddaySessionRecoveryTest {
             assertEquals(3, restored.getConsecutiveLosses());
         }
     }
+
+    @Test void flatBrokerCannotRecreateMissingIntradayHistory(@TempDir Path dir) {
+        String file = dir.resolve("risk.db").toString();
+        for (int restart = 0; restart < 2; restart++) {
+            try (var db = new TradeDatabase(file)) {
+                var cb = breaker("2026-12-03T17:00:00Z");
+                cb.observeLiveSession(db, "acct", 950, true);
+                assertTrue(cb.shouldHaltEntries());
+                cb.observeLiveSession(db, "acct", 955, true);
+                assertEquals(CircuitBreakerState.TripReason.SESSION_HISTORY_UNVERIFIED, cb.tripReason());
+                assertTrue(db.loadRiskCheckpoint("alpaca", "acct", java.time.LocalDate.of(2026,12,3)).isEmpty());
+            }
+        }
+    }
 }

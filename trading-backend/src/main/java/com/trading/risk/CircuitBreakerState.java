@@ -235,7 +235,9 @@ public final class CircuitBreakerState {
                     recoveryBlockedDate = today;
                     checkpointOwned = false;
                 } else if (!java.time.LocalTime.now(clock).isBefore(java.time.LocalTime.of(9, 30))) {
-                    // Missing history on first deployment or startup during regular trading hours.
+                    // A flat broker cannot reconstruct the opening equity, low or loss streak.
+                    // No pending claim means no checkpoint can be written or claimed today.
+                    checkpointOwned = false;
                     recoveryBlockedDate = today;
                 }
             }
@@ -245,10 +247,6 @@ public final class CircuitBreakerState {
             }
             observeEquity(equity);
             syncSessionTrip(database, "alpaca", account);
-            // The recovery block exists to stop a restarted process from trading on unverified
-            // state. A clean broker reconciliation THIS cycle is exactly that verification —
-            // release it rather than leaving entries halted until the next NY session for no
-            // remaining reason.
             // Reconciliation and checkpoint CAS cannot establish that the old writer stopped.
             if ((!checkpointOwned && pendingClaim == null) || database != sessionDatabase
                     || !database.reserveRiskWriter(account, checkpointWriter)) {

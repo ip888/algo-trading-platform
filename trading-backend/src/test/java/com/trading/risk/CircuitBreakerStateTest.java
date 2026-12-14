@@ -7,6 +7,49 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("CircuitBreakerState Tests (Tier 3.10)")
 class CircuitBreakerStateTest {
+    public static void main(String[] args) throws Exception {
+        var db = new com.trading.persistence.TradeDatabase(args[0]);
+        var owner = new CircuitBreakerStateTest().premarket();
+        owner.observeLiveSession(db, "acct", 1000, true);
+        owner.observeLiveSession(db, "acct", 980, true);
+        owner.recordTrade(-1);
+        owner.recordTrade(-1);
+        java.nio.file.Files.createFile(java.nio.file.Path.of(args[1]));
+        Thread.sleep(60000);
+    }
+
+    @Test void crashReleasesReservationAndPreservesRisk(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        var file = dir.resolve("crash.db").toString();
+        var ready = dir.resolve("ready");
+        var child = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                getClass().getName(), file, ready.toString()).inheritIO().start();
+        try {
+            for (int i=0; i<300 && child.isAlive() && !java.nio.file.Files.exists(ready); i++) Thread.sleep(50);
+            assertTrue(java.nio.file.Files.exists(ready));
+            try (var other = new com.trading.persistence.TradeDatabase(file)) {
+                var contender = midday();
+                contender.observeLiveSession(other, "acct", 1000, true);
+                assertTrue(contender.shouldHaltEntries());
+                assertTrue(child.isAlive());
+            }
+        } finally {
+            child.destroyForcibly();
+            assertTrue(child.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+        }
+        try (var db = new com.trading.persistence.TradeDatabase(file)) {
+            var successor = midday();
+            successor.observeLiveSession(db, "acct", 1000, true);
+            assertFalse(successor.shouldHaltEntries());
+            assertEquals(2, successor.getConsecutiveLosses());
+            var state = db.loadOwnedCheckpoint("alpaca","acct",java.time.LocalDate.parse("2026-12-03")).orElseThrow().state();
+            assertEquals(980.0, state.low());
+            successor.recordTrade(-1);
+            assertTrue(successor.shouldHaltEntries());
+        }
+    }
+
     private CircuitBreakerState premarket() {
         return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
                 java.time.Instant.parse("2026-12-03T13:00:00Z"), java.time.ZoneOffset.UTC));

@@ -7,6 +7,146 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("CircuitBreakerState Tests (Tier 3.10)")
 class CircuitBreakerStateTest {
+    private CircuitBreakerState premarket() {
+        return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
+                java.time.Instant.parse("2026-12-03T13:00:00Z"), java.time.ZoneOffset.UTC));
+    }
+
+    private CircuitBreakerState midday() {
+        return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
+                java.time.Instant.parse("2026-12-03T17:00:00Z"), java.time.ZoneOffset.UTC));
+    }
+
+    @Test void hardLinkCannotOpenSecondRiskStore(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws java.io.IOException {
+        var file = dir.resolve("trades.db");
+        var alias = dir.resolve("other.db");
+        try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
+            var owner = premarket();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            java.nio.file.Files.createLink(alias, file);
+            var failure = assertThrows(RuntimeException.class, () -> {
+                try (var unexpected = new com.trading.persistence.TradeDatabase(alias.toString())) {
+                    fail("Opened a multiply linked SQLite database");
+                }
+            });
+            assertTrue(failure.getCause().getMessage().contains("multiple links"));
+            java.nio.file.Files.delete(alias);
+            owner.recordTrade(-1);
+            assertFalse(owner.shouldHaltEntries());
+        }
+    }
+
+    @Test void fileSymlinkCannotBypassRiskReservation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws java.io.IOException {
+        var file = dir.resolve("trades.db");
+        var alias = dir.resolve("alias.db");
+        try (var db = new com.trading.persistence.TradeDatabase(file.toString())) {
+            java.nio.file.Files.createSymbolicLink(alias, file.getFileName());
+            var owner = premarket();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            owner.recordTrade(-1);
+            try (var other = new com.trading.persistence.TradeDatabase(alias.toString())) {
+                var contender = midday();
+                contender.observeLiveSession(other, "acct", 1000, true);
+                assertTrue(contender.shouldHaltEntries());
+                assertFalse(java.nio.file.Files.exists(dir.resolve("alias.db.risk-lock")));
+                owner.recordTrade(-1);
+                assertFalse(owner.shouldHaltEntries());
+            }
+        }
+        try (var db = new com.trading.persistence.TradeDatabase(alias.toString())) {
+            var successor = midday();
+            successor.observeLiveSession(db, "acct", 1000, true);
+            assertEquals(2, successor.getConsecutiveLosses());
+            assertFalse(successor.shouldHaltEntries());
+        }
+    }
+
+    @Test void unchangedCheckpointDoesNotAuthorizeTakeover(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        String file = dir.resolve("ownership.db").toString();
+        try (var db = new com.trading.persistence.TradeDatabase(file);
+             var other = new com.trading.persistence.TradeDatabase(file)) {
+            var owner = premarket();
+            owner.observeLiveSession(db, "acct", 1000, true);
+            owner.recordTrade(-1);
+            for (var connection : java.util.List.of(db, other)) {
+                var contender = midday();
+                contender.observeLiveSession(connection, "acct", 1000, true);
+                assertTrue(contender.shouldHaltEntries());
+            }
+            owner.recordTrade(-1);
+            assertFalse(owner.shouldHaltEntries());
+        }
+        try (var reopened = new com.trading.persistence.TradeDatabase(file)) {
+            var successor = midday();
+            successor.observeLiveSession(reopened, "acct", 1000, true);
+            assertFalse(successor.shouldHaltEntries());
+            assertEquals(2, successor.getConsecutiveLosses());
+            successor.recordTrade(-1);
+            assertTrue(successor.shouldHaltEntries());
+        }
+    }
+
+    @Test void repeatedRestartPreservesLossesAndTrip(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        for (int i=0; i<=3; i++) {
+            try (var db = new com.trading.persistence.TradeDatabase(dir.resolve("restart.db").toString())) {
+                var cb = i == 0 ? premarket() : midday();
+                cb.observeLiveSession(db, "acct", 1000, true);
+                assertEquals(i, cb.getConsecutiveLosses());
+                assertEquals(i==3, cb.shouldHaltEntries());
+                if (i<3) cb.recordTrade(-1);
+            }
+        }
+    }
+
+    @Test void staleRecoveryCannotClaimChangedCheckpoint(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        String file = dir.resolve("race.db").toString();
+        var date = java.time.LocalDate.of(2026, 12, 3);
+        try (var contender = new com.trading.persistence.TradeDatabase(file) {
+            int attempts;
+            @Override public boolean claimRiskCheckpoint(String account, java.time.LocalDate day,
+                    OwnedCheckpoint prior, String writer, double low) {
+                attempts++;
+                assertEquals(0, prior.state().losses());
+                return super.claimRiskCheckpoint(account, day, prior, writer, low);
+            }
+        }) {
+            var second = midday();
+            com.trading.persistence.TradeDatabase.OwnedCheckpoint changed;
+            try (var owner = new com.trading.persistence.TradeDatabase(file)) {
+                var first = premarket();
+                first.observeLiveSession(owner, "acct", 1000, true);
+                second.observeLiveSession(contender, "acct", 1000, false);
+                assertTrue(second.shouldHaltEntries());
+                assertEquals(0, contender.attempts);
+                first.recordTrade(-1);
+                changed = owner.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow();
+                assertEquals(1, changed.state().losses());
+            }
+            // Reservation is free now. Only the stale snapshot must prevent takeover.
+            second.observeLiveSession(contender, "acct", 1000, true);
+            assertEquals(1, contender.attempts);
+            assertTrue(second.shouldHaltEntries());
+            second.observeLiveSession(contender, "acct", 1000, true);
+            assertTrue(second.shouldHaltEntries());
+            assertEquals(1, contender.attempts);
+            assertEquals(changed, contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow());
+            try (var fresh = new com.trading.persistence.TradeDatabase(file)) {
+                var successor = midday();
+                successor.observeLiveSession(fresh, "acct", 1000, true);
+                assertFalse(successor.shouldHaltEntries());
+                assertEquals(1, successor.getConsecutiveLosses());
+            }
+            assertEquals(changed.state(), contender.loadOwnedCheckpoint("alpaca", "acct", date).orElseThrow().state());
+        }
+        try (var reopened = new com.trading.persistence.TradeDatabase(file)) {
+            var third = midday();
+            third.observeLiveSession(reopened, "acct", 1000, true);
+            assertEquals(1, third.getConsecutiveLosses());
+            assertFalse(third.shouldHaltEntries());
+        }
+    }
 
     @Test
     @DisplayName("trips after N consecutive losses")

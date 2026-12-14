@@ -52,6 +52,7 @@ public final class CircuitBreakerState {
     // The DB row is single-writer by design (see saveRiskCheckpoint's writer guard), so such an
     // instance can verify state and resume trading but must not attempt to persist a checkpoint
     // under its own writer id — that write would always be rejected.
+    private TradeDatabase.OwnedCheckpoint pendingClaim;
     private boolean checkpointOwned = true;
 
 
@@ -217,22 +218,26 @@ public final class CircuitBreakerState {
                 return;
             }
             if (!today.equals(checkpointDate)) {
-                var previous = database.loadRiskCheckpoint("alpaca", account, today);
+                var previous = database.loadOwnedCheckpoint("alpaca", account, today);
                 rolloverIfNewDay(equity);
                 sessionDatabase = database;
                 checkpointAccount = account;
                 checkpointDate = today;
+                pendingClaim = null;
                 checkpointOwned = true;
                 if (today.equals(unboundTradeDate)) recoveryBlockedDate = today;
                 if (previous.isPresent()) {
-                    var state = previous.get();
+                    pendingClaim = previous.get();
+                    var state = pendingClaim.state();
                     sessionStartEquity = state.baseline();
                     sessionLowEquity = state.low();
                     consecutiveLosses = state.losses();
                     recoveryBlockedDate = today;
                     checkpointOwned = false;
                 } else if (!java.time.LocalTime.now(clock).isBefore(java.time.LocalTime.of(9, 30))) {
-                    // Missing history on first deployment or startup during regular trading hours.
+                    // A flat broker cannot reconstruct the opening equity, low or loss streak.
+                    // No pending claim means no checkpoint can be written or claimed today.
+                    checkpointOwned = false;
                     recoveryBlockedDate = today;
                 }
             }
@@ -242,11 +247,22 @@ public final class CircuitBreakerState {
             }
             observeEquity(equity);
             syncSessionTrip(database, "alpaca", account);
-            // The recovery block exists to stop a restarted process from trading on unverified
-            // state. A clean broker reconciliation THIS cycle is exactly that verification —
-            // release it rather than leaving entries halted until the next NY session for no
-            // remaining reason.
+            // Reconciliation and checkpoint CAS cannot establish that the old writer stopped.
+            if ((!checkpointOwned && pendingClaim == null) || database != sessionDatabase
+                    || !database.reserveRiskWriter(account, checkpointWriter)) {
+                recoveryBlockedDate = today;
+                return;
+            }
             if (brokerReconciled && today.equals(recoveryBlockedDate)) {
+                if (!checkpointOwned) {
+                    if (pendingClaim == null || !database.claimRiskCheckpoint(account, today, pendingClaim,
+                            checkpointWriter, sessionLowEquity)) {
+                        pendingClaim = null;
+                        return;
+                    }
+                    checkpointOwned = true;
+                    pendingClaim = null;
+                }
                 recoveryBlockedDate = null;
             }
             if (!today.equals(recoveryBlockedDate)) saveCheckpoint();
@@ -264,9 +280,6 @@ public final class CircuitBreakerState {
     }
 
     private void saveCheckpoint() {
-        // Not this instance's row to write (adopted another writer's checkpoint) — the
-        // write would be rejected anyway; verified state still governs shouldHaltEntries()
-        // in memory, it just isn't persisted under this instance's writer id.
         if (!checkpointOwned) return;
         sessionDatabase.saveRiskCheckpoint("alpaca", checkpointAccount, checkpointDate, checkpointWriter,
                 new SessionRiskCheckpoint(sessionStartEquity, sessionLowEquity, consecutiveLosses));

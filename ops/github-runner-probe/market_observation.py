@@ -534,6 +534,9 @@ def durable_intent_orders(fetch, database):
                 observed['lookup_status'] = 'observed'
                 observed['broker_status'] = order['status']
                 observed['filled_qty'] = order.get('filled_qty')
+                # Private evidence for offline lot matching. Never add to PUBLIC_STATUS.
+                for field in ('symbol', 'qty', 'filled_at', 'filled_avg_price'):
+                    observed[field] = order.get(field)
     status = 'observed' if all(row['lookup_status'] == 'observed' for row in evidence) else 'incomplete'
     return {'status': status, 'orders': evidence}
 

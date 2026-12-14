@@ -14,7 +14,7 @@ def paired_windows(bars, symbols, session, roundtrip_bps):
     step = timedelta(minutes=5)
     at = start + 9*step
     def quote(symbol, when):
-        prices = [number(b['o']) for b in bars[symbol] if instant(b['t']) == when and number(b['v'])>0]
+        prices = [number(b['o']) for b in bars[symbol] if instant(b['t']) == when]
         if len(prices)!=1 or prices[0]<=0:
             raise ValueError("Missing or ambiguous execution proxy")
         return prices[0]

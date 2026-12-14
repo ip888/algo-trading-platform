@@ -312,6 +312,47 @@ def shadow_breakout(bars, opened, at):
         return {'status':'incomplete'}
 
 
+def shadow_trace(bars, targets, opened, at, info, ranking, breakouts):
+    """Explain one completed-bar observation. Never infer bot decisions or fills."""
+    trace = dict(version=1, as_of=stamp(at), shadow_only=True,
+                 signal_eligibility_verified=False, actual_decision_linked=False)
+    if 'entry_eligible_at' not in info:
+        return dict(trace, status='unknown_window')
+    if not instant(info['entry_eligible_at']) <= at < instant(info['close']):
+        return dict(trace, status='outside_entry_window')
+    if ranking.get('status') != 'observed' or ranking.get('as_of') != stamp(at):
+        return dict(trace, status='incomplete')
+    benchmark = rank_candidates(bars, BENCHMARKS, opened, at)
+    if benchmark.get('status') != 'observed':
+        return dict(trace, status='incomplete')
+    returns = {r['symbol']: r['return_30m'] for r in benchmark['ranking']}
+    rows = []
+    for rank, row in enumerate(ranking['ranking'], 1):
+        symbol = row['symbol']
+        orb = breakouts.get(symbol, {})
+        if orb.get('status') != 'observed':
+            state = 'unknown'
+        elif orb.get('first_return_inside'):
+            state = 'returned_inside'
+        elif orb.get('first_break'):
+            state = 'break_observed'
+        else:
+            state = 'no_break_observed'
+        reasons = []
+        if row['return_30m'] <= 0:
+            reasons.append('nonpositive_return')
+        if row['excess'] <= 0:
+            reasons.append('not_above_benchmark_mean')
+        if not reasons and symbol != ranking['leader']:
+            reasons.append('lower_priority')
+        rows.append(dict(symbol=symbol, rank=rank, reasons=reasons, orb_history=state))
+    if {r['symbol'] for r in rows} != set(targets):
+        return dict(trace, status='incomplete')
+    return dict(trace, status='observed', benchmark_returns_30m=returns,
+                rank_leader=ranking['leader'], candidates=rows,
+                rank_outcome='leader' if ranking['leader'] else 'no_positive_candidate')
+
+
 def shadow_universe(fetch, behavior, info, now, feed):
     raw = behavior.get('targetSymbols')
     if not isinstance(raw,str) or not raw.strip() or 'open' not in info:
@@ -332,9 +373,12 @@ def shadow_universe(fetch, behavior, info, now, feed):
     data = value({'data':response},'data',dict)
     if not data or data.get('next_page_token') or not isinstance(data.get('bars'),dict):
         return {'status':'unknown_or_truncated'}
-    return dict(rank_candidates(data['bars'],targets,opened,at),feed=feed,targets=targets,
-                breakouts={s:shadow_breakout(data['bars'].get(s,[]),opened,at) for s in targets},
-                bars=data['bars'],signal_eligibility_verified=False,shadow_only=True)
+    bars = data['bars']
+    ranking = rank_candidates(bars,targets,opened,at)
+    breakouts = {s:shadow_breakout(bars.get(s,[]),opened,at) for s in targets}
+    trace = shadow_trace(bars, targets, opened, at, info, ranking, breakouts)
+    return dict(ranking,feed=feed,targets=targets,breakouts=breakouts,trace=trace,
+                bars=bars,signal_eligibility_verified=False,shadow_only=True)
 
 
 def prefill_context(fetch, fills, info, now, feed):
@@ -648,6 +692,7 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
                       'db_integrity_ok':result['database'].get('integrity_ok') is True,
                       'clock_consistent':type(clock.get('is_open')) is bool and clock['is_open']==regular,
                       'full_signal_order_correlation_available':False}
+    result['capture_finished_at']=stamp(clock_now())
     result['completed']=True
     return result
 

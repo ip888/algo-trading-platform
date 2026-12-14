@@ -39,3 +39,18 @@ class OrbResearchTest(unittest.TestCase):
         del self.bars[10]
         self.assertIsNone(o.breakouts(self.bars))
         self.assertIsNone(o.outcome(self.bars,9,'first'))
+
+    def test_unused_post_stop_volume_does_not_drop_breakout(self):
+        self.bars[10].update(l=98)
+        del self.bars[16]
+        self.assertAlmostEqual(-105,o.breakouts(self.bars)['base'])
+        del self.bars[14]
+        self.assertIsNone(o.breakouts(self.bars))
+
+    def test_atr_and_turnover_are_pre_decision_only(self):
+        before=o.context(self.bars,9)
+        self.bars[9].update(h=130,v=999)
+        self.assertEqual(before,o.context(self.bars,9))
+        self.assertAlmostEqual(10000/606,before[0])
+        del self.bars[7]
+        self.assertIsNone(o.context(self.bars,9))

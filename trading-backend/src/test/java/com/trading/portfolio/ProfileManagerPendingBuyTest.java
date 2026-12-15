@@ -44,10 +44,10 @@ class ProfileManagerPendingBuyTest extends ProfileManagerTestBase {
 
     private void invokeBuy(String symbol) throws Exception {
         Method m = ProfileManager.class.getDeclaredMethod(
-            "handleBuy", String.class, double.class, double.class,
+            "handleBuy", String.class, com.trading.api.model.Bar.class, double.class,
             double.class, double.class, MarketRegime.class, String.class);
         m.setAccessible(true);
-        m.invoke(profileManager, symbol, 500.0, 10_000.0, 5_000.0, 15.0,
+        m.invoke(profileManager, symbol, freshBar(500.0), 10_000.0, 5_000.0, 15.0,
             MarketRegime.WEAK_BULL, "[MAIN]");
     }
 

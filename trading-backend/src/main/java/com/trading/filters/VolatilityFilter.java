@@ -1,5 +1,6 @@
 package com.trading.filters;
 
+import com.trading.api.model.LiveBarQuality;
 import com.trading.api.BrokerClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,7 +62,7 @@ public final class VolatilityFilter {
     public double getCurrentVIX() {
         // 1. Try direct VIX index
         try {
-            var bar = client.getLatestBar("VIX");
+            var bar = client.getLatestBar("VIX").filter(LiveBarQuality::usable);
             return bar.get().close();
         } catch (Exception e) {
             logger.debug("VIX index not available, trying proxy...");
@@ -69,7 +70,7 @@ public final class VolatilityFilter {
 
         // 2. Try VIXY ETF as proxy
     try {
-        var bar = client.getLatestBar("VIXY");
+        var bar = client.getLatestBar("VIXY").filter(LiveBarQuality::usable);
         double vixyPrice = bar.get().close();
         
         // CRITICAL FIX: VIXY price is NOT the same as VIX level!

@@ -50,10 +50,10 @@ class ProfileManagerHardCapTest extends ProfileManagerTestBase {
     private void invokeBuy(String symbol, double price, double equity) throws Exception {
         setField("latestEquity", equity);
         Method m = ProfileManager.class.getDeclaredMethod(
-            "handleBuy", String.class, double.class, double.class,
+            "handleBuy", String.class, com.trading.api.model.Bar.class, double.class,
             double.class, double.class, MarketRegime.class, String.class);
         m.setAccessible(true);
-        m.invoke(profileManager, symbol, price, equity, equity * 0.5, 15.0,
+        m.invoke(profileManager, symbol, freshBar(price), equity, equity * 0.5, 15.0,
             MarketRegime.WEAK_BULL, "[MAIN]");
     }
 

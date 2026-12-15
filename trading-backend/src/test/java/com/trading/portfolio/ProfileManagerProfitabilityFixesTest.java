@@ -26,7 +26,7 @@ import static org.mockito.Mockito.*;
  *            handleSell being invoked when lossPercent <= -0.25 before canSell passes)
  *   Fix 3 — VIX-scaled take-profit formula in Config
  *   Fix 4 — Entry stagger: 90-second cross-profile gate in handleBuy
- *   Fix 5 — Losing-position gate: hasSignificantlyLosingPosition blocks new entries
+ *   Fix 5 — Losing-position gate: heldPositionBlock blocks new entries
  *   Fix 6 — Afternoon sizing: Config accessor for POSITION_SIZING_AFTERNOON_PERCENT
  *
  * Fixes 1 and 2 live in the tradeSymbol() signal-dispatch block which calls final class
@@ -107,10 +107,10 @@ class ProfileManagerProfitabilityFixesTest extends ProfileManagerTestBase {
     private void invokeBuy(String symbol, double price, double equity) throws Exception {
         setField("latestEquity", equity);
         Method m = ProfileManager.class.getDeclaredMethod(
-            "handleBuy", String.class, double.class, double.class,
+            "handleBuy", String.class, com.trading.api.model.Bar.class, double.class,
             double.class, double.class, MarketRegime.class, String.class);
         m.setAccessible(true);
-        m.invoke(profileManager, symbol, price, equity, equity * 0.5, 12.0,
+        m.invoke(profileManager, symbol, freshBar(price), equity, equity * 0.5, 12.0,
             MarketRegime.WEAK_BULL, "[MAIN]");
     }
 
@@ -197,18 +197,18 @@ class ProfileManagerProfitabilityFixesTest extends ProfileManagerTestBase {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // Fix 5 — Losing-position gate (hasSignificantlyLosingPosition)
+    // Fix 5 — Losing-position gate (heldPositionBlock)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private boolean invokeHasLosingPosition(String profilePrefix, String candidateSymbol) throws Exception {
-        // hasSignificantlyLosingPosition lives on EntryEvaluator since 2026-08-30 (see its class
+        // heldPositionBlock lives on EntryEvaluator since 2026-08-30 (see its class
         // Javadoc) — invoke on the entryEvaluator instance held by profileManager instead.
         Method m = EntryEvaluator.class.getDeclaredMethod(
-            "hasSignificantlyLosingPosition", String.class, String.class);
+            "heldPositionBlock", String.class, String.class);
         m.setAccessible(true);
         Field entryEvaluatorField = ProfileManager.class.getDeclaredField("entryEvaluator");
         entryEvaluatorField.setAccessible(true);
-        return (boolean) m.invoke(entryEvaluatorField.get(profileManager), profilePrefix, candidateSymbol);
+        return m.invoke(entryEvaluatorField.get(profileManager), profilePrefix, candidateSymbol) != null;
     }
 
     private void holdPosition(String symbol, String profilePrefix, double entryPrice, double currentPrice) throws Exception {
@@ -223,6 +223,14 @@ class ProfileManagerProfitabilityFixesTest extends ProfileManagerTestBase {
         // Stub getLatestBar to return currentPrice
         var bar = new Bar(Instant.now(), currentPrice, currentPrice, currentPrice, currentPrice, 1_000_000L);
         when(mockClient.getLatestBar(symbol)).thenReturn(Optional.of(bar));
+    }
+
+    @Test
+    void staleHeldPriceCannotAuthorizeAnotherEntry() throws Exception {
+        holdPosition("SPY", "[MAIN]", 500, 502);
+        var stale = new Bar(Instant.now().minusSeconds(301), 502, 502, 502, 502, 1);
+        when(mockClient.getLatestBar("SPY")).thenReturn(Optional.of(stale));
+        assertTrue(invokeHasLosingPosition("[MAIN]", "QQQ"));
     }
 
     @Test

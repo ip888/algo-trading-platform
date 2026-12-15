@@ -14,9 +14,9 @@ class ArchiveTest(unittest.TestCase):
             CREATE TABLE broker_exit_intents(state, observed_fill_qty);
             CREATE TABLE trades(id INTEGER PRIMARY KEY, broker, symbol,
                 entry_client_order_id, status, quantity, exit_time, exit_price,
-                partial_qty_sold, observed_take_profit_qty);
+                partial_qty_sold, observed_take_profit_qty, partial_exits_executed, partial_pnl);
             INSERT INTO broker_entry_intents VALUES('alpaca','TEST','a','ACKNOWLEDGED',2);
-            INSERT INTO trades VALUES(1,'alpaca','TEST','a','CLOSED',2,'2026-01-02',1,0,0);
+            INSERT INTO trades VALUES(1,'alpaca','TEST','a','CLOSED',2,'2026-01-02',1,0,0,0,0);
         """)
 
     def test_copy_and_restart(self):
@@ -35,6 +35,26 @@ class ArchiveTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rehearse(self.db, proof)
 
+    def test_require_explicit_zero_partial_history(self):
+        for field in ("partial_qty_sold", "observed_take_profit_qty",
+                      "partial_exits_executed", "partial_pnl"):
+            for value in (None, 1, -1):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    try:
+                        self.db.execute(f"UPDATE trades SET {field}=?", (value,))
+                        _archive(self.db, {"a": 1})
+                    finally:
+                        self.db.rollback()
+
+    def test_reject_reused_trade_in_existing_archive(self):
+        self.db.executescript("""
+            CREATE TABLE archived_entry_intents AS SELECT *, 1 AS matched_trade_id,
+                CURRENT_TIMESTAMP AS archived_at FROM broker_entry_intents;
+            UPDATE archived_entry_intents SET client_order_id='previous';
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            rehearse(self.db, {"a": 1})
+
     def test_reject_unsafe(self):
         for sql in ["UPDATE trades SET status='OPEN'",
                     "UPDATE trades SET partial_qty_sold=1",
@@ -43,7 +63,7 @@ class ArchiveTest(unittest.TestCase):
                     "UPDATE broker_entry_intents SET state='CONSUMED'",
                     "INSERT INTO broker_exit_intents VALUES('CONSUMED',1)",
                     "INSERT INTO trades SELECT 2,broker,symbol,entry_client_order_id,status,"
-                    "quantity,exit_time,exit_price,0,0 FROM trades"]:
+                    "quantity,exit_time,exit_price,0,0,0,0 FROM trades"]:
             with self.subTest(sql=sql), self.assertRaises(ValueError):
                 with self.db:
                     self.db.execute(sql)

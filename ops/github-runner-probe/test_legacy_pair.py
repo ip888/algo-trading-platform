@@ -60,3 +60,28 @@ class LegacyPairTest(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             rehearse_pair(self.db, self.obs, "T")
         self.assertTrue(self.db.execute("SELECT * FROM broker_entry_intents").fetchone())
+
+    def test_reject_second_pair_for_same_trade(self):
+        first = rehearse_pair(self.db, self.obs, "T")
+        self.addCleanup(first.close)
+        for kind, order, client in zip(("entry", "exit"), self.orders, ("c", "d")):
+            row = self.db.execute(f"SELECT * FROM broker_{kind}_intents").fetchone()
+            values = ",".join("?" for _ in row)
+            first.execute(f"INSERT INTO broker_{kind}_intents VALUES({values})", row)
+            first.execute(f"UPDATE broker_{kind}_intents SET client_order_id=?", (client,))
+            order["client_order_id"] = client
+        first.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            rehearse_pair(first, self.obs, "T")
+
+    def test_reject_duplicate_trade_in_old_exit_archive(self):
+        self.db.executescript("""
+            CREATE TABLE archived_exit_intents AS SELECT *, 9 AS matched_trade_id,
+                CURRENT_TIMESTAMP AS archived_at FROM broker_exit_intents;
+            UPDATE archived_exit_intents SET client_order_id='previous';
+            INSERT INTO archived_exit_intents SELECT *, 9, CURRENT_TIMESTAMP
+                FROM broker_exit_intents;
+            UPDATE archived_exit_intents SET client_order_id='older' WHERE client_order_id='b';
+        """)
+        with self.assertRaises(sqlite3.IntegrityError):
+            rehearse_pair(self.db, self.obs, "T")

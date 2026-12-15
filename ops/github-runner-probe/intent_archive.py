@@ -43,8 +43,8 @@ def _archive(db, verified):
         WHERE e.broker='alpaca' AND e.state='ACKNOWLEDGED'
           AND t.quantity=e.intended_qty AND t.quantity>0
           AND t.exit_time IS NOT NULL AND t.exit_price>0
-          AND coalesce(t.partial_qty_sold,0)=0
-          AND coalesce(t.observed_take_profit_qty,0)=0
+          AND t.partial_qty_sold=0 AND t.partial_exits_executed=0
+          AND t.observed_take_profit_qty=0 AND t.partial_pnl=0
     """).fetchall()
     count = db.execute("SELECT count(*) FROM broker_entry_intents").fetchone()[0]
     if not count and not verified:
@@ -56,6 +56,8 @@ def _archive(db, verified):
         FROM broker_entry_intents e CROSS JOIN trades t WHERE 0""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS archived_entry_identity
                   ON archived_entry_intents(client_order_id)""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS archived_entry_trade
+                  ON archived_entry_intents(matched_trade_id)""")
     for client, trade in eligible:
         written = db.execute("""INSERT INTO archived_entry_intents
             SELECT e.*, ?, CURRENT_TIMESTAMP FROM broker_entry_intents e

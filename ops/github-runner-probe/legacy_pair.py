@@ -84,6 +84,8 @@ def rehearse_pair(source, observation, symbol):
                 copy.execute(f"""CREATE TABLE IF NOT EXISTS {archive} AS SELECT *,
                     NULL AS matched_trade_id, CURRENT_TIMESTAMP AS archived_at FROM {table} WHERE 0""")
                 copy.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS archived_{kind}_identity ON {archive}(client_order_id)")
+                copy.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS archived_{kind}_trade "
+                             f"ON {archive}(matched_trade_id)")
                 args = (row["client_order_id"],)
                 require(copy.execute(f"INSERT INTO {archive} SELECT *,?,CURRENT_TIMESTAMP FROM {table} WHERE client_order_id=?",
                                      (trade["id"], *args)).rowcount == 1)

@@ -3,7 +3,7 @@ package com.trading.portfolio;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.api.model.Bar;
 import com.trading.persistence.TradeDatabase;
-import com.trading.strategy.TradingSignal;
+import com.trading.api.BrokerClient;
 import com.trading.strategy.StrategyManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -44,8 +44,10 @@ class LiveBarQualityTest extends ProfileManagerTestBase {
         when(mockConfig.getSymbolBlacklist()).thenReturn(Set.of());
         when(mockConfig.getScalpSymbols()).thenReturn(List.of("AMD"));
         when(mockConfig.getMaxPositionsAtOnce()).thenReturn(4);
-        var strategy = mock(StrategyManager.class);
-        setField("strategyManager", strategy);
+        var data = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(data.getMarketHistory("AMD", 100)).thenReturn(List.of());
+        setField("strategyManager", new StrategyManager(data));
+        clearInvocations(data);
         var main = ProfileManager.class.getDeclaredMethod("tradeSymbol", String.class, List.class,
             double.class, double.class, MarketRegime.class, double.class, String.class);
         main.setAccessible(true);
@@ -57,15 +59,13 @@ class LiveBarQualityTest extends ProfileManagerTestBase {
             main.invoke(profileManager, "AMD", List.of("AMD"), 1000, 500, MarketRegime.WEAK_BULL, 15, "[MAIN]");
             scalp.invoke(profileManager, Set.of(), 1000, 500, MarketRegime.WEAK_BULL, 15, "[MAIN]");
         }
-        verifyNoInteractions(strategy);
+        verifyNoInteractions(data);
         assertEquals(6, getField("staleBars"));
         assertEquals(0, getField("evaluatedSymbols"));
         assertEquals(0, getField("symbolErrors"));
         when(mockClient.getLatestBar("AMD")).thenReturn(Optional.of(freshBar(10)));
-        when(strategy.evaluate("AMD", 10, 0, MarketRegime.WEAK_BULL))
-            .thenReturn(new TradingSignal.Hold("test"));
         main.invoke(profileManager, "AMD", List.of("AMD"), 1000, 500, MarketRegime.WEAK_BULL, 15, "[MAIN]");
-        when(strategy.evaluateScalpOnly("AMD", 10, 0)).thenReturn(new TradingSignal.Hold("test"));
+        verify(data).getMarketHistory("AMD", 100);
         scalp.invoke(profileManager, Set.of(), 1000, 500, MarketRegime.WEAK_BULL, 15, "[MAIN]");
         assertEquals(2, getField("holdDecisions"));
         assertEquals(6, getField("staleBars"));

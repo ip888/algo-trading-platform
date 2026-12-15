@@ -57,6 +57,16 @@ if 'trades' in tables:
     result['db']['daily']=[dict(r) for r in db.execute("SELECT substr(exit_time,1,10) AS day,COUNT(*) AS n,SUM(pnl) AS pnl FROM trades WHERE exit_time IS NOT NULL GROUP BY day ORDER BY day DESC LIMIT 30")]
 for table in ['broker_entry_intents','broker_exit_intents','system_events','bot_state']:
     if table in tables:result['db'][table]=[dict(r) for r in db.execute('SELECT * FROM '+table+' ORDER BY rowid DESC LIMIT 20')]
+result['db']['terminal_audit']=[dict(r) for r in db.execute("""
+    SELECT broker,status,exit_time IS NULL AS missing_time,exit_price IS NULL AS missing_price,
+           pnl IS NULL AS missing_pnl,entry_client_order_id IS NULL AS no_client,
+           entry_client_order_id IN (SELECT client_order_id FROM broker_entry_intents
+             UNION SELECT client_order_id FROM broker_exit_intents) AS linked,
+           COUNT(*) AS records,MIN(id) AS earliest,MAX(id) AS latest
+      FROM trades WHERE status IS NOT 'CLOSED'
+      GROUP BY broker,status,missing_time,missing_price,missing_pnl,no_client,linked LIMIT 50""")]
+result['db']['exceptions']=[dict(r) for r in db.execute("""
+    SELECT * FROM trades WHERE status IS NOT 'CLOSED' ORDER BY id LIMIT 50""")]
 db.close()
 result['completed']=True
 print(json.dumps(result,separators=(',',':')))

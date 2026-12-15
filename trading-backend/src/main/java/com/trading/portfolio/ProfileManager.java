@@ -1,5 +1,7 @@
 package com.trading.portfolio;
 
+import com.trading.api.model.Bar;
+import com.trading.api.model.LiveBarQuality;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.function.Supplier;
 import com.trading.ai.AnomalyDetector;
@@ -159,16 +161,16 @@ public class ProfileManager implements Runnable {
     // Owned by the profile thread. One aggregate DB update per cycle, never one per symbol.
     private int evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors;
 
-    private void observeLatestBar(java.util.Optional<com.trading.api.model.Bar> bar) {
-        if (bar.isEmpty()) {
-            missingBars++;
-            return;
-        }
-        Instant timestamp = bar.get().timestamp();
+    private boolean acceptLiveBar(String symbol, Bar bar, String stage) {
         Instant now = Instant.now();
-        if (timestamp == null || timestamp.isAfter(now) || timestamp.isBefore(now.minusSeconds(300))) {
-            staleBars++;
-        }
+        var quality = LiveBarQuality.assess(bar, now);
+        if (quality == LiveBarQuality.FRESH) return true;
+        if (quality == LiveBarQuality.MISSING) missingBars++;
+        else staleBars++;
+        logger.warn("{} {} {} stage={} reason={} bar_time={} checked_at={}", profile.name(), symbol,
+            bar == null ? "missing latest bar" : "latest bar rejected", stage, quality,
+            bar == null ? null : bar.timestamp(), now);
+        return false;
     }
 
     private void recordCycle(boolean completed) {
@@ -1050,11 +1052,7 @@ public class ProfileManager implements Runnable {
         
         // Get current price
         var bar = client.getLatestBar(symbol);
-        observeLatestBar(bar);
-        if (bar.isEmpty()) {
-            logger.warn("{} {} evaluation skipped: missing latest bar", profilePrefix, symbol);
-            return;
-        }
+        if (!acceptLiveBar(symbol, bar.orElse(null), "analysis")) return;
         var currentPrice = bar.get().close();
         
         // Get position quantity
@@ -1154,7 +1152,7 @@ public class ProfileManager implements Runnable {
                 }
                 scalpOverrides = new Double[]{scalpBuy.stopLossPercent(), scalpBuy.takeProfitPercent()};
                 try {
-                    handleBuy(symbol, currentPrice, equity, buyingPower, currentVix, regime, profilePrefix);
+                    handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
                 } finally {
                     scalpOverrides = null;
                 }
@@ -1181,7 +1179,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                handleBuy(symbol, currentPrice, equity, buyingPower, currentVix, regime, profilePrefix);
+                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
             } else if (isTarget && buyingPower > 1.0) {
                 // Guard: don't add to position if it already exceeds tier max
                 double currentPositionValue = qty * currentPrice;
@@ -1202,7 +1200,7 @@ public class ProfileManager implements Runnable {
                         "INFO"
                     );
                 } else {
-                    handleBuy(symbol, currentPrice, equity, buyingPower, currentVix, regime, profilePrefix);
+                    handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
                 }
             } else {
                 logger.info("{} Skipping BUY for {} (already have position, low buying power: ${})",
@@ -1308,8 +1306,7 @@ public class ProfileManager implements Runnable {
             if (portfolio.getActivePositionCount() >= maxPositions) break; // at capacity
             try (var trace = openDecisionTrace()) {
                 var bar = client.getLatestBar(symbol);
-                observeLatestBar(bar);
-                if (bar.isEmpty()) continue;
+                if (!acceptLiveBar(symbol, bar.orElse(null), "scalp")) continue;
                 double price = bar.get().close();
                 double qty = portfolio.getPosition(symbol).map(com.trading.risk.TradePosition::quantity).orElse(0.0);
                 if (qty > 0) continue; // already have position in this symbol
@@ -1332,7 +1329,7 @@ public class ProfileManager implements Runnable {
                 }
                 scalpOverrides = new Double[]{scalpBuy.stopLossPercent(), scalpBuy.takeProfitPercent()};
                 try {
-                    handleBuy(symbol, price, equity, buyingPower, currentVix, regime, profilePrefix);
+                    handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
                 } finally {
                     scalpOverrides = null;
                 }
@@ -1388,8 +1385,18 @@ public class ProfileManager implements Runnable {
         return database.claimBrokerEntryIntent(brokerName, symbol, orderId, quantity, stop, target);
     }
 
-    private void handleBuy(String symbol, double currentPrice, double equity,
+    // SQLite admission can wait for a lock. Only release our own never-submitted intent.
+    boolean validateUnsubmittedBuy(String symbol, String orderId, Bar bar) {
+        if (acceptLiveBar(symbol, bar, "submission")) return true;
+        database.releaseBrokerEntryIntent(brokerName, symbol, orderId);
+        return false;
+    }
+
+    private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
+
+        if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
+        double currentPrice = referenceBar.close();
 
         // A cycle may have passed the outer guard before an operator paused it.
         if (com.trading.bot.TradingBot.isTradingPaused()) {
@@ -1480,6 +1487,8 @@ public class ProfileManager implements Runnable {
         String submittedClientOrderId = null;
         double verifiedFillPrice = currentPrice;
 
+        if (!acceptLiveBar(symbol, referenceBar, "sized")) return;
+
         // Place order (skip if in test mode)
         if (testSimulator == null) {
             // Calculate order value
@@ -1527,6 +1536,7 @@ public class ProfileManager implements Runnable {
                     profilePrefix, symbol);
                 return;
             }
+            if (!validateUnsubmittedBuy(symbol, clientOrderId, referenceBar)) return;
             submittedClientOrderId = clientOrderId;
             logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",

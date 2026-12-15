@@ -320,9 +320,9 @@ class ProfileManagerPDTAndCooldownTest {
 
         // equity < 25000 so PDT rules apply
         invokePrivate("handleBuy",
-            new Class<?>[]{String.class, double.class, double.class, double.class, double.class,
+            new Class<?>[]{String.class, com.trading.api.model.Bar.class, double.class, double.class, double.class,
                            com.trading.analysis.MarketRegimeDetector.MarketRegime.class, String.class},
-            "DIA", 480.0, 9_000.0, 8_000.0, 15.0,
+            "DIA", ProfileManagerTestBase.freshBar(480.0), 9_000.0, 8_000.0, 15.0,
             com.trading.analysis.MarketRegimeDetector.MarketRegime.STRONG_BULL, "[MAIN]");
 
         // No buy order should have been placed — PDT gate blocked it
@@ -345,9 +345,9 @@ class ProfileManagerPDTAndCooldownTest {
         // proving the PDT gate was passed.
         try {
             invokePrivate("handleBuy",
-                new Class<?>[]{String.class, double.class, double.class, double.class, double.class,
+                new Class<?>[]{String.class, com.trading.api.model.Bar.class, double.class, double.class, double.class,
                                com.trading.analysis.MarketRegimeDetector.MarketRegime.class, String.class},
-                "DIA", 480.0, 9_000.0, 8_000.0, 15.0,
+                "DIA", ProfileManagerTestBase.freshBar(480.0), 9_000.0, 8_000.0, 15.0,
                 com.trading.analysis.MarketRegimeDetector.MarketRegime.STRONG_BULL, "[MAIN]");
             // If it completes without exception, the gate definitely did not block it.
         } catch (java.lang.reflect.InvocationTargetException ite) {

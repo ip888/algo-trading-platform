@@ -28,6 +28,10 @@ import static org.mockito.Mockito.*;
  * are wrapped in try/catch in production code and degrade gracefully.
  */
 abstract class ProfileManagerTestBase {
+    static com.trading.api.model.Bar freshBar(double price) {
+        return new com.trading.api.model.Bar(java.time.Instant.now(), price, price, price, price, 1_000);
+    }
+
 
     static final ObjectMapper MAPPER = new ObjectMapper();
 

@@ -1,5 +1,6 @@
 package com.trading.analysis;
 
+import com.trading.api.model.LiveBarQuality;
 import com.trading.api.BrokerClient;
 import com.trading.config.Config;
 import org.slf4j.Logger;
@@ -365,7 +366,7 @@ public class MarketRegimeDetector {
     private double getCurrentVIX() {
         try {
             // Try to get VIX
-            var bar = client.getLatestBar("VIX");
+            var bar = client.getLatestBar("VIX").filter(LiveBarQuality::usable);
             if (bar.isPresent()) {
                 return bar.get().close();
             }
@@ -375,7 +376,7 @@ public class MarketRegimeDetector {
         
         // Use VIXY as proxy
         try {
-            var bar = client.getLatestBar("VIXY");
+            var bar = client.getLatestBar("VIXY").filter(LiveBarQuality::usable);
             if (bar.isPresent()) {
                 double vixyPrice = bar.get().close();
                 // CRITICAL FIX (2026-08-31): this was the one VIXY→VIX conversion in the

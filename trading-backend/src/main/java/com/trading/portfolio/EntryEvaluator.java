@@ -1,5 +1,6 @@
 package com.trading.portfolio;
 
+import com.trading.api.model.LiveBarQuality;
 import com.trading.ai.SentimentAnalyzer;
 import com.trading.ai.SignalPredictor;
 import com.trading.analysis.CorrelationCalculator;
@@ -295,12 +296,12 @@ final class EntryEvaluator {
         // If any existing position is already down >0.20%, block new entries until it recovers
         // or is closed. Adding capital while a position is losing compounds directional risk —
         // both trades would suffer together if the move against us continues.
-        if (hasSignificantlyLosingPosition(profilePrefix, symbol)) {
+        var heldBlock = heldPositionBlock(profilePrefix, symbol);
+        if (heldBlock != null) {
             TradingWebSocketHandler.broadcastActivity(
-                String.format("[%s] ⛔ %s blocked — an existing position is in significant loss",
-                    profile.name(), symbol),
+                String.format("[%s] ⛔ %s blocked — %s", profile.name(), symbol, heldBlock),
                 "WARN");
-            return new Blocked("existing position is in significant loss");
+            return new Blocked(heldBlock);
         }
 
         // ========== DAILY PROFIT TARGET HALT ==========
@@ -1068,28 +1069,32 @@ final class EntryEvaluator {
      * Blocks new entries while an existing position is bleeding — prevents compounding risk
      * by adding fresh capital when the account is already under stress.
      */
-    private boolean hasSignificantlyLosingPosition(String profilePrefix, String candidateSymbol) {
+    private String heldPositionBlock(String profilePrefix, String candidateSymbol) {
         for (var entry : riskGate.globalHeldSymbols().entrySet()) {
             if (!entry.getValue().equals(profilePrefix)) continue;
             String heldSymbol = entry.getKey();
             try {
-                var bar = client.getLatestBar(heldSymbol);
-                if (bar.isEmpty()) continue;
-                double heldCurrentPrice = bar.get().close();
                 var pos = portfolio.getPosition(heldSymbol);
                 if (pos.isEmpty()) continue;
+                var bar = client.getLatestBar(heldSymbol);
+                var quality = LiveBarQuality.assess(bar.orElse(null), java.time.Instant.now());
+                if (quality != LiveBarQuality.FRESH) {
+                    return "held position market data " + quality + ": " + heldSymbol;
+                }
+                double heldCurrentPrice = bar.get().close();
                 double entryPrice = pos.get().entryPrice();
                 double lossPct = (heldCurrentPrice - entryPrice) / entryPrice * 100.0;
                 if (lossPct <= -0.20) {
                     logger.info("{} {} BUY BLOCKED — {} already at {}% loss, holding off new entries",
                         profilePrefix, candidateSymbol, heldSymbol, String.format("%.2f", lossPct));
-                    return true;
+                    return "existing position is in significant loss";
                 }
             } catch (Exception e) {
-                logger.debug("{} hasSignificantlyLosingPosition: error checking {}: {}",
+                logger.warn("{} heldPositionBlock: error checking {}: {}",
                     profilePrefix, heldSymbol, e.getMessage());
+                return "held position market data unavailable: " + heldSymbol;
             }
         }
-        return false;
+        return null;
     }
 }

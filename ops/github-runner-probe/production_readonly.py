@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import urllib.request
 
+expected_maintenance_id = None
 result = {}
 try:
     connection = sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5)
@@ -14,6 +15,13 @@ try:
     result["db_trade_table_present"] = connection.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='trades'"
     ).fetchone()[0] == 1
+    try:
+        result["db_broker_intents_clear"] = connection.execute(
+            """SELECT NOT EXISTS (SELECT 1 FROM broker_entry_intents)
+                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents)"""
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_broker_intents_clear"] = None
     connection.close()
 except Exception:
     result["db_readonly_opened"] = False
@@ -64,6 +72,13 @@ try:
     result["positions_response_valid"] = isinstance(positions, list)
     result["orders_response_complete"] = isinstance(orders, list) and len(orders) < 500
     result["account_flat"] = positions == [] and orders == []
+
+    try:
+        clock = get("/v2/clock")
+        is_open = clock.get("is_open") if isinstance(clock, dict) else None
+        result["alpaca_market_open"] = is_open if type(is_open) is bool else None
+    except Exception:
+        result["alpaca_market_open"] = None
 except Exception:
     result["alpaca_live_read_access"] = False
 
@@ -72,8 +87,21 @@ try:
     with urllib.request.urlopen('http://127.0.0.1:8080/api/trading/paused',timeout=5) as response:
         pause=json.load(response)
         result['maintenance_active']=pause.get('maintenance') is True
+        result['entries_paused']=pause.get('paused') is True
 except Exception:
     result['maintenance_active']=False
+if expected_maintenance_id is not None:
+    marker = Path("/data/deployment-maintenance.json")
+    try:
+        if marker.is_symlink():
+            raise ValueError("Invalid maintenance marker")
+        held = json.loads(marker.read_text())
+        result["maintenance_owner_verified"] = (
+            isinstance(held, dict) and held.get("deployment_id") == expected_maintenance_id
+            and type(held.get("was_paused")) is bool
+        )
+    except (OSError, ValueError):
+        result["maintenance_owner_verified"] = False
 try:
     with urllib.request.urlopen('http://127.0.0.1:8080/api/heartbeat',timeout=5) as response:
         components=json.load(response).get('components',{})

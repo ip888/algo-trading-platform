@@ -52,7 +52,7 @@ public final class HistoricalReplayBrokerClient implements BrokerClient {
             .put(timeframe, bars);
     }
 
-    /** Advance the simulated clock. All subsequent reads are scoped to strictly before this instant. */
+    /** Advance the simulated clock. Quotes and history expose only completed bars. */
     public void advanceTo(Instant now) {
         this.simulatedNow = now;
     }
@@ -63,55 +63,53 @@ public final class HistoricalReplayBrokerClient implements BrokerClient {
 
     @Override
     public List<Bar> getBars(String symbol, String timeframe, int limit) {
-        List<Bar> all = seriesFor(symbol, timeframe);
-        List<Bar> visible = new ArrayList<>();
-        for (Bar b : all) {
-            if (b.timestamp().isBefore(simulatedNow)) {
-                visible.add(b);
-            } else {
-                break; // series is ascending — nothing after this point is visible either
-            }
-        }
-        int from = Math.max(0, visible.size() - limit);
-        return new ArrayList<>(visible.subList(from, visible.size()));
+        return completedBars(seriesFor(symbol, timeframe), timeframe, limit);
     }
 
     @Override
     public List<Bar> getMarketHistory(String symbol, int limit) {
-        // Prefer a dedicated daily-history series if one was loaded (matches AlpacaClient's
-        // separate getMarketHistory endpoint); fall back to the 1Day timeframe series otherwise.
-        List<Bar> all = barsBySymbolAndTimeframe.getOrDefault(symbol, Map.of())
+        var history = barsBySymbolAndTimeframe.getOrDefault(symbol, Map.of())
             .getOrDefault("1Day-history", seriesFor(symbol, "1Day"));
-        List<Bar> visible = new ArrayList<>();
-        for (Bar b : all) {
-            if (b.timestamp().isBefore(simulatedNow)) {
-                visible.add(b);
-            } else {
-                break;
-            }
-        }
-        int from = Math.max(0, visible.size() - limit);
-        return new ArrayList<>(visible.subList(from, visible.size()));
+        return completedBars(history, "1Day", limit);
     }
 
     @Override
     public Optional<Bar> getLatestBar(String symbol) {
-        // Use the finest-grained loaded timeframe for this symbol as the "latest tick" proxy.
-        Map<String, List<Bar>> byTimeframe = barsBySymbolAndTimeframe.get(symbol);
-        if (byTimeframe == null) return Optional.empty();
-        for (String tf : List.of("1Min", "5Min", "15Min", "1Hour", "1Day")) {
-            List<Bar> series = byTimeframe.get(tf);
-            if (series == null) continue;
-            Bar latest = null;
-            for (Bar b : series) {
-                if (b.timestamp().isBefore(simulatedNow)) latest = b; else break;
-            }
-            if (latest != null) return Optional.of(latest);
+        for (String timeframe : List.of("1Min", "5Min", "15Min", "1Hour", "1Day")) {
+            var latest = getBars(symbol, timeframe, 1);
+            if (!latest.isEmpty()) return Optional.of(latest.getFirst());
         }
         return Optional.empty();
     }
 
-    private List<Bar> seriesFor(String symbol, String timeframe) {
+    private List<Bar> completedBars(List<Bar> series, String timeframe, int limit) {
+        var now = simulatedNow;
+        int low = 0;
+        int high = series.size();
+        while (low < high) {
+            int middle = low + (high - low) / 2;
+            if (completionTime(series.get(middle).timestamp(), timeframe).isAfter(now)) high = middle;
+            else low = middle + 1;
+        }
+        return new ArrayList<>(series.subList(Math.max(0, low - limit), low));
+    }
+
+    private static final java.time.ZoneId ET = java.time.ZoneId.of("America/New_York");
+
+    // Alpaca timestamps an aggregate at the opening edge of its interval.
+    static Instant completionTime(Instant start, String timeframe) {
+        return switch (timeframe) {
+            case "1Min" -> start.plusSeconds(60);
+            case "5Min" -> start.plusSeconds(300);
+            case "15Min" -> start.plusSeconds(900);
+            case "1Hour" -> start.plusSeconds(3600);
+            case "1Day" -> start.atZone(ET).toLocalDate().plusDays(1).atStartOfDay(ET).toInstant();
+            default -> throw new IllegalArgumentException("Unsupported replay timeframe: " + timeframe);
+        };
+    }
+
+    /** Raw cached series for constructing the replay clock and scanning completed intrabar exits. */
+    List<Bar> seriesFor(String symbol, String timeframe) {
         return barsBySymbolAndTimeframe.getOrDefault(symbol, Map.of()).getOrDefault(timeframe, List.of());
     }
 

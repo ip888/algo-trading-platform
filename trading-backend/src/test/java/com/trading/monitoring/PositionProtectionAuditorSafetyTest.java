@@ -25,7 +25,7 @@ class PositionProtectionAuditorSafetyTest {
             [
               {"symbol":"SPY","side":"buy","type":"stop","status":"new","qty":"10"},
               {"symbol":"SPY","side":"sell","type":"stop","status":"canceled","qty":"10"},
-              {"symbol":"SPY","side":"sell","type":"stop","status":"new","qty":"1","filled_qty":"0"}
+              {"id":"s","stop_price":"90","symbol":"SPY","side":"sell","type":"stop","status":"new","qty":"1","filled_qty":"0"}
             ]
             """);
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
@@ -36,7 +36,7 @@ class PositionProtectionAuditorSafetyTest {
     @Test
     void partiallyFilledStopOnlyCoversRemainingQuantity() throws Exception {
         var orders = JSON.readTree("""
-            [{"symbol":"SPY","side":"sell","type":"stop_limit","status":"partially_filled",
+            [{"id":"s","stop_price":"90","symbol":"SPY","side":"sell","type":"stop_limit","status":"partially_filled",
               "qty":"3","filled_qty":"1"}]
             """);
         assertTrue(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
@@ -46,7 +46,7 @@ class PositionProtectionAuditorSafetyTest {
     @Test
     void oversizedProtectiveLegsDoNotConfirmProtectionAfterPartialExit() throws Exception {
         var orders = JSON.readTree("""
-            [{"symbol":"SPY","side":"sell","type":"stop","status":"new",
+            [{"id":"s","symbol":"SPY","side":"sell","type":"stop","status":"new",
               "qty":"3","filled_qty":"0","stop_price":"90"},
              {"symbol":"SPY","side":"sell","type":"limit","status":"partially_filled",
               "qty":"4","filled_qty":"1"}]
@@ -63,7 +63,7 @@ class PositionProtectionAuditorSafetyTest {
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(JSON.readTree("{}"), "SPY", 1));
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(JSON.readTree("[]"), "SPY", 1));
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(JSON.readTree("""
-            [{"symbol":"SPY","side":"sell","type":"stop","status":"new","qty":"unknown"}]
+            [{"id":"s","symbol":"SPY","side":"sell","type":"stop","status":"new","qty":"unknown"}]
             """), "SPY", 1));
     }
 
@@ -71,7 +71,7 @@ class PositionProtectionAuditorSafetyTest {
     void inconsistentFillEvidenceCannotProveProtection() throws Exception {
         var orders = JSON.createArrayNode();
         var stop = orders.addObject().put("symbol", "SPY").put("side", "sell")
-            .put("type", "stop").put("status", "partially_filled").put("qty", "2");
+            .put("id", "s").put("stop_price", "90").put("type", "stop").put("status", "partially_filled").put("qty", "2");
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1));
         stop.putNull("filled_qty");
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 1));
@@ -115,5 +115,35 @@ class PositionProtectionAuditorSafetyTest {
         assertTrue(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 4));
         assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 4));
         assertFalse(PositionProtectionAuditor.hasSufficientTakeProfit(orders, "SPY", 5));
+    }
+
+    @Test
+    void entryGateRequiresIdentifiablePositiveStop() {
+        var orders = JSON.createArrayNode();
+        var stop = orders.addObject().put("symbol", "SPY").put("side", "sell").put("type", "stop")
+            .put("status", "new").put("qty", "2").put("stop_price", "90");
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
+        stop.put("id", "s1").remove("stop_price");
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
+        for (String price : new String[]{"", "0", "-1", "NaN", "Infinity"}) {
+            stop.put("stop_price", price);
+            assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2), price);
+        }
+        stop.put("stop_price", "89.99999999999999999");
+        assertFalse(PositionProtectionAuditor.hasMatchingStopMarket(orders, "SPY", 2, 90));
+    }
+
+    @Test
+    void conflictingActiveStopsCannotProveResidualCoverageInEitherOrder() {
+        var orders = JSON.createArrayNode();
+        var stop = orders.addObject().put("symbol", "SPY").put("side", "sell").put("type", "stop")
+            .put("status", "new").put("qty", "2").put("stop_price", "90").put("id", "s1");
+        orders.add(stop.deepCopy().put("type", "limit").put("id", "tp"));
+        assertTrue(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
+        orders.add(stop.deepCopy().put("id", "s2").put("qty", "1"));
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(orders, "SPY", 2));
+        assertFalse(PositionProtectionAuditor.hasMatchingStopMarket(orders, "SPY", 2, 90));
+        assertFalse(PositionProtectionAuditor.hasSufficientBrokerStop(
+            JSON.createArrayNode().add(orders.get(2)).add(stop), "SPY", 2));
     }
 }

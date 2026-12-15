@@ -28,7 +28,11 @@ alone is not a successful deployment.
    it is still releasing the current main SHA and reads the existing Fly app.
 5. The initial release containment gate requires exactly one started Machine,
    a persistent /data mount, healthy bot/SQLite/Alpaca reads, and a flat account
-   with no open orders after entry cycles have drained. It never liquidates positions to satisfy this gate.
+   with no open orders. The gate also requires empty SQLite entry and exit
+   intent journals. It checks both before maintenance and again after the
+   entry-cycle drain. Immediately before changing the Machine, it checks the
+   release SHA, Machine and volume, entry pause, maintenance owner, broker exposure, intent journals
+   and Alpaca Clock again. It never liquidates positions to satisfy this gate.
 6. A consistent SQLite backup is saved on the existing persistent volume with
    private file permissions, verified, then the exact CI image is pushed to
    Fly's registry and deployed by digest. No spare Machine is requested.
@@ -85,8 +89,13 @@ marker and reconcile broker positions, orders and durable intents.
 
 For a software rollback, revert the authorized release on main through the
 guarded workflow after confirming the previous application can safely read the
-current schema and all outstanding intents. Re-run the flat preflight, backup
-and post-deployment verification. If outstanding broker mutations or a schema
+current schema and trade accounting. A rollback to a binary that predates
+partial-fill checkpoints can open the newer schema but discard a durable
+intent with an observed partial fill. Keep maintenance active and preserve the
+live database if either intent journal is nonempty or unavailable. Reconcile
+broker fills and remaining positions before retrying. Use the intent-aware
+release checks even if reverting the release would also revert those checks.
+Re-run the flat preflight, backup and post-deployment verification. If outstanding broker mutations or a schema
 incompatibility prevent that path, retain maintenance and reconcile privately.
 Restoring an older database can lose fills or pending intents recorded since
 the backup and requires separate recovery authorization.

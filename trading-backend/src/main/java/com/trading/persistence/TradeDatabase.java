@@ -37,17 +37,80 @@ public class TradeDatabase implements AutoCloseable {
         this(resolveDbPath());
     }
     
+    // A dedicated SQLite reservation excludes other processes without locking trades.db.
+    // No checkpoint data is stored in the lock file. SQLite releases it on process death.
+    private final String riskLockUrl;
+    private Connection riskReservation;
+    private final java.util.Map<String,String> riskOwners = new java.util.HashMap<>();
+
+    public boolean reserveRiskWriter(String account, String writer) {
+        long stamp = lock.writeLock();
+        try {
+            if (connection.isClosed()) throw new IllegalStateException("Closed risk store");
+            if (riskReservation == null) {
+                Connection candidate = DriverManager.getConnection(riskLockUrl);
+                try {
+                    try (var stmt = candidate.createStatement()) {
+                        stmt.execute("PRAGMA busy_timeout=0");
+                        stmt.execute("BEGIN IMMEDIATE");
+                    }
+                    riskReservation = candidate;
+                } catch (SQLException failure) {
+                    candidate.close();
+                    if (failure.getErrorCode() == 5) return false; // SQLITE_BUSY
+                    throw failure;
+                }
+            }
+            return writer.equals(riskOwners.computeIfAbsent(account, ignored -> writer));
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Risk ownership unavailable", failure);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    private static String reservationUrl(Connection db, String requestedPath) throws SQLException {
+        if (":memory:".equals(requestedPath)) return "jdbc:sqlite::memory:";
+        // Use SQLite's opened file, not the caller's alias or a possibly retargeted symlink.
+        try (var stmt = db.createStatement(); var rows = stmt.executeQuery("PRAGMA database_list")) {
+            while (rows.next()) {
+                if (!"main".equals(rows.getString("name"))) continue;
+                String file = rows.getString("file");
+                if (file == null || file.isBlank()) break;
+                var path = java.nio.file.Path.of(file).toRealPath();
+                // Hard links do not share a canonical path or a SQLite journal name.
+                if (!Integer.valueOf(1).equals(java.nio.file.Files.getAttribute(path, "unix:nlink"))) {
+                    throw new SQLException("Unsafe risk store with multiple links");
+                }
+                return "jdbc:sqlite:" + path + ".risk-lock";
+            }
+        } catch (java.io.IOException e) {
+            throw new SQLException("Cannot resolve risk store", e);
+        }
+        throw new SQLException("Missing main database path");
+    }
+
     public TradeDatabase(String dbPath) {
         String dbUrl = "jdbc:sqlite:" + dbPath;
         try {
             connection = DriverManager.getConnection(dbUrl);
-            createTables();
+            try {
+                riskLockUrl = reservationUrl(connection, dbPath);
+                createTables();
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
             logger.info("Trade database initialized: {} with StampedLock concurrency", dbPath);
         } catch (SQLException e) {
             throw new RuntimeException("Failed to initialize database", e);
         }
     }
-    
+
     /** Store a newly observed trip and return this account's first committed trip for the session. */
     public java.util.Optional<TripReason> syncSessionTrip(String broker, String accountId,
             java.time.LocalDate date, TripReason current) {
@@ -65,11 +128,47 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public record OwnedCheckpoint(SessionRiskCheckpoint state, String writer) {}
+
+    public boolean claimRiskCheckpoint(String account, java.time.LocalDate day, OwnedCheckpoint prior,
+                                       String writer, double low) {
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE session_risk_checkpoints SET writer=?, low=min(low,?)
+                WHERE broker='alpaca' AND account=? AND day=? AND writer=? AND baseline=? AND low=? AND losses=?
+                """)) {
+            stmt.setString(1, writer);
+            stmt.setDouble(2, low);
+            stmt.setString(3, account);
+            stmt.setString(4, day.toString());
+            stmt.setString(5, prior.writer());
+            stmt.setDouble(6, prior.state().baseline());
+            stmt.setDouble(7, prior.state().low());
+            stmt.setInt(8, prior.state().losses());
+            if (stmt.executeUpdate() == 1) return true;
+            // A stale snapshot cannot be retried. Preserve unrelated accounts on this connection.
+            if (riskOwners.remove(account, writer) && riskOwners.isEmpty() && riskReservation != null) {
+                riskReservation.close();
+                riskReservation = null;
+            }
+            return false;
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot claim session checkpoint", failure);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public java.util.Optional<SessionRiskCheckpoint> loadRiskCheckpoint(String broker, String account,
+            java.time.LocalDate date) {
+        return loadOwnedCheckpoint(broker, account, date).map(OwnedCheckpoint::state);
+    }
+
+    public java.util.Optional<OwnedCheckpoint> loadOwnedCheckpoint(String broker, String account,
             java.time.LocalDate date) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
-                SELECT baseline, low, losses FROM session_risk_checkpoints
+                SELECT baseline, low, losses, writer FROM session_risk_checkpoints
                 WHERE broker = ? AND account = ? AND day = ?
                 """)) {
             stmt.setString(1, broker);
@@ -77,7 +176,7 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(3, date.toString());
             try (var rows = stmt.executeQuery()) {
                 if (!rows.next()) return java.util.Optional.empty();
-                return java.util.Optional.of(new SessionRiskCheckpoint(rows.getDouble(1), rows.getDouble(2), rows.getInt(3)));
+                return java.util.Optional.of(new OwnedCheckpoint(new SessionRiskCheckpoint(rows.getDouble(1), rows.getDouble(2), rows.getInt(3)), rows.getString(4)));
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot read session risk checkpoint", e);
@@ -297,6 +396,16 @@ public class TradeDatabase implements AutoCloseable {
             "Persist broker entry identity on the actual lot");
         runMigration("ALTER TABLE broker_exit_intents ADD COLUMN trade_id INTEGER",
             "Bind durable exits to the open lot at claim time");
+        runMigration("ALTER TABLE broker_exit_intents ADD COLUMN observed_fill_qty REAL NOT NULL DEFAULT 0",
+            "Track cumulative partial SELL volume");
+        runMigration("ALTER TABLE broker_exit_intents ADD COLUMN observed_fill_avg_price REAL",
+            "Track the broker average for cumulative partial SELL volume");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_id TEXT",
+            "Bind an observed partial take-profit to its broker order");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_qty REAL NOT NULL DEFAULT 0",
+            "Persist the cumulative observed take-profit quantity");
+        runMigration("ALTER TABLE trades ADD COLUMN observed_take_profit_avg_price REAL",
+            "Persist the cumulative observed take-profit average price");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_qty REAL",
             "P0: persist intended entry quantity");
         runMigration("ALTER TABLE broker_entry_intents ADD COLUMN intended_stop REAL",
@@ -1363,6 +1472,7 @@ public class TradeDatabase implements AutoCloseable {
         try {
             if (connection != null && !connection.isClosed()) {
                 connection.close();
+                if (riskReservation != null) riskReservation.close();
                 logger.info("Database connection closed");
             }
         } catch (SQLException e) {
@@ -1696,13 +1806,20 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public record ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
-                                    double alreadySold, String entryClientId, String exitClientId) {}
+                                    double alreadySold, String entryClientId, String exitClientId,
+                                    String observedTargetId, double observedTargetQty, double observedTargetPrice) {
+        public ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
+                                 double alreadySold, String entryClientId, String exitClientId) {
+            this(id, symbol, entryTime, price, quantity, alreadySold, entryClientId, exitClientId, null, 0, 0);
+        }
+    }
 
     public java.util.List<ReconciliationLot> openReconciliationLots(String broker) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
                 SELECT t.id,t.symbol,t.entry_time,t.entry_price,t.quantity,coalesce(t.partial_qty_sold,0),
-                       t.entry_client_order_id,x.client_order_id FROM trades t
+                       t.entry_client_order_id,x.client_order_id,t.observed_take_profit_id,
+                       t.observed_take_profit_qty,t.observed_take_profit_avg_price FROM trades t
                 LEFT JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
                 WHERE t.broker=? AND t.status='OPEN'
                 """)) {
@@ -1711,7 +1828,8 @@ public class TradeDatabase implements AutoCloseable {
             try (var rows = stmt.executeQuery()) {
                 while (rows.next()) result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
                         Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
-                        rows.getDouble(6), rows.getString(7), rows.getString(8)));
+                        rows.getDouble(6), rows.getString(7), rows.getString(8),
+                        rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
             }
             return result;
         } catch (SQLException e) {
@@ -1721,23 +1839,107 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /**
+     * Save broker evidence without changing the lot's booked P&amp;L. Final bracket
+     * reconciliation prices the whole lot from the two terminal broker legs.
+     */
+    public boolean checkpointPartialTakeProfit(String broker, ReconciliationLot lot, String orderId,
+                                               double quantity, double averagePrice) {
+        if (lot.entryClientId() == null || orderId == null || orderId.isBlank()
+                || !Double.isFinite(quantity) || quantity <= 0 || quantity >= lot.quantity()
+                || !Double.isFinite(averagePrice) || averagePrice <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE trades SET observed_take_profit_id=?, observed_take_profit_qty=?,
+                    observed_take_profit_avg_price=?
+                WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
+                  AND quantity=? AND COALESCE(partial_qty_sold,0)=0
+                  AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
+                  AND observed_take_profit_qty=? AND observed_take_profit_avg_price IS ?
+                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
+                """)) {
+            stmt.setString(1, orderId);
+            stmt.setDouble(2, quantity);
+            stmt.setDouble(3, averagePrice);
+            stmt.setLong(4, lot.id());
+            stmt.setString(5, broker);
+            stmt.setString(6, lot.symbol());
+            stmt.setString(7, lot.entryClientId());
+            stmt.setDouble(8, lot.quantity());
+            stmt.setString(9, orderId);
+            // Compare decimal proceeds, then atomically require the same checkpoint.
+            // A caller may still hold a lot snapshot from before the previous fill.
+            try (var read = connection.prepareStatement(
+                    "SELECT observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
+                read.setLong(1, lot.id());
+                try (var row = read.executeQuery()) {
+                    if (!row.next()) return false;
+                    double previous = row.getDouble(1);
+                    if (row.wasNull() || !Double.isFinite(previous) || previous < 0 || previous > quantity) return false;
+                    double price = row.getDouble(2);
+                    boolean missing = row.wasNull();
+                    if (previous > 0) {
+                        if (missing || !Double.isFinite(price) || price <= 0) return false;
+                        var before = java.math.BigDecimal.valueOf(previous).multiply(java.math.BigDecimal.valueOf(price));
+                        var after = java.math.BigDecimal.valueOf(quantity).multiply(java.math.BigDecimal.valueOf(averagePrice));
+                        if (after.compareTo(before) != Double.compare(quantity, previous)) return false;
+                    }
+                    stmt.setDouble(10, previous);
+                    if (missing) stmt.setNull(11, java.sql.Types.REAL);
+                    else stmt.setDouble(11, price);
+                }
+            }
+            stmt.setString(12, lot.symbol());
+            stmt.setString(13, broker);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot checkpoint broker take-profit evidence", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt, double fillPrice) {
+        return closeReconciledLot(broker, lot, filledAt, fillPrice, null);
+    }
+
+    public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt,
+            double fillPrice, String legacyEntryId) {
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
-                    status='CLOSED', exit_reason='reconciliation'
+                    status='CLOSED', exit_reason='reconciliation', entry_client_order_id=COALESCE(entry_client_order_id, ?)
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
+                  AND observed_take_profit_id IS ? AND observed_take_profit_qty=?
+                  AND COALESCE(observed_take_profit_avg_price,0)=?
                   AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
+                  AND (? IS NULL OR (entry_client_order_id IS NULL AND entry_time=? AND entry_price=?
+                      AND EXISTS (SELECT 1 FROM broker_entry_intents e
+                                  WHERE e.broker=trades.broker AND e.symbol=trades.symbol
+                                    AND e.client_order_id=? AND e.state='ACKNOWLEDGED' AND e.intended_qty=trades.quantity)
+                      AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.entry_client_order_id=?)
+                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
+                                      WHERE x.broker=trades.broker AND x.symbol=trades.symbol)))
                 """)) {
             stmt.setString(1, filledAt.toString());
             stmt.setDouble(2, fillPrice);
             stmt.setDouble(3, fillPrice);
-            stmt.setLong(4, lot.id());
-            stmt.setString(5, broker);
-            stmt.setString(6, lot.symbol());
-            stmt.setDouble(7, lot.quantity());
-            stmt.setString(8, lot.symbol());
-            stmt.setString(9, broker);
+            stmt.setString(4, legacyEntryId);
+            stmt.setLong(5, lot.id());
+            stmt.setString(6, broker);
+            stmt.setString(7, lot.symbol());
+            stmt.setDouble(8, lot.quantity());
+            stmt.setString(9, lot.observedTargetId());
+            stmt.setDouble(10, lot.observedTargetQty());
+            stmt.setDouble(11, lot.observedTargetPrice());
+            stmt.setString(12, lot.symbol());
+            stmt.setString(13, broker);
+            stmt.setString(14, legacyEntryId);
+            stmt.setString(15, lot.entryTime().toString());
+            stmt.setDouble(16, lot.price());
+            stmt.setString(17, legacyEntryId);
+            stmt.setString(18, legacyEntryId);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot close reconciled lot", e);
@@ -1748,6 +1950,10 @@ public class TradeDatabase implements AutoCloseable {
 
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
 
+    /**
+     * Claim an exit only when the direct-close path can account for the whole lot.
+     * A broker-native partial exit must be reconciled before submitting a direct residual SELL.
+     */
     public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
@@ -1756,6 +1962,10 @@ public class TradeDatabase implements AutoCloseable {
                     WHERE broker=? AND symbol=? AND status='OPEN')
             WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
                               WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
+              AND NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
+                    HAVING COUNT(*)=0
+                        OR SUM(CASE WHEN t.observed_take_profit_qty>0 THEN 1 ELSE 0 END)>0
+                        OR ABS(SUM(t.quantity-COALESCE(t.partial_qty_sold,0))-?)>0.0000001)
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
@@ -1765,6 +1975,9 @@ public class TradeDatabase implements AutoCloseable {
             ps.setString(6, symbol);
             ps.setString(7, broker);
             ps.setString(8, symbol);
+            ps.setString(9, broker);
+            ps.setString(10, symbol);
+            ps.setDouble(11, quantity);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist SELL intent, refusing broker order", e);
@@ -1791,6 +2004,37 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    public void checkpointPartialSell(String broker, String symbol, String id, double quantity, double averagePrice) {
+        if (!Double.isFinite(quantity) || quantity <= 0) {
+            throw new IllegalArgumentException("Invalid cumulative partial SELL quantity");
+        }
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE broker_exit_intents
+                   SET observed_fill_qty=?, observed_fill_avg_price=?
+                 WHERE broker=? AND symbol=? AND client_order_id=? AND state<>'CONSUMED'
+                   AND (observed_fill_qty<? OR
+                        (observed_fill_qty=? AND observed_fill_avg_price IS NULL AND ? IS NOT NULL))
+                   AND quantity>?
+                """)) {
+            stmt.setDouble(1, quantity);
+            Double price = Double.isFinite(averagePrice) && averagePrice > 0 ? averagePrice : null;
+            stmt.setObject(2, price, Types.REAL);
+            stmt.setString(3, broker);
+            stmt.setString(4, symbol);
+            stmt.setString(5, id);
+            stmt.setDouble(6, quantity);
+            stmt.setDouble(7, quantity);
+            stmt.setObject(8, price, Types.REAL);
+            stmt.setDouble(9, quantity);
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot persist cumulative partial SELL execution", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     /**
      * Mark a confirmed SELL fill as consumed exactly once. A second caller must
      * never reuse that same broker execution as its own successful SELL.
@@ -1814,14 +2058,24 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public void releaseBrokerExitIntent(String broker, String symbol, String id) {
+        releaseBrokerExitIntent(broker, symbol, id, false);
+    }
+
+    public void releaseUnfilledBrokerExitIntent(String broker, String symbol, String id) {
+        releaseBrokerExitIntent(broker, symbol, id, true);
+    }
+
+    private void releaseBrokerExitIntent(String broker, String symbol, String id, boolean requireUnfilled) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
             DELETE FROM broker_exit_intents WHERE broker=? AND symbol=? AND client_order_id=?
+              AND (?=0 OR (observed_fill_qty=0 AND state<>'CONSUMED'))
             """)) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
-            if (ps.executeUpdate() != 1) throw new IllegalStateException("SELL intent missing");
+            ps.setBoolean(4, requireUnfilled);
+            if (ps.executeUpdate() != 1) throw new IllegalStateException("SELL intent missing or contains execution evidence");
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot release durable SELL intent", e);
         } finally {

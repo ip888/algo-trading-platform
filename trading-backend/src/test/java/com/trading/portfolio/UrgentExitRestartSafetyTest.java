@@ -75,6 +75,10 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         String path = directory.resolve("unprotected.db").toString();
         for (int process = 0; process < 2; process++) {
             try (var db = new TradeDatabase(path)) {
+                if (process == 0) {
+                    db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
+                            100, 2, 99, 102);
+                }
                 var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
                 client.enableDurableSellSafety(db, "alpaca");
                 var gate = new RiskGate();

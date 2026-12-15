@@ -195,26 +195,32 @@ public final class PositionProtectionAuditor {
 
     private static boolean hasCoveringOrder(com.fasterxml.jackson.databind.JsonNode orders,
                                             String symbol, double positionQty, boolean stop, double minimumStopPrice, boolean exactStopMarket) {
-        if (orders == null || !orders.isArray() || !Double.isFinite(positionQty) || positionQty <= 0) return false;
+        if (orders == null || !orders.isArray() || symbol == null || symbol.isBlank()
+                || !Double.isFinite(positionQty) || positionQty <= 0) return false;
+        boolean covered = false;
         for (var order : orders) {
             if (!symbol.equalsIgnoreCase(order.path("symbol").asText("")) ||
                 !"sell".equalsIgnoreCase(order.path("side").asText(""))) continue;
             String status = order.path("status").asText("");
-            // HELD bracket legs are not active protection until the parent
-            // order fills. ACCEPTED may not yet be a working stop either.
+            // HELD bracket legs and ACCEPTED orders do not prove working protection.
             if (!("new".equals(status) || "partially_filled".equals(status))) continue;
             String type = order.path("type").asText("");
-            if (exactStopMarket && (!"stop".equals(type) || !order.path("id").isTextual()
-                    || order.path("id").textValue().isBlank())) continue;
             boolean correctType = stop
                 ? ("stop".equals(type) || "stop_limit".equals(type) || "trailing_stop".equals(type))
                 : "limit".equals(type);
             if (!correctType) continue;
-            if (minimumStopPrice > 0) {
-                var stopValue = order.path("stop_price");
-                if (!stopValue.isTextual() && !stopValue.isNumber()) continue;
-                double price = stopValue.asDouble(Double.NaN);
-                if ("trailing_stop".equals(type) || !Double.isFinite(price) || price < minimumStopPrice) continue;
+            if (stop) {
+                // A second working stop can oversell the residual position. Do not
+                // return early on the first match or sum unrelated sell orders.
+                if (covered || !order.path("id").isTextual() || order.path("id").textValue().isBlank()
+                        || (exactStopMarket && !"stop".equals(type))
+                        || (minimumStopPrice > 0 && "trailing_stop".equals(type))) return false;
+                try {
+                    BigDecimal price = new BigDecimal(order.path("stop_price").asText(""));
+                    if (price.signum() <= 0 || price.compareTo(BigDecimal.valueOf(minimumStopPrice)) < 0) return false;
+                } catch (NumberFormatException invalidPrice) {
+                    return false;
+                }
             }
             try {
                 BigDecimal qty = new BigDecimal(order.path("qty").asText(""));
@@ -223,14 +229,20 @@ public final class PositionProtectionAuditor {
                 String fill = !partial && !order.has("filled_qty") ? "0" : order.path("filled_qty").asText("");
                 BigDecimal filled = new BigDecimal(fill);
                 if (qty.signum() <= 0 || filled.signum() < 0 || (partial && filled.signum() == 0)
-                        || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) continue;
+                        || (!partial && filled.signum() > 0) || filled.compareTo(qty) >= 0) {
+                    if (stop) return false;
+                    continue;
+                }
                 int coverage = qty.subtract(filled).compareTo(BigDecimal.valueOf(positionQty));
-                if (coverage == 0) return true;
+                if (!stop && coverage == 0) return true;
+                if (stop && coverage != 0) return false;
+                covered = stop;
             } catch (NumberFormatException e) {
                 // Unknown quantity cannot prove protection.
+                if (stop) return false;
             }
         }
-        return false;
+        return covered;
     }
 
     /**

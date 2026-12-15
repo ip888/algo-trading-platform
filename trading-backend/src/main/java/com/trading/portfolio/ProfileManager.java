@@ -1010,9 +1010,25 @@ public class ProfileManager implements Runnable {
         }
     }
     
+    private static org.slf4j.MDC.MDCCloseable openDecisionTrace() {
+        return org.slf4j.MDC.putCloseable("decision", java.util.UUID.randomUUID().toString());
+    }
+
     private void tradeSymbol(String symbol, List<String> targetSymbols,
                             double equity, double buyingPower, MarketRegime regime, double currentVix, String profilePrefix) throws Exception {
 
+        try (var trace = openDecisionTrace()) {
+            try {
+                evaluateSymbol(symbol, targetSymbols, equity, buyingPower, regime, currentVix, profilePrefix);
+            } catch (Exception failure) {
+                logger.warn("{} {} decision interrupted by {}", profilePrefix, symbol, failure.getClass().getSimpleName());
+                throw failure;
+            }
+        }
+    }
+
+    private void evaluateSymbol(String symbol, List<String> targetSymbols, double equity, double buyingPower,
+                                MarketRegime regime, double currentVix, String profilePrefix) throws Exception {
         // ========== SYMBOL BLACKLIST ==========
         // Hard block for IPOs, secondary offerings, or symbols with broker-imposed restrictions
         // (e.g. fractional trading disabled, no margin, no price history). Set SYMBOL_BLACKOUT=X,Y in config.
@@ -1035,6 +1051,10 @@ public class ProfileManager implements Runnable {
         // Get current price
         var bar = client.getLatestBar(symbol);
         observeLatestBar(bar);
+        if (bar.isEmpty()) {
+            logger.warn("{} {} evaluation skipped: missing latest bar", profilePrefix, symbol);
+            return;
+        }
         var currentPrice = bar.get().close();
         
         // Get position quantity
@@ -1116,12 +1136,15 @@ public class ProfileManager implements Runnable {
         evaluatedSymbols++;
         if (signal instanceof TradingSignal.Hold) holdDecisions++;
         
+        logger.info("{} {} strategy_decision={} reason={} bar_time={}", profilePrefix, symbol,
+            signal.toAction(), signal.reason(), bar.get().timestamp());
+
         // Handle signal
         if (signal instanceof TradingSignal.ScalpBuy scalpBuy && qty == 0) {
             // Scalp entry: tight SL/TP carried in the signal itself.
             // Bypasses add-to-position logic — scalps are flat-in / flat-out only.
             if (database.hasOpenTrade(symbol, brokerName)) {
-                logger.debug("{} {} skipping SCALP BUY — open DB record exists", profilePrefix, symbol);
+                logger.info("{} {} skipping SCALP BUY — open DB record exists", profilePrefix, symbol);
             } else {
                 // Reset static counter if day has rolled over
                 java.time.LocalDate today = java.time.LocalDate.now();
@@ -1141,7 +1164,7 @@ public class ProfileManager implements Runnable {
             // Only buy if symbol is target for current regime
             boolean isTarget = targetSymbols.contains(symbol);
             if (!isTarget && qty == 0) {
-                logger.debug("{} Skipping BUY for {} (not target for current VIX)",
+                logger.info("{} Skipping BUY for {} (not target for current VIX)",
                     profilePrefix, symbol);
                 return;
             }
@@ -1154,7 +1177,7 @@ public class ProfileManager implements Runnable {
                 // This prevents duplicate entries after a restart when the in-memory portfolio
                 // is empty but broker positions aren't yet filled (e.g., Tradier sandbox pending orders).
                 if (database.hasOpenTrade(symbol, brokerName)) {
-                    logger.debug("{} {} skipping BUY — open DB record exists (pending/filled position)",
+                    logger.info("{} {} skipping BUY — open DB record exists (pending/filled position)",
                         profilePrefix, symbol);
                     return;
                 }
@@ -1182,7 +1205,7 @@ public class ProfileManager implements Runnable {
                     handleBuy(symbol, currentPrice, equity, buyingPower, currentVix, regime, profilePrefix);
                 }
             } else {
-                logger.debug("{} Skipping BUY for {} (already have position, low buying power: ${})",
+                logger.info("{} Skipping BUY for {} (already have position, low buying power: ${})",
                     profilePrefix, symbol, String.format("%.2f", buyingPower));
             }
         } else if (signal instanceof TradingSignal.Sell sell) {
@@ -1283,7 +1306,7 @@ public class ProfileManager implements Runnable {
         for (String symbol : config.getScalpSymbols()) {
             if (alreadyProcessed.contains(symbol)) continue; // already scanned this cycle
             if (portfolio.getActivePositionCount() >= maxPositions) break; // at capacity
-            try {
+            try (var trace = openDecisionTrace()) {
                 var bar = client.getLatestBar(symbol);
                 observeLatestBar(bar);
                 if (bar.isEmpty()) continue;
@@ -1294,8 +1317,13 @@ public class ProfileManager implements Runnable {
                 var signal = strategyManager.evaluateScalpOnly(symbol, price, qty);
                 evaluatedSymbols++;
                 if (signal instanceof TradingSignal.Hold) holdDecisions++;
+                logger.info("{} {} scalp_decision={} reason={} bar_time={}", profilePrefix, symbol,
+                    signal.toAction(), signal.reason(), bar.get().timestamp());
                 if (!(signal instanceof TradingSignal.ScalpBuy scalpBuy)) continue;
-                if (database.hasOpenTrade(symbol, brokerName)) continue;
+                if (database.hasOpenTrade(symbol, brokerName)) {
+                    logger.info("{} {} skipping SCALP BUY — open DB record exists", profilePrefix, symbol);
+                    continue;
+                }
 
                 java.time.LocalDate today = java.time.LocalDate.now();
                 if (!today.equals(riskGate.scalpCountDate())) {
@@ -1364,7 +1392,10 @@ public class ProfileManager implements Runnable {
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
         // A cycle may have passed the outer guard before an operator paused it.
-        if (com.trading.bot.TradingBot.isTradingPaused()) return;
+        if (com.trading.bot.TradingBot.isTradingPaused()) {
+            logger.info("{} {} BUY skipped — trading paused", profilePrefix, symbol);
+            return;
+        }
 
         // ========== DOUBLE-ENTRY RACE GUARD (cross-profile safe) ==========
         // putIfAbsent is atomic: whichever profile wins the CAS owns the entry, the other returns.
@@ -1374,7 +1405,7 @@ public class ProfileManager implements Runnable {
         String pendingBuyKey = brokerName + ":" + symbol;
         Long existingClaim = riskGate.pendingBuySymbols().putIfAbsent(pendingBuyKey, System.currentTimeMillis());
         if (existingClaim != null) {
-            logger.debug("{} {} BUY skipped — buy already in flight or claimed by sibling profile ({}s ago)",
+            logger.info("{} {} BUY skipped — buy already in flight or claimed by sibling profile ({}s ago)",
                 profilePrefix, symbol,
                 (System.currentTimeMillis() - existingClaim) / 1000);
             return;
@@ -1391,7 +1422,7 @@ public class ProfileManager implements Runnable {
         var entryResult = entryEvaluator.evaluate(symbol, currentPrice, equity, currentVix, regime,
             scalpOverrides, profilePrefix);
         if (entryResult instanceof EntryEvaluator.Blocked blocked) {
-            logger.debug("{} {}: entry blocked by EntryEvaluator: {}", profilePrefix, symbol, blocked.reason());
+            logger.info("{} {}: entry blocked by EntryEvaluator: {}", profilePrefix, symbol, blocked.reason());
             return;
         }
 
@@ -1403,7 +1434,7 @@ public class ProfileManager implements Runnable {
         var sizing = positionSizer.evaluate(symbol, currentPrice, equity, buyingPower, currentVix,
             regime, scalpOverrides, profilePrefix);
         if (sizing instanceof PositionSizer.Halt halt) {
-            logger.debug("{} {}: entry halted by PositionSizer: {}", profilePrefix, symbol, halt.reason());
+            logger.info("{} {}: entry halted by PositionSizer: {}", profilePrefix, symbol, halt.reason());
             return;
         }
         var sized = (PositionSizer.Sized) sizing;
@@ -1442,7 +1473,7 @@ public class ProfileManager implements Runnable {
             java.time.Instant.now()
         );
 
-        logger.info("{} {}: Position tracked: Entry=${}, StopLoss=${}, TakeProfit={}",
+        logger.info("{} {}: BUY sized: ReferencePrice=${}, StopLoss=${}, TakeProfit={}",
             profilePrefix, symbol, currentPrice, stopLoss, takeProfit);
         
         // Used only after exact broker fill confirmation.
@@ -1497,6 +1528,7 @@ public class ProfileManager implements Runnable {
                 return;
             }
             submittedClientOrderId = clientOrderId;
+            logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
 
@@ -1541,8 +1573,9 @@ public class ProfileManager implements Runnable {
                     "WARN"
                 );
             } else {
-                // Full bracket protection applied
-                logger.info("{} {}: ✅ Bracket order with full SL/TP protection", profilePrefix, symbol);
+                // Alpaca activates bracket legs after the entry fills. Verify the fill separately.
+                logger.info("{} {}: broker acknowledged bracket; fill and active legs require verification",
+                    profilePrefix, symbol);
 
                 TradingWebSocketHandler.broadcastActivity(
                     String.format("[%s] BUY ORDER ACCEPTED (fill pending verification): %s %.3f shares @ $%.2f (Bracket submitted)",
@@ -1559,7 +1592,8 @@ public class ProfileManager implements Runnable {
             try {
                 var order = client.getOrderByClientOrderId(submittedClientOrderId);
                 if (order == null || !"filled".equals(order.path("status").asText(""))) {
-                    logger.warn("{} {}: tracked BUY not fully filled; delaying internal recording", profilePrefix, symbol);
+                    logger.warn("{} {}: BUY broker_status={} awaiting reconciliation", profilePrefix, symbol,
+                        order == null ? "unknown" : order.path("status").asText("unknown"));
                     return;
                 }
                 double orderFilledQty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
@@ -1699,30 +1733,60 @@ public class ProfileManager implements Runnable {
             boolean durable = client.hasDurableSellSafety();
             if (durable) {
                 var lots = database.openReconciliationLots(brokerName);
+                var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
-                    if (brokerSymbols.contains(lot.symbol())) continue;
+                    if (brokerSymbols.contains(lot.symbol())) {
+                        var held = brokerPositions.stream()
+                            .filter(position -> lot.symbol().equals(position.symbol())).toList();
+                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
+                            unresolved.add(lot.symbol());
+                        } else if (lot.entryClientId() != null && lot.exitClientId() == null && lot.alreadySold() == 0
+                                && held.getFirst().quantity() < lot.quantity()) {
+                            var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
+                            if (partial.isEmpty() || !database.checkpointPartialTakeProfit(brokerName, lot,
+                                    partial.get().orderId(), partial.get().quantity(), partial.get().averagePrice())
+                                    || !partial.get().stopConfirmed()) {
+                                unresolved.add(lot.symbol());
+                            }
+                        }
+                        continue;
+                    }
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var amendment = database.getExitAmendment(lot.id());
-                    var fill = amendment == null ? FlatExitReconciliation.linkedFill(client, lot, Instant.now())
-                            : FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
-                                    amendment.stopId(), amendment.clientId(), amendment.replacementId());
+                    var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
+                            ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
+                    // Only genuinely unlinked, broker-flat lots may use history. Rejected
+                    // bracket/amendment evidence must never downgrade to quantity matching.
+                    if (amendment == null && legacyIntent == null && lot.entryClientId() == null
+                            && lot.exitClientId() == null && lot.alreadySold() == 0 && lot.observedTargetId() == null
+                            && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
+                        legacyHistoryCandidates.add(lot.id());
+                    }
+                    var fill = amendment != null
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
+                                    amendment.stopId(), amendment.clientId(), amendment.replacementId())
+                            : legacyIntent != null
+                                ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
+                                : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
-                    if (!database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())) continue;
+                    boolean closed = legacyIntent == null
+                            ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
+                            : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
+                                    legacyIntent.clientOrderId());
+                    if (!closed) continue;
                     unresolved.remove(lot.symbol());
                     double pnl = (execution.price() - lot.price()) * lot.quantity();
                     exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");
                 }
 
-                // A lot with no entry_client_order_id predates that column being persisted
-                // (one-time migration gap) and can never be resolved by the clientId-based
-                // path above, no matter how many cycles run. Every trade recorded since has
-                // this id, so this fallback only ever reaches genuinely legacy rows — it does
-                // not relax verification for any current or future trade.
+                // Recheck the journals immediately before using the migration fallback.
                 for (var lot : lots) {
-                    if (lot.entryClientId() != null || lot.alreadySold() != 0 || !unresolved.contains(lot.symbol())) continue;
+                    if (!legacyHistoryCandidates.contains(lot.id()) || !unresolved.contains(lot.symbol())
+                            || database.getBrokerEntryIntent(brokerName, lot.symbol()) != null
+                            || database.getBrokerExitIntent(brokerName, lot.symbol()) != null) continue;
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var history = client.getOrderHistory(lot.symbol(), 50);

@@ -95,3 +95,21 @@ Portfolio-history documentation distinguishes intraday reporting, daily reset
 and cash-flow inclusion. Stock-data documentation identifies feeds/pagination.
 Order documentation states that bracket children activate after full parent
 fill and may also appear independently of their nested representation.
+
+The encrypted observation includes the timestamp and age of the last completed
+`ALPACA` profile cycle persisted in SQLite. Missing or future-dated observations
+carry an explicit status. The order sample includes orders submitted during
+regular hours and requests all Alpaca order statuses. A response at the
+500-order limit is marked truncated. The order history covers submitted orders
+reported by Alpaca, so request failures that produced no order object still
+require the bot logs for diagnosis.
+
+The position check compares broker-reported quantities with the unsold shares across
+open SQLite lots. A difference may occur during an in-flight fill or reconciliation.
+The two reads have independent timestamps. Investigate persistent differences
+using the order history and durable intents before interpreting them as a defect.
+
+The observer looks up up to 20 retained entry and exit intents by their exact
+Alpaca client order IDs. Identity mismatches, lookup failures and truncated
+coverage are explicit. It reports order status and the observed filled quantity
+privately and leaves intent resolution to the trading reconciliation logic.

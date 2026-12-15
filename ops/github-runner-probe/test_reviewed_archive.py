@@ -22,10 +22,10 @@ class ReviewedArchiveTest(unittest.TestCase):
             CREATE TABLE trades(id,broker,symbol,entry_client_order_id,entry_time,status);
             CREATE TABLE broker_entry_intents(broker,symbol,client_order_id,created_at);
             CREATE TABLE broker_exit_intents(broker,symbol,client_order_id,created_at);
-            INSERT INTO trades VALUES(1,'b','A','a','2026-01-01','CLOSED'),
-                                     (2,'b','B',NULL,'2026-01-02','CLOSED');
-            INSERT INTO broker_entry_intents VALUES('b','A','a','2026-01-01'),('b','B','b','2026-01-02');
-            INSERT INTO broker_exit_intents VALUES('b','B','c','2026-01-03');
+            INSERT INTO trades VALUES(1,'alpaca','A','a','2026-01-01','CLOSED'),
+                                     (2,'alpaca','B',NULL,'2026-01-02','CLOSED');
+            INSERT INTO broker_entry_intents VALUES('alpaca','A','a','2026-01-01'),('alpaca','B','b','2026-01-02');
+            INSERT INTO broker_exit_intents VALUES('alpaca','B','c','2026-01-03');
         """)
         self.db.executescript("""
             ALTER TABLE trades ADD COLUMN exit_time;
@@ -67,6 +67,22 @@ class ReviewedArchiveTest(unittest.TestCase):
                     self.db.execute("INSERT INTO trades VALUES(3,'b','X',?,'2025-10-01',?,?,NULL,NULL)",
                                     (client,status,stamp))
                     archive.validate(self.db,self.get)
+
+    def test_unrelated_other_broker_must_match_every_column(self):
+        self.db.executescript("INSERT INTO trades VALUES(3,'tradier','X',NULL,'2025-10-01',"
+                              "'OPEN',NULL,NULL,NULL)")
+        with self.assertRaises(ValueError):
+            archive.validate(self.db,self.get)
+        row = dict(self.db.execute("SELECT * FROM trades WHERE id=3").fetchone())
+        digest = hashlib.sha256(json.dumps([row],sort_keys=True).encode()).hexdigest()
+        with patch.object(archive,"LEGACY_OTHER_BROKER",digest):
+            archive.validate(self.db,self.get)
+            for change in ("symbol='Y'", "broker='alpaca'", "status='UNKNOWN'"):
+                with self.subTest(change=change), self.assertRaises(ValueError), self.db:
+                    self.db.execute("UPDATE trades SET "+change+" WHERE id=3")
+                    archive.validate(self.db,self.get)
+            archive.transfer(self.path,self.backup,self.get,lambda: None)
+            self.assertEqual(row,dict(self.db.execute("SELECT * FROM trades WHERE id=3").fetchone()))
 
     def test_changed_broker(self):
         self.price = "3"

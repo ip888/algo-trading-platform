@@ -128,6 +128,26 @@ def resolve_image_digest(reference, manifest):
     fail('Registry image manifest media type not supported')
 
 
+def archive_source(source, owner, backup_id):
+    if owner is not None and not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", owner):
+        fail("Invalid archive maintenance owner")
+    code = Path(__file__).with_name("reviewed_archive.py").read_text()
+    source = source.replace("expected_maintenance_id = None", f"expected_maintenance_id = {owner!r}")
+    source = source.removesuffix("print(json.dumps(result, sort_keys=True))\n")
+    if "print(json.dumps(result, sort_keys=True))" in source:
+        fail("Unexpected probe format")
+    return source + "\n" + code + f"""
+archive_reviewed(result, get, {owner!r}, {backup_id!r})
+print(json.dumps({{"completed":True,"archive_checked":True}}))
+"""
+
+
+def check_archive(token, machine, source, owner, backup_id):
+    checked = execute(token, machine, archive_source(source, owner, backup_id))
+    if checked.get("archive_checked") is not True:
+        fail("Reviewed archive could not be verified")
+
+
 def prepare():
     sha = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -135,8 +155,19 @@ def prepare():
     token, machines = credentials()
     machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    require_prepare_state(execute(token, machine, source))
+    initial = execute(token, machine, source)
     deployment_id=sha+'-'+secrets.token_hex(8)
+    archive = (initial.get("db_broker_intents_clear") is False
+               and os.environ.get("GITHUB_JOB") == "production-deploy"
+               and os.environ.get("GITHUB_REF") == "refs/heads/main"
+               and os.environ.get("GITHUB_EVENT_NAME") == "push")
+    if archive:
+        require_health(initial, flat=True)
+        if initial.get("alpaca_market_open") is not False:
+            fail("Archive requires a closed regular session")
+        check_archive(token, machine, source, None, deployment_id)
+    else:
+        require_prepare_state(initial)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
     drained=execute(token,machine,maintenance_source('prepare',deployment_id))
@@ -145,6 +176,9 @@ def prepare():
     maintenance_id=drained.get('maintenance_id','')
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
+    if archive:
+        check_archive(token, machine, source, maintenance_id, deployment_id)
+        print(json.dumps({"reviewed_archive_and_restore_verified": True}))
     # Exposure and market status may change while completed cycles drain.
     require_prepare_state(execute(token, machine, source))
     backup_source = '''import json,os,sqlite3,time

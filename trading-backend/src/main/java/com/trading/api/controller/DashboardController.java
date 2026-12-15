@@ -96,6 +96,20 @@ public final class DashboardController {
             ctx.queryParamAsClass("days", Integer.class).getOrDefault(7),
             ctx.queryParamAsClass("limit", Integer.class).getOrDefault(500))));
 
+        app.get("/api/diagnostics/session", ctx -> {
+            ctx.header("Cache-Control", "no-store");
+            var job = com.trading.ops.DailyCloseJob.instance();
+            if (job == null) {
+                ctx.status(503).json(Map.of("status", "UNAVAILABLE"));
+                return;
+            }
+            try {
+                ctx.json(job.intraday(java.time.Instant.now()));
+            } catch (RuntimeException unavailable) {
+                ctx.status(503).json(Map.of("status", "UNAVAILABLE"));
+            }
+        });
+
         app.get("/api/reconciliation/daily", this::getDailyReconciliation);
         app.get("/api/digest/daily", ctx -> {
             var job = com.trading.ops.DailyCloseJob.instance();
@@ -1119,6 +1133,13 @@ public final class DashboardController {
 
                 var item = new java.util.HashMap<String, Object>();
                 item.put("symbol",          symbol);
+                ProfileManager.recentScanPrice(symbol).ifPresent(bar -> {
+                    item.put("price", bar.close());
+                    item.put("observedAt", bar.timestamp().toEpochMilli());
+                    if (bar.open() > 0 && Double.isFinite(bar.open())) {
+                        item.put("changePercent", 100 * (bar.close() / bar.open() - 1));
+                    }
+                });
                 item.put("inPosition",      inPosition);
                 item.put("isTarget",        isTarget);
                 item.put("blocked",         blocked);

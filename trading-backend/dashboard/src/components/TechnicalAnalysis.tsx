@@ -83,7 +83,7 @@ export const TechnicalAnalysis = () => {
     if (t.inPosition)  return { label: 'IN POSITION', color: '#22c55e', detail: 'Currently holding' };
     if (t.inCooldown)  return { label: `COOL ${t.cooldownMinutes}m`, color: '#f97316', detail: `Cooldown — re-entry in ${t.cooldownMinutes}m` };
     if (t.blocked)     return { label: 'BLOCKED', color: '#ef4444', detail: t.blockReason ?? 'Entry blocked' };
-    return { label: 'READY', color: '#38bdf8', detail: 'Entry gate open' };
+    return { label: 'WATCH', color: '#38bdf8', detail: 'No recorded block · not a signal' };
   };
 
   return (

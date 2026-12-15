@@ -87,6 +87,20 @@ public final class DailyCloseJob {
         }
     }
 
+    // Only the background calendar job talks to the broker. Dashboard requests use its cache.
+    public Map<String,Object> intraday(Instant now) {
+        var day = now.atZone(ET).getDayOfWeek();
+        if (day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY) return Map.of("status", "MARKET_CLOSED");
+        Optional<Session> session;
+        synchronized (this) {
+            if (!now.atZone(ET).toLocalDate().equals(cachedDate) || cachedSession == null)
+                return Map.of("status", "CALENDAR_UNKNOWN");
+            session = cachedSession;
+        }
+        if (session.isEmpty()) return Map.of("status", "MARKET_CLOSED");
+        return SessionDiagnostics.read(database, brokerName, session.get().open(), session.get().close(), now);
+    }
+
     /** Poll once a minute; run at most once per trading date, after the close. */
     public void start() {
         Thread.ofVirtual().name("daily-close-job").start(() -> {
@@ -110,8 +124,9 @@ public final class DailyCloseJob {
         DayOfWeek d = nowEt.getDayOfWeek();
         if (d == DayOfWeek.SATURDAY || d == DayOfWeek.SUNDAY) return;
         LocalDate date = nowEt.toLocalDate();
-        if (database.loadBotState("digest_done:" + date) != null) return;
+        // A restart after the digest still needs session hours for read-only diagnostics.
         var session = calendar(date, nowEt.toInstant());
+        if (database.loadBotState("digest_done:" + date) != null) return;
         if (session != null && (session.isEmpty()
                 || nowEt.toInstant().isBefore(session.get().close().plus(Duration.ofMinutes(10))))) return;
         if (session == null && nowEt.toLocalTime().isBefore(RUN_AFTER)) return;
@@ -247,6 +262,16 @@ public final class DailyCloseJob {
             var session = calendar(date, Instant.now());
             var coverage = coverage(date, session);
             digest.put("evaluationCoverage", coverage);
+            if (session != null && session.isPresent()) {
+                try {
+                    var scans = SessionDiagnostics.read(database, brokerName, session.get().open(),
+                        session.get().close(), Instant.now());
+                    digest.put("sessionDiagnostics", scans);
+                    if (trades.isEmpty() && notes.isEmpty() && scans.get("explanation") instanceof String message) notes.add(message);
+                } catch (RuntimeException unavailable) {
+                    digest.put("sessionDiagnostics", Map.of("status", "UNAVAILABLE"));
+                }
+            }
             String status = (String) coverage.get("status");
             if (!List.of("covered", "market_closed", "scheduled_blackout", "no_eligible_window").contains(status)) {
                 alerts.add("Evaluation coverage: " + status + ". " + coverage.get("detail"));

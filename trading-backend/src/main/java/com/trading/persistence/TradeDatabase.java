@@ -263,6 +263,14 @@ public class TradeDatabase implements AutoCloseable {
                 ) WITHOUT ROWID
                 """);
             stmt.execute("""
+                CREATE TABLE IF NOT EXISTS scan_details (
+                    ended_ms INTEGER NOT NULL, broker TEXT NOT NULL, profile TEXT NOT NULL,
+                    buys INTEGER NOT NULL, sells INTEGER NOT NULL, attempts INTEGER NOT NULL,
+                    outcome TEXT NOT NULL, reasons TEXT NOT NULL
+                )
+                """);
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_scan_time ON scan_details(ended_ms)");
+            stmt.execute("""
                 CREATE INDEX IF NOT EXISTS idx_symbol_status
                 ON trades(symbol, status)
                 """);
@@ -2090,10 +2098,50 @@ public class TradeDatabase implements AutoCloseable {
             int failedCycles, int evaluated, int holds, int dataSkips, int staleBars, int symbolErrors,
             Instant lastCompleted) {}
 
+    public record ScanDetail(Instant end, int buys, int sells, int attempts, String outcome, String reasons) {}
+
+    public record SessionSnapshot(java.util.List<EvaluationBucket> buckets, java.util.List<ScanDetail> details) {}
+
+    /** Keep cycle writers out until both parts of the session have been materialized. */
+    public SessionSnapshot sessionSnapshot(String broker, Instant from, Instant until) {
+        long stamp = lock.readLock();
+        try {
+            return new SessionSnapshot(readBucketsLocked(from, until), readScanDetailsLocked(broker, from, until));
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    private java.util.List<ScanDetail> readScanDetailsLocked(String broker, Instant from, Instant until) {
+        try (var q = connection.prepareStatement("""
+                SELECT ended_ms,buys,sells,attempts,outcome,reasons FROM scan_details
+                WHERE ended_ms>=? AND ended_ms<? AND lower(broker)=lower(?) AND lower(profile)=lower(?)
+                ORDER BY ended_ms,rowid
+                """)) {
+            q.setLong(1, from.toEpochMilli());
+            q.setLong(2, until.toEpochMilli());
+            q.setString(3, broker);
+            q.setString(4, broker);
+            var result = new java.util.ArrayList<ScanDetail>();
+            try (var r = q.executeQuery()) {
+                while (r.next()) result.add(new ScanDetail(Instant.ofEpochMilli(r.getLong(1)),
+                    r.getInt(2), r.getInt(3), r.getInt(4), r.getString(5), r.getString(6)));
+            }
+            return result;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read scan details", e);
+        }
+    }
+
     private long lastTelemetryPruneDay = Long.MIN_VALUE;
 
     public void recordEvaluationCycle(String broker, String profile, Instant end, boolean completed,
             int evaluated, int holds, int dataSkips, int staleBars, int symbolErrors) {
+        recordEvaluationCycle(broker, profile, end, completed, evaluated, holds, dataSkips, staleBars, symbolErrors, null);
+    }
+
+    public void recordEvaluationCycle(String broker, String profile, Instant end, boolean completed,
+            int evaluated, int holds, int dataSkips, int staleBars, int symbolErrors, ScanDetail detail) {
         long seconds = end.getEpochSecond();
         long bucket = Math.floorDiv(seconds, 300) * 300;
         long day = Math.floorDiv(seconds, 86400);
@@ -2124,7 +2172,28 @@ public class TradeDatabase implements AutoCloseable {
             if (completed) insert.setLong(11, end.toEpochMilli());
             else insert.setNull(11, Types.BIGINT);
             insert.executeUpdate();
+            // The original buckets remain authoritative. A missing detail row is reported as partial coverage.
+            if (detail != null) {
+                try (var q = connection.prepareStatement("""
+                        INSERT INTO scan_details(ended_ms,broker,profile,buys,sells,attempts,outcome,reasons)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        """)) {
+                    q.setLong(1, end.toEpochMilli());
+                    q.setString(2, broker);
+                    q.setString(3, profile);
+                    q.setInt(4, detail.buys());
+                    q.setInt(5, detail.sells());
+                    q.setInt(6, detail.attempts());
+                    q.setString(7, detail.outcome());
+                    q.setString(8, detail.reasons());
+                    q.executeUpdate();
+                }
+            }
             if (day != lastTelemetryPruneDay) {
+                try (var purge = connection.prepareStatement("DELETE FROM scan_details WHERE ended_ms < ?")) {
+                    purge.setLong(1, (day - 90) * 86400000L);
+                    purge.executeUpdate();
+                }
                 try (var prune = connection.prepareStatement("DELETE FROM evaluation_buckets WHERE bucket_start < ?")) {
                     prune.setLong(1, (day - 90) * 86400);
                     prune.executeUpdate();
@@ -2140,6 +2209,14 @@ public class TradeDatabase implements AutoCloseable {
 
     public java.util.List<EvaluationBucket> loadEvaluationBuckets(Instant fromInclusive, Instant toExclusive) {
         long stamp = lock.readLock();
+        try {
+            return readBucketsLocked(fromInclusive, toExclusive);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    private java.util.List<EvaluationBucket> readBucketsLocked(Instant fromInclusive, Instant toExclusive) {
         try (var query = connection.prepareStatement("""
                 SELECT bucket_start,broker,profile,completed,failed,evaluated,holds,data_skips,stale_bars,
                        symbol_errors,last_completed_ms
@@ -2161,8 +2238,6 @@ public class TradeDatabase implements AutoCloseable {
             return result;
         } catch (SQLException e) {
             throw new IllegalStateException("Unable to read evaluation counts", e);
-        } finally {
-            lock.unlockRead(stamp);
         }
     }
 

@@ -161,10 +161,22 @@ public class ProfileManager implements Runnable {
     // Owned by the profile thread. One aggregate DB update per cycle, never one per symbol.
     private int evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors;
 
+    // Diagnostic cache only. Never fetch data or place an order on behalf of a dashboard poll.
+    private static final java.util.Map<String, Bar> scanPrices = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static Optional<Bar> recentScanPrice(String symbol) {
+        return Optional.ofNullable(scanPrices.get(symbol)).filter(LiveBarQuality::usable);
+    }
+
     private boolean acceptLiveBar(String symbol, Bar bar, String stage) {
         Instant now = Instant.now();
         var quality = LiveBarQuality.assess(bar, now);
+        if ("analysis".equals(stage) || "scalp".equals(stage)) {
+            if (quality == LiveBarQuality.FRESH) scanPrices.put(symbol, bar);
+            else scanPrices.remove(symbol);
+        }
         if (quality == LiveBarQuality.FRESH) return true;
+        observed(stage.toUpperCase(Locale.ROOT) + "_" + quality);
         if (quality == LiveBarQuality.MISSING) missingBars++;
         else staleBars++;
         logger.warn("{} {} {} stage={} reason={} bar_time={} checked_at={}", profile.name(), symbol,
@@ -173,10 +185,22 @@ public class ProfileManager implements Runnable {
         return false;
     }
 
+    private int buys, sells, attempts;
+    private String cycleOutcome = "SCANNED";
+    private List<String> reasons = new ArrayList<>();
+
+    private void observed(String reason) {
+        if (reasons == null) reasons = new ArrayList<>();
+        reasons.add(reason);
+    }
+
     private void recordCycle(boolean completed) {
         try {
-            database.recordEvaluationCycle(brokerName, profile.name(), Instant.now(), completed,
-                    evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors);
+            var end = Instant.now();
+            database.recordEvaluationCycle(brokerName, profile.name(), end, completed,
+                    evaluatedSymbols, holdDecisions, missingBars, staleBars, symbolErrors,
+                    new TradeDatabase.ScanDetail(end, buys, sells, attempts,
+                        completed ? cycleOutcome : "CYCLE_ERROR", String.join(",", reasons)));
         } catch (RuntimeException failure) {
             logger.warn("[{}] Could not persist cycle telemetry", profile.name(), failure);
         }
@@ -471,6 +495,9 @@ public class ProfileManager implements Runnable {
         
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
+                buys = sells = attempts = 0;
+                reasons.clear();
+                cycleOutcome = "SCANNED";
                 evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
                 boolean completed = false;
                 try {
@@ -676,23 +703,30 @@ public class ProfileManager implements Runnable {
 
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
+            cycleOutcome = "URGENT_EXIT";
             return;
         }
 
-        if (!reconciliationReady) return; // Existing-position exits above stay reachable.
+        if (!reconciliationReady) {
+            cycleOutcome = "RECONCILIATION";
+            return;
+        }
 
         // ========== EMERGENCY / PAUSE GUARD ==========
         // Risk exits above already ran. Skip all new entries if emergency or paused.
         if (com.trading.bot.TradingBot.isEmergencyTriggered()) {
             logger.warn("{} EMERGENCY ACTIVE — skipping new entries this cycle", profilePrefix);
+            cycleOutcome = "EMERGENCY";
             return;
         }
         if (com.trading.bot.TradingBot.isTradingPaused()) {
             logger.info("{} TRADING PAUSED — skipping new entries this cycle", profilePrefix);
+            cycleOutcome = "PAUSED";
             return;
         }
         if (com.trading.bot.TradingBot.isHeartbeatPaused()) {
             logger.info("{} HEARTBEAT SOFT-PAUSE — skipping new entries this cycle (exits still run normally)", profilePrefix);
+            cycleOutcome = "HEARTBEAT";
             return;
         }
 
@@ -703,6 +737,7 @@ public class ProfileManager implements Runnable {
             CircuitBreakerState cb = riskGate.circuitBreakers().get(brokerName);
             if (cb == null) {
                 logger.error("{} Circuit breaker unavailable; skipping entries", profilePrefix);
+                cycleOutcome = "BREAKER_UNKNOWN";
                 return;
             } else {
                 if (!"alpaca".equalsIgnoreCase(brokerName)) cb.rolloverIfNewDay(accountEquity);
@@ -722,6 +757,7 @@ public class ProfileManager implements Runnable {
                                 cb.getConsecutiveLosses(), cb.getSessionDrawdownPct() * 100.0));
                         lastCircuitBreakerTripped = true;
                     }
+                    cycleOutcome = "BREAKER_TRIPPED";
                     return;
                 } else if (lastCircuitBreakerTripped) {
                     com.trading.bot.TradingBot.logSystemEvent("circuit_breaker_reset", "risk controls cleared, entries resumed");
@@ -755,6 +791,7 @@ public class ProfileManager implements Runnable {
                 lastPortfolioStopLossHalted = true;
             }
 
+            cycleOutcome = "PORTFOLIO_STOP";
             return; // Skip new entries only
         } else {
             riskGate.setPortfolioStopLossHaltActive(false);
@@ -777,12 +814,14 @@ public class ProfileManager implements Runnable {
 
         if (!isMarketOpen && !bypassMarketHours) {
             logger.debug("{} Market is closed", profilePrefix);
+            cycleOutcome = "MARKET_CLOSED";
             return;
         }
 
         // Check entry timing (avoid first 15 minutes)
         if (!isGoodEntryTime()) {
             logger.debug("{} Not in entry window - skipping new entries", profilePrefix);
+            cycleOutcome = "ENTRY_WINDOW";
             return;
         }
 
@@ -790,6 +829,7 @@ public class ProfileManager implements Runnable {
         if (riskManager.shouldHaltTrading(equity)) {
             riskGate.setMaxDrawdownHaltActive(true);
             logger.error("{} HALTING TRADING: Max drawdown exceeded!", profilePrefix);
+            cycleOutcome = "DRAWDOWN";
             return;
         } else {
             riskGate.setMaxDrawdownHaltActive(false);
@@ -1038,6 +1078,7 @@ public class ProfileManager implements Runnable {
         if (!blacklist.isEmpty() && blacklist.contains(symbol.toUpperCase())) {
             logger.info("{} {} BLACKLISTED — skipping (reason: SYMBOL_BLACKOUT config)", profilePrefix, symbol);
             riskGate.blockedBuys().put(symbol, "blacklisted (SYMBOL_BLACKOUT)");
+            observed("BLACKLIST");
             return;
         }
 
@@ -1133,6 +1174,8 @@ public class ProfileManager implements Runnable {
         var signal = strategyManager.evaluate(symbol, currentPrice, qty, regime);
         evaluatedSymbols++;
         if (signal instanceof TradingSignal.Hold) holdDecisions++;
+        else if (signal instanceof TradingSignal.Sell) sells++;
+        else buys++;
         
         logger.info("{} {} strategy_decision={} reason={} bar_time={}", profilePrefix, symbol,
             signal.toAction(), signal.reason(), bar.get().timestamp());
@@ -1142,6 +1185,7 @@ public class ProfileManager implements Runnable {
             // Scalp entry: tight SL/TP carried in the signal itself.
             // Bypasses add-to-position logic — scalps are flat-in / flat-out only.
             if (database.hasOpenTrade(symbol, brokerName)) {
+                observed("DB_OPEN");
                 logger.info("{} {} skipping SCALP BUY — open DB record exists", profilePrefix, symbol);
             } else {
                 // Reset static counter if day has rolled over
@@ -1164,6 +1208,7 @@ public class ProfileManager implements Runnable {
             if (!isTarget && qty == 0) {
                 logger.info("{} Skipping BUY for {} (not target for current VIX)",
                     profilePrefix, symbol);
+                observed("OFF_TARGET");
                 return;
             }
 
@@ -1175,6 +1220,7 @@ public class ProfileManager implements Runnable {
                 // This prevents duplicate entries after a restart when the in-memory portfolio
                 // is empty but broker positions aren't yet filled (e.g., Tradier sandbox pending orders).
                 if (database.hasOpenTrade(symbol, brokerName)) {
+                    observed("DB_OPEN");
                     logger.info("{} {} skipping BUY — open DB record exists (pending/filled position)",
                         profilePrefix, symbol);
                     return;
@@ -1186,9 +1232,11 @@ public class ProfileManager implements Runnable {
                 double tierMaxValue = equity * com.trading.risk.CapitalTierManager.getParameters(equity).maxPositionPercent();
                 int openEntries = database.countOpenTrades(symbol, brokerName);
                 if (openEntries >= MAX_OPEN_ENTRIES_PER_SYMBOL) {
+                    observed("ENTRY_CAP");
                     logger.info("{} Skipping add-to-position for {} — at hard cap ({}/{} open entries)",
                         profilePrefix, symbol, openEntries, MAX_OPEN_ENTRIES_PER_SYMBOL);
                 } else if (currentPositionValue >= tierMaxValue) {
+                    observed("POSITION_CAP");
                     logger.info("{} Skipping add-to-position for {} — already at tier max (${} / ${})",
                         profilePrefix, symbol,
                         String.format("%.2f", currentPositionValue),
@@ -1203,6 +1251,7 @@ public class ProfileManager implements Runnable {
                     handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
                 }
             } else {
+                observed("EXISTING_POSITION");
                 logger.info("{} Skipping BUY for {} (already have position, low buying power: ${})",
                     profilePrefix, symbol, String.format("%.2f", buyingPower));
             }
@@ -1314,10 +1363,14 @@ public class ProfileManager implements Runnable {
                 var signal = strategyManager.evaluateScalpOnly(symbol, price, qty);
                 evaluatedSymbols++;
                 if (signal instanceof TradingSignal.Hold) holdDecisions++;
+                else if (signal instanceof TradingSignal.Sell) sells++;
+                else buys++;
                 logger.info("{} {} scalp_decision={} reason={} bar_time={}", profilePrefix, symbol,
                     signal.toAction(), signal.reason(), bar.get().timestamp());
+                if (signal instanceof TradingSignal.Buy) observed("SCALP_ONLY");
                 if (!(signal instanceof TradingSignal.ScalpBuy scalpBuy)) continue;
                 if (database.hasOpenTrade(symbol, brokerName)) {
+                    observed("DB_OPEN");
                     logger.info("{} {} skipping SCALP BUY — open DB record exists", profilePrefix, symbol);
                     continue;
                 }
@@ -1401,6 +1454,7 @@ public class ProfileManager implements Runnable {
         // A cycle may have passed the outer guard before an operator paused it.
         if (com.trading.bot.TradingBot.isTradingPaused()) {
             logger.info("{} {} BUY skipped — trading paused", profilePrefix, symbol);
+            observed("PAUSED");
             return;
         }
 
@@ -1415,6 +1469,7 @@ public class ProfileManager implements Runnable {
             logger.info("{} {} BUY skipped — buy already in flight or claimed by sibling profile ({}s ago)",
                 profilePrefix, symbol,
                 (System.currentTimeMillis() - existingClaim) / 1000);
+            observed("PENDING_BUY");
             return;
         }
 
@@ -1430,6 +1485,7 @@ public class ProfileManager implements Runnable {
             scalpOverrides, profilePrefix);
         if (entryResult instanceof EntryEvaluator.Blocked blocked) {
             logger.info("{} {}: entry blocked by EntryEvaluator: {}", profilePrefix, symbol, blocked.reason());
+            observed("ENTRY_FILTER");
             return;
         }
 
@@ -1442,6 +1498,7 @@ public class ProfileManager implements Runnable {
             regime, scalpOverrides, profilePrefix);
         if (sizing instanceof PositionSizer.Halt halt) {
             logger.info("{} {}: entry halted by PositionSizer: {}", profilePrefix, symbol, halt.reason());
+            observed("SIZING");
             return;
         }
         var sized = (PositionSizer.Sized) sizing;
@@ -1468,6 +1525,7 @@ public class ProfileManager implements Runnable {
             TradingWebSocketHandler.broadcastActivity(
                 String.format("[%s] FRACTIONAL BUY BLOCKED: %s. Safety requires confirmed fill and broker stop.",
                     profile.name(), symbol), "WARN");
+            observed("FRACTIONAL");
             return;
         }
 
@@ -1510,6 +1568,7 @@ public class ProfileManager implements Runnable {
                 );
                 
                 // Don't track position since order wasn't placed
+                observed("MIN_NOTIONAL");
                 return;
             }
             
@@ -1534,11 +1593,13 @@ public class ProfileManager implements Runnable {
             if (!claimFinalBuyIntent(symbol, clientOrderId, positionSize, stopLoss, takeProfit)) {
                 logger.warn("{} {}: final risk or durable intent gate refused BUY",
                     profilePrefix, symbol);
+                observed("FINAL_RISK");
                 return;
             }
             if (!validateUnsubmittedBuy(symbol, clientOrderId, referenceBar)) return;
             submittedClientOrderId = clientOrderId;
             logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
+            attempts++;
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
 

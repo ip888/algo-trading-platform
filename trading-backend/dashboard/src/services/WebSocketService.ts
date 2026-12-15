@@ -4,54 +4,68 @@ import { CONFIG } from '../config';
 const WS_URL = import.meta.env.VITE_WS_URL || CONFIG.WS_URL;
 const RECONNECT_INTERVAL = 3000;
 
-class WebSocketService {
+export class WebSocketService {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
 
+  private watchdog: number | null = null;
+  private retries = 0;
+  private lastSeen = 0;
+
   connect() {
-    if (this.ws) return;
-
-    console.log('Connecting to WebSocket...');
-    this.ws = new WebSocket(WS_URL);
-
-    this.ws.onopen = () => {
-      console.log('WebSocket connected');
-      useTradingStore.getState().setConnected(true);
-      if (this.reconnectTimer) {
-        window.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
-    };
-
-    this.ws.onclose = () => {
-      console.log('WebSocket disconnected');
-      useTradingStore.getState().setConnected(false);
-      this.ws = null;
+    if (this.ws || this.reconnectTimer !== null) return;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(WS_URL);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = socket;
+    this.lastSeen = Date.now();
+    const lost = () => {
+      if (this.ws !== socket) return;
+      this.disconnect();
       this.scheduleReconnect();
     };
-
-    this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      this.ws?.close();
+    const pulse = () => {
+      if (this.ws !== socket) return;
+      const open = socket.readyState === WebSocket.OPEN;
+      if (Date.now() - this.lastSeen >= (open ? 45000 : 15000)) return lost();
+      if (open) {
+        try { socket.send(JSON.stringify({ type: 'ping' })); } catch { lost(); }
+      }
     };
-
-    this.ws.onmessage = (event) => {
+    this.watchdog = window.setInterval(pulse, 15000);
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.lastSeen = Date.now();
+      pulse();
+    };
+    socket.onclose = lost;
+    socket.onerror = lost;
+    socket.onmessage = event => {
+      if (this.ws !== socket) return;
       try {
         const message = JSON.parse(event.data);
-        this.handleMessage(message);
-      } catch (e) {
-        console.error('Failed to parse message:', e);
+        if (typeof message?.type !== 'string') return;
+        this.lastSeen = Date.now();
+        this.retries = 0;
+        useTradingStore.getState().setConnected(true);
+        if (message.type !== 'pong') this.handleMessage(message);
+      } catch {
+        console.warn('Invalid dashboard stream message');
       }
     };
   }
 
   private scheduleReconnect() {
-    if (this.reconnectTimer) return;
-    console.log(`Reconnecting in ${RECONNECT_INTERVAL}ms...`);
+    if (this.reconnectTimer !== null) return;
+    const delay = Math.min(30000, RECONNECT_INTERVAL * 2 ** Math.min(4, this.retries++));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, RECONNECT_INTERVAL);
+    }, delay);
   }
 
   private handleMessage(message: { type: string; data?: unknown }) {
@@ -176,6 +190,9 @@ class WebSocketService {
   }
 
   disconnect() {
+    if (this.watchdog !== null) window.clearInterval(this.watchdog);
+    this.watchdog = null;
+    useTradingStore.getState().setConnected(false);
     if (this.ws) {
       // Prevent reconnect on intentional disconnect
       this.ws.onclose = null;

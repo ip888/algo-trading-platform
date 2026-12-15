@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
-import { useTradingStore } from '../store/tradingStore';
+import { useEffect, useState } from 'react';
 import { CONFIG } from '../config';
 
 interface WatchlistItem {
@@ -12,7 +11,7 @@ interface WatchlistItem {
   cooldownMinutes: number;
   entryPrice?: number;
   unrealPct?: number;
-  // price overlaid from WebSocket
+  // Validated observation from the latest symbol scan
   price?: number;
   changePercent?: number;
 }
@@ -30,7 +29,7 @@ export const Watchlist = () => {
   const [items, setItems]     = useState<WatchlistItem[]>([]);
   const [status, setStatus]   = useState<'loading' | 'ok' | 'error'>('loading');
   const [errorMsg, setError]  = useState('');
-  const baseRef               = useRef<WatchlistItem[]>([]);
+
 
   const fetchWatchlist = async () => {
     try {
@@ -41,6 +40,8 @@ export const Watchlist = () => {
         Array.isArray(data.watchlist) ? data.watchlist : [];
       const list: WatchlistItem[] = watchlist.map(it => ({
         symbol:          String(it.symbol),
+        price:           it.price,
+        changePercent:   it.changePercent,
         inPosition:      Boolean(it.inPosition),
         isTarget:        Boolean(it.isTarget),
         blocked:         Boolean(it.blocked),
@@ -50,7 +51,7 @@ export const Watchlist = () => {
         entryPrice:      it.entryPrice != null ? Number(it.entryPrice) : undefined,
         unrealPct:       it.unrealPct  != null ? Number(it.unrealPct)  : undefined,
       }));
-      baseRef.current = list;
+
       setItems(list);
       setStatus('ok');
     } catch (e: unknown) {
@@ -64,18 +65,6 @@ export const Watchlist = () => {
     const id = setInterval(fetchWatchlist, 15000);
     return () => clearInterval(id);
   }, []);
-
-  // Overlay live WebSocket prices
-  const marketData = useTradingStore(s => s.marketData);
-  useEffect(() => {
-    if (baseRef.current.length === 0) return;
-    setItems(baseRef.current.map(item => {
-      const live = marketData[item.symbol];
-      return live && live.price > 0
-        ? { ...item, price: live.price, changePercent: live.changePercent ?? 0 }
-        : item;
-    }));
-  }, [marketData]);
 
   if (status === 'loading') return (
     <div className="panel" style={{ marginTop: '15px' }}>
@@ -171,8 +160,8 @@ export const Watchlist = () => {
           <thead>
             <tr style={{ color: '#555', fontSize: '10px', borderBottom: '1px solid #1e1e2e' }}>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>SYMBOL</th>
-              <th style={{ padding: '4px 8px', textAlign: 'right' }}>PRICE</th>
-              <th style={{ padding: '4px 8px', textAlign: 'right' }}>CHG%</th>
+              <th style={{ padding: '4px 8px', textAlign: 'right' }}>BAR CLOSE</th>
+              <th style={{ padding: '4px 8px', textAlign: 'right' }}>BAR Δ%</th>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>STATUS</th>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>DETAIL</th>
             </tr>
@@ -188,7 +177,7 @@ export const Watchlist = () => {
       </div>
       {items.every(i => !i.price) && items.length > 0 && (
         <div style={{ textAlign: 'center', fontSize: '10px', color: '#333', marginTop: '6px', fontStyle: 'italic' }}>
-          Prices stream during market hours
+          Waiting for fresh bars from the scanner
         </div>
       )}
     </div>

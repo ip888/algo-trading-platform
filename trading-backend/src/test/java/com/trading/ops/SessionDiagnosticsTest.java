@@ -54,4 +54,30 @@ class SessionDiagnosticsTest {
             assertEquals("CYCLE_ERROR",data.get("lastOutcome"));
         } finally { db.close(); }
     }
+
+    @Test @org.junit.jupiter.api.Timeout(20)
+    void concurrentCycleWritesNeverSplitSessionCounts() throws Exception {
+        var db = new TradeDatabase(dir.resolve("concurrent.db").toString());
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var start = new java.util.concurrent.CyclicBarrier(2);
+            var writer = pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < 100; i++) {
+                    var time = open.plusSeconds(i);
+                    db.recordEvaluationCycle("alpaca", "ALPACA", time, true, 1, 0, 0, 0, 0,
+                        new ScanDetail(time, 1, 0, 1, "SCANNED", ""));
+                }
+                return null;
+            });
+            start.await();
+            for (int i = 0; i < 100; i++) {
+                var data = SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(100));
+                assertEquals(false, data.get("partial"));
+                assertEquals(data.get("completed"), data.get("detailedCycles"));
+                if (data.get("buy") != null) assertEquals(data.get("evaluated"), data.get("buy"));
+            }
+            writer.get();
+            assertEquals(100, SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(100)).get("buyAttempts"));
+        } finally { db.close(); }
+    }
 }

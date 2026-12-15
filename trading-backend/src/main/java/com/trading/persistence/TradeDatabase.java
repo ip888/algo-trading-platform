@@ -2100,8 +2100,19 @@ public class TradeDatabase implements AutoCloseable {
 
     public record ScanDetail(Instant end, int buys, int sells, int attempts, String outcome, String reasons) {}
 
-    public java.util.List<ScanDetail> scanDetails(String broker, Instant from, Instant until) {
+    public record SessionSnapshot(java.util.List<EvaluationBucket> buckets, java.util.List<ScanDetail> details) {}
+
+    /** Keep cycle writers out until both parts of the session have been materialized. */
+    public SessionSnapshot sessionSnapshot(String broker, Instant from, Instant until) {
         long stamp = lock.readLock();
+        try {
+            return new SessionSnapshot(readBucketsLocked(from, until), readScanDetailsLocked(broker, from, until));
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    private java.util.List<ScanDetail> readScanDetailsLocked(String broker, Instant from, Instant until) {
         try (var q = connection.prepareStatement("""
                 SELECT ended_ms,buys,sells,attempts,outcome,reasons FROM scan_details
                 WHERE ended_ms>=? AND ended_ms<? AND lower(broker)=lower(?) AND lower(profile)=lower(?)
@@ -2119,8 +2130,6 @@ public class TradeDatabase implements AutoCloseable {
             return result;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot read scan details", e);
-        } finally {
-            lock.unlockRead(stamp);
         }
     }
 
@@ -2200,6 +2209,14 @@ public class TradeDatabase implements AutoCloseable {
 
     public java.util.List<EvaluationBucket> loadEvaluationBuckets(Instant fromInclusive, Instant toExclusive) {
         long stamp = lock.readLock();
+        try {
+            return readBucketsLocked(fromInclusive, toExclusive);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    private java.util.List<EvaluationBucket> readBucketsLocked(Instant fromInclusive, Instant toExclusive) {
         try (var query = connection.prepareStatement("""
                 SELECT bucket_start,broker,profile,completed,failed,evaluated,holds,data_skips,stale_bars,
                        symbol_errors,last_completed_ms
@@ -2221,8 +2238,6 @@ public class TradeDatabase implements AutoCloseable {
             return result;
         } catch (SQLException e) {
             throw new IllegalStateException("Unable to read evaluation counts", e);
-        } finally {
-            lock.unlockRead(stamp);
         }
     }
 

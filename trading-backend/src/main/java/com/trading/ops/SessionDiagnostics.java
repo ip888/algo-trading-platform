@@ -12,7 +12,8 @@ public final class SessionDiagnostics {
         if (now.isBefore(open)) return Map.of("status", "PRE_MARKET", "open", open.toString());
         int cycles = 0, failed = 0, evaluated = 0, holds = 0, missing = 0, stale = 0, errors = 0;
         Instant last = null;
-        for (var b : db.loadEvaluationBuckets(open, close)) {
+        var snapshot = db.sessionSnapshot(broker, open, close);
+        for (var b : snapshot.buckets()) {
             if (!broker.equalsIgnoreCase(b.broker()) || !broker.equalsIgnoreCase(b.profile())) continue;
             cycles += b.completedCycles();
             failed += b.failedCycles();
@@ -23,7 +24,7 @@ public final class SessionDiagnostics {
             errors += b.symbolErrors();
             if (b.lastCompleted() != null) last = b.lastCompleted();
         }
-        var details = db.scanDetails(broker, open, close);
+        var details = snapshot.details();
         int buys = 0, sells = 0, attempts = 0;
         var stops = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();

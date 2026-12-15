@@ -27,6 +27,11 @@ class ReviewedArchiveTest(unittest.TestCase):
             INSERT INTO broker_entry_intents VALUES('b','A','a','2026-01-01'),('b','B','b','2026-01-02');
             INSERT INTO broker_exit_intents VALUES('b','B','c','2026-01-03');
         """)
+        self.db.executescript("""
+            ALTER TABLE trades ADD COLUMN exit_time;
+            ALTER TABLE trades ADD COLUMN exit_price;
+            ALTER TABLE trades ADD COLUMN pnl;
+        """)
         self.price = "2"
         proof = archive.evidence(self.db, self.get)
         digest = hashlib.sha256(json.dumps(proof,sort_keys=True).encode()).hexdigest()
@@ -47,6 +52,21 @@ class ReviewedArchiveTest(unittest.TestCase):
             self.assertEqual(count,backup.execute(query).fetchone()[0])
             self.assertEqual(0,self.db.execute(query).fetchone()[0])
             self.assertEqual(count,self.db.execute(f"SELECT count(*) FROM archived_{side}_intents").fetchone()[0])
+
+    def test_unrelated_terminal_cancellation_is_untouched(self):
+        self.db.executescript("INSERT INTO trades VALUES(3,'b','X',NULL,'2025-10-01',"
+                              "'CANCELLED','2025-10-02',NULL,NULL)")
+        archive.transfer(self.path,self.backup,self.get,lambda: None)
+        self.assertEqual("CANCELLED",self.db.execute("SELECT status FROM trades WHERE id=3").fetchone()[0])
+
+    def test_reject_unresolved_or_linked_cancellations(self):
+        for status, client, stamp in (("OPEN",None,None),("UNKNOWN",None,None),(None,None,None),
+                                      ("CANCELLED","a","2025-10-02"),("CANCELLED",None,None)):
+            with self.subTest(status=status,client=client), self.assertRaises(ValueError):
+                with self.db:
+                    self.db.execute("INSERT INTO trades VALUES(3,'b','X',?,'2025-10-01',?,?,NULL,NULL)",
+                                    (client,status,stamp))
+                    archive.validate(self.db,self.get)
 
     def test_changed_broker(self):
         self.price = "3"

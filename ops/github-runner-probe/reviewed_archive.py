@@ -40,10 +40,18 @@ REVIEWED = "72303c40e99297afc782347396c7063c9d9b9673b4188ceed7b04a38a01e5018"
 
 
 def validate(db, get):
-    check(not db.execute("SELECT 1 FROM trades WHERE status IS NOT 'CLOSED'").fetchone())
+    # closeOrphanedOpenTrades records terminal CANCELLED rows separately.
+    # Never select those as proof, or allow unresolved/unknown statuses.
+    check(not db.execute("""SELECT 1 FROM trades
+        WHERE status IS NULL OR status NOT IN ('CLOSED','CANCELLED')
+           OR (status='CANCELLED' AND (exit_time IS NULL OR exit_price IS NOT NULL
+               OR pnl IS NOT NULL OR entry_client_order_id IN
+               (SELECT client_order_id FROM broker_entry_intents
+                UNION SELECT client_order_id FROM broker_exit_intents))) LIMIT 1""").fetchone())
     check(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND "
                          "tbl_name IN ('broker_entry_intents','broker_exit_intents')").fetchone())
     proof = evidence(db, get)
+    check(all(t["status"] == "CLOSED" for t in proof[1]))
     check(hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest() == REVIEWED)
     return proof
 

@@ -167,6 +167,7 @@ def prepare():
         if initial.get("alpaca_market_open") is not False:
             fail("Archive requires a closed regular session")
         check_archive(token, machine, source, None, deployment_id)
+        print(json.dumps({"read_only_archive_evidence_verified": True}))
     else:
         require_prepare_state(initial)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the

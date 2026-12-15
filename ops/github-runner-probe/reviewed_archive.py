@@ -39,11 +39,23 @@ def evidence(db, get):
 REVIEWED = "72303c40e99297afc782347396c7063c9d9b9673b4188ceed7b04a38a01e5018"
 
 
+# The Alpaca-only runtime never restores this unrelated historical Tradier
+# record. Bind every column and leave the record untouched, including status.
+LEGACY_OTHER_BROKER = "61947c466881f190f7886bfb41ccbf6988452bdf8e4b9019b7d4e2db29516a48"
+
+
 def validate(db, get):
+    db.row_factory = sqlite3.Row
+    outstanding = [dict(r) for r in db.execute("SELECT * FROM trades WHERE status='OPEN' LIMIT 2")]
+    if outstanding:
+        check(len(outstanding) == 1 and outstanding[0]["broker"] == "tradier"
+              and outstanding[0]["entry_client_order_id"] is None)
+        check(hashlib.sha256(json.dumps(outstanding,sort_keys=True).encode()).hexdigest()
+              == LEGACY_OTHER_BROKER)
     # closeOrphanedOpenTrades records terminal CANCELLED rows separately.
     # Never select those as proof, or allow unresolved/unknown statuses.
     check(not db.execute("""SELECT 1 FROM trades
-        WHERE status IS NULL OR status NOT IN ('CLOSED','CANCELLED')
+        WHERE status IS NULL OR status NOT IN ('CLOSED','CANCELLED','OPEN')
            OR (status='CANCELLED' AND (exit_time IS NULL OR exit_price IS NOT NULL
                OR pnl IS NOT NULL OR entry_client_order_id IN
                (SELECT client_order_id FROM broker_entry_intents
@@ -51,6 +63,9 @@ def validate(db, get):
     check(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND "
                          "tbl_name IN ('broker_entry_intents','broker_exit_intents')").fetchone())
     proof = evidence(db, get)
+    if outstanding:
+        check(all(row["broker"] == "alpaca" and row["symbol"] != outstanding[0]["symbol"]
+                  for journal in proof[0] for row in journal))
     check(all(t["status"] == "CLOSED" for t in proof[1]))
     check(hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest() == REVIEWED)
     return proof

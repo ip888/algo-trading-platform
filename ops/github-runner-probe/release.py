@@ -133,9 +133,10 @@ def archive_source(source, owner, backup_id):
         fail("Invalid archive maintenance owner")
     code = Path(__file__).with_name("reviewed_archive.py").read_text()
     source = source.replace("expected_maintenance_id = None", f"expected_maintenance_id = {owner!r}")
-    source = source.removesuffix("print(json.dumps(result, sort_keys=True))\n")
-    if "print(json.dumps(result, sort_keys=True))" in source:
+    marker = "print(json.dumps(result, sort_keys=True))"
+    if not source.rstrip().endswith(marker) or source.count(marker) != 1:
         fail("Unexpected probe format")
+    source = source.rstrip().removesuffix(marker)
     return source + "\n" + code + f"""
 archive_reviewed(result, get, {owner!r}, {backup_id!r})
 print(json.dumps({{"completed":True,"archive_checked":True}}))

@@ -70,6 +70,10 @@ def compare_snapshots(first, later, roundtrip_bps):
             returns = {s:_proxy(b.get('bars',{}),s,entry,end,cost) for s in symbols}
             result.update(proxy_net_bps=returns, leader_net_bps=returns[leader] if leader else 0,
                           proxy_status='partial' if None in returns.values() else 'complete')
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return unknown
+    # Execution evidence is optional and independent of the frozen comparison.
+    try:
         orders = later.get('session_orders',{})
         db = later.get('database',{})
         if (orders.get('status') != 'ok' or db.get('status') != 'ok'
@@ -96,4 +100,4 @@ def compare_snapshots(first, later, roundtrip_bps):
         result.update(orders_status='retained_intents_only', linked_orders=linked)
         return result
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-        return unknown
+        return result

@@ -29,6 +29,14 @@ class FollowupTest(unittest.TestCase):
     def compare(self):
         return compare_snapshots(self.a,self.b,5)
 
+    def test_broken_order_preserves_frozen_result(self):
+        self.b['session_orders']['value'].append({})
+        result = self.compare()
+        self.assertEqual('unknown', result['orders_status'])
+        self.assertEqual('ABC', result['leader'])
+        self.assertAlmostEqual(95, result['leader_net_bps'])
+        self.assertNotIn('linked_orders', result)
+
     def test_matched_partial_fills_once(self):
         r = self.compare()
         self.assertAlmostEqual(95,r['leader_net_bps'])

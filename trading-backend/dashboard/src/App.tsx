@@ -1,3 +1,4 @@
+import { SessionDiagnostics } from './components/SessionDiagnostics';
 import { useEffect, useState } from 'react';
 import { webSocketService } from './services/WebSocketService';
 import { useTradingStore } from './store/tradingStore';
@@ -104,7 +105,7 @@ function App() {
               <h1>Multi-Broker Terminal <span className="version">v6.0</span></h1>
               <div className="connection-status">
                 <span className={`status-dot ${store.connected ? 'online' : 'offline'}`}></span>
-                {store.connected ? 'Terminal Connected' : 'Reconnecting to Core...'}
+                {store.connected ? 'Terminal Connected' : 'WebSocket offline · REST polling'}
               </div>
             </div>
           </div>
@@ -182,6 +183,7 @@ function App() {
               <ComponentErrorBoundary name="Account Overview">
                 <AccountOverview />
               </ComponentErrorBoundary>
+              <ComponentErrorBoundary name="Session activity"><SessionDiagnostics /></ComponentErrorBoundary>
               <ComponentErrorBoundary name="Bot Behavior">
                 <BotBehaviorMonitor />
               </ComponentErrorBoundary>

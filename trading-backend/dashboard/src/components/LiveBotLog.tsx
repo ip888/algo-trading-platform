@@ -9,7 +9,7 @@ interface DeduplicatedLog {
 }
 
 export const LiveBotLog = () => {
-  const { activityLog } = useTradingStore();
+  const { activityLog, connected } = useTradingStore();
   const logEndRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to bottom when new logs arrive
@@ -35,14 +35,14 @@ export const LiveBotLog = () => {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px' }}>
         <h2 style={{ margin: 0 }}>📡 Core Telemetry Stream</h2>
         <span style={{ fontSize: '10px', color: 'var(--text-dim)', background: 'var(--bg-deep)', padding: '2px 8px', borderRadius: '4px', border: '1px solid var(--border-dim)', fontFamily: 'monospace' }}>
-          LIVE FEED
+          {connected ? 'LIVE FEED' : 'STREAM OFFLINE'}
         </span>
       </div>
 
       <div className="log-container" style={{ maxHeight: '300px', overflowY: 'auto', background: 'var(--bg-deep)', padding: '10px', borderRadius: '4px', border: '1px solid var(--border-dim)' }}>
         {recentLogs.length === 0 ? (
           <div style={{ padding: '20px', textAlign: 'center', color: 'var(--text-dim)', fontSize: '0.8rem', fontFamily: 'monospace' }}>
-            AWAITING DATA STREAM...
+            {connected ? 'Waiting for events…' : 'See Session activity for the latest recorded cycles.'}
           </div>
         ) : (
           <div className="log-entries" style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '11px', lineHeight: '1.5' }}>

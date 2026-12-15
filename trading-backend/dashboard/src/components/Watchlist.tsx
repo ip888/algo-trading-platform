@@ -160,8 +160,8 @@ export const Watchlist = () => {
           <thead>
             <tr style={{ color: '#555', fontSize: '10px', borderBottom: '1px solid #1e1e2e' }}>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>SYMBOL</th>
-              <th style={{ padding: '4px 8px', textAlign: 'right' }}>PRICE</th>
-              <th style={{ padding: '4px 8px', textAlign: 'right' }}>CHG%</th>
+              <th style={{ padding: '4px 8px', textAlign: 'right' }}>BAR CLOSE</th>
+              <th style={{ padding: '4px 8px', textAlign: 'right' }}>BAR Δ%</th>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>STATUS</th>
               <th style={{ padding: '4px 8px', textAlign: 'left' }}>DETAIL</th>
             </tr>

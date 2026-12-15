@@ -263,6 +263,13 @@ class DailyCloseJobTest {
         job.tick(ZonedDateTime.of(friday.atTime(16, 30), ET));
         verify(client, times(1)).getOrderHistory(null, 500); // second tick is a no-op
 
+        var restarted = new DailyCloseJob(db, client, cfg, "alpaca");
+        var evening = ZonedDateTime.of(friday.atTime(17, 0), ET);
+        restarted.tick(evening);
+        assertTrue(restarted.intraday(evening.toInstant()).containsKey("evaluated"));
+        verify(client, times(1)).getOrderHistory(null, 500);
+        verify(client, times(2)).getMarketCalendar(friday);
+
         var saturday = LocalDate.of(2026, 9, 26);
         job.tick(ZonedDateTime.of(saturday.atTime(17, 0), ET));
         assertNull(job.loadDigest(saturday.toString()));

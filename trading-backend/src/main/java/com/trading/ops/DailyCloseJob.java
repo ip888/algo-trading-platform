@@ -89,6 +89,8 @@ public final class DailyCloseJob {
 
     // Only the background calendar job talks to the broker. Dashboard requests use its cache.
     public Map<String,Object> intraday(Instant now) {
+        var day = now.atZone(ET).getDayOfWeek();
+        if (day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY) return Map.of("status", "MARKET_CLOSED");
         Optional<Session> session;
         synchronized (this) {
             if (!now.atZone(ET).toLocalDate().equals(cachedDate) || cachedSession == null)
@@ -122,8 +124,9 @@ public final class DailyCloseJob {
         DayOfWeek d = nowEt.getDayOfWeek();
         if (d == DayOfWeek.SATURDAY || d == DayOfWeek.SUNDAY) return;
         LocalDate date = nowEt.toLocalDate();
-        if (database.loadBotState("digest_done:" + date) != null) return;
+        // A restart after the digest still needs session hours for read-only diagnostics.
         var session = calendar(date, nowEt.toInstant());
+        if (database.loadBotState("digest_done:" + date) != null) return;
         if (session != null && (session.isEmpty()
                 || nowEt.toInstant().isBefore(session.get().close().plus(Duration.ofMinutes(10))))) return;
         if (session == null && nowEt.toLocalTime().isBefore(RUN_AFTER)) return;

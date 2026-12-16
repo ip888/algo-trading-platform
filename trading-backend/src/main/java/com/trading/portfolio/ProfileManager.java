@@ -1658,11 +1658,12 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        // Reject stale/invalid data before even checking broker-dependent timing.
+        if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
         if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
             observed("EOD_ENTRY_WINDOW");
             return;
         }
-        if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
         double currentPrice = referenceBar.close();
 
         // A cycle may have passed the outer guard before an operator paused it.

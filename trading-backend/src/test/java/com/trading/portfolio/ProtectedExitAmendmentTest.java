@@ -91,4 +91,123 @@ class ProtectedExitAmendmentTest {
             verify(broker, never()).amendExitLimit(anyString(), anyString(), any());
         }
     }
+
+    private record RecoveryFixture(TradeDatabase.ReconciliationLot lot, ObjectNode old,
+                                   ObjectNode stop, ObjectNode replacement) {}
+
+    private RecoveryFixture terminalFixture(TradeDatabase db, boolean acknowledged) {
+        setup(db);
+        var lot = db.openReconciliationLots("alpaca").getFirst();
+        assertTrue(db.claimExitAmendment(new TradeDatabase.ExitAmendment(
+                lot.id(), "parent", "tp", "sl", "attempt", null), "alpaca", "SPY", "entry", "100.00"));
+        if (acknowledged) db.acknowledgeExitAmendment(lot.id(), "attempt", "replacement");
+        db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "exit requested");
+        var old = leg("tp", "limit").put("status", "replaced").put("replaced_by", "replacement");
+        var stop = leg("sl", "stop").put("status", "expired");
+        var replacement = leg("replacement", "limit").put("client_order_id", "attempt")
+                .put("replaces", "tp").put("limit_price", "100.00").put("status", "expired");
+        when(broker.getOrderById("tp")).thenReturn(old);
+        when(broker.getOrderById("sl")).thenReturn(stop);
+        when(broker.getOrderById("replacement")).thenReturn(replacement);
+        when(broker.getOrderByClientOrderId("attempt")).thenReturn(replacement);
+        when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode());
+        return new RecoveryFixture(lot, old, stop, replacement);
+    }
+
+    @Test void terminalNoFillAmendmentCanUnlockHeldFullLotAfterRestart() {
+        String path = dir.resolve("test.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            terminalFixture(db, false); // PATCH acknowledgement lost, exact successor recovered by client id.
+        }
+        try (var db = new TradeDatabase(path)) {
+            assertTrue(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "tracked-sell", 2));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            verify(broker, never()).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void workingPartialUnknownOrUnlinkedReplacementNeverUnlocks() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, true);
+            f.replacement().put("status", "new");
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            f.replacement().put("status", "canceled").put("filled_qty", "1");
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            f.replacement().put("filled_qty", "0").put("replaces", "other");
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            f.replacement().put("replaces", "tp");
+            when(broker.getOrderByClientOrderId("attempt")).thenReturn(null);
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "duplicate", 2));
+        }
+    }
+
+    @Test void noRecoveryWhileStopWorkingOrInventoryChanges() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, true);
+            f.stop().put("status", "new");
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            f.stop().put("status", "expired");
+            when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode(), json.createArrayNode().add(f.stop()));
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode());
+            when(broker.getPositions()).thenReturn(List.of(new Position("SPY", 2, 200, 100, 0)),
+                    List.of(new Position("SPY", 1, 100, 100, 0)));
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+        }
+    }
+
+    @Test void rejectedPatchRequiresOriginalTargetAlsoTerminalAndNoRecordedSuccessor() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, false);
+            f.old().remove("replaced_by");
+            f.old().put("status", "new");
+            f.replacement().put("status", "rejected");
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            f.old().put("status", "expired");
+            assertTrue(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+        }
+    }
+
+    @Test void staleJournalSnapshotCannotReleaseAcknowledgedReplacement() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, false);
+            var snapshot = db.getExitAmendment(f.lot().id());
+            db.acknowledgeExitAmendment(f.lot().id(), "attempt", "replacement");
+            assertFalse(db.releaseTerminalNoFillAmendment(snapshot, f.lot(), "alpaca", "SPY"));
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+        }
+    }
+
+    @Test void elapsedEodDeadlineNeverClaimsOrAmends() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().minusSeconds(1)));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void eodRequiresAcknowledgedEntryToBeLinkedToClosedLot() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            assertFalse(db.hasUnresolvedBrokerIntents("alpaca"));
+            assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", "entry", 2, 99, 102));
+            assertTrue(db.hasUnresolvedBrokerIntents("alpaca"));
+            db.updateBrokerEntryIntent("alpaca", "SPY", "entry", "ACKNOWLEDGED");
+            assertTrue(db.hasUnresolvedBrokerIntents("alpaca"));
+            setup(db);
+            assertTrue(db.hasUnresolvedBrokerIntents("alpaca"));
+            var lot = db.openReconciliationLots("alpaca").getFirst();
+            assertTrue(db.closeReconciledLot("alpaca", lot, Instant.now(), 100));
+            assertFalse(db.hasUnresolvedBrokerIntents("alpaca"));
+            db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "incomplete verification");
+            assertTrue(db.hasUnresolvedBrokerIntents("alpaca"));
+        }
+    }
 }
+

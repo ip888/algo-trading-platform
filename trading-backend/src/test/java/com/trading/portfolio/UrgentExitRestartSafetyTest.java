@@ -52,6 +52,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                 assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
                 assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
                 assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+                assertEquals("URGENT_ORDERS_UNRESOLVED", evaluator.urgentIncidentReason());
                 if (process == 1) {
                     when(broker.getPositions()).thenReturn(List.of());
                     when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
@@ -146,6 +147,20 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         }
         verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(), anyString(),
                 anyString(), any(), anyString());
+    }
+
+    @Test void expiredEodGatewayCannotClaimOrSubmit(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        try (var db = new TradeDatabase(directory.resolve("expired-eod.db").toString())) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var earlier = java.time.Instant.now().minusSeconds(1);
+            assertThrows(IllegalStateException.class, () -> client.placeEodSellBefore("SPY", 2, earlier));
+            assertThrows(IllegalStateException.class, () -> client.amendExitLimitBefore(
+                    "target", "replacement", new java.math.BigDecimal("100.00"), earlier));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            verifyNoInteractions(broker);
+        }
     }
 
     private static final class SimulatedProcessLoss extends Error {}

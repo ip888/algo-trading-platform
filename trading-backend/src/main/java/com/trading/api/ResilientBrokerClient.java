@@ -94,6 +94,26 @@ public class ResilientBrokerClient {
 
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker) {
+        submitSafelyTrackedSell(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, null);
+    }
+
+    private static void requireMutationBefore(java.time.Instant deadline) {
+        if (deadline != null && !java.time.Instant.now().isBefore(deadline)) {
+            throw new IllegalStateException("Regular session deadline elapsed before broker mutation");
+        }
+    }
+
+    /** EOD must use the same durable SELL gateway, with a final deadline check inside the mutation. */
+    public void placeEodSellBefore(String symbol, double qty, java.time.Instant deadline) {
+        java.util.Objects.requireNonNull(deadline);
+        if (!hasDurableSellSafety()) throw new IllegalStateException("Durable SELL safety unavailable");
+        submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
+    }
+
+    private void submitSafelyTrackedSell(String symbol, double qty, String type,
+                                         String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                         java.time.Instant deadline) {
+        requireMutationBefore(deadline);
         var db = durableOrderDatabase;
         if (db == null) {
             // Compatibility with historical non-production mock clients; live
@@ -143,15 +163,18 @@ public class ResilientBrokerClient {
                 throw new IllegalStateException("SELL blocked: only full-position exits are enabled; requested "
                     + qty + ", broker holds " + brokerQty + " of " + symbol);
             }
+            requireMutationBefore(deadline);
             String id = "atp_sell_" + java.util.UUID.randomUUID().toString().replace("-", "");
             if (db.claimBrokerExitIntent(broker, symbol, id, qty)) {
                 intent = db.getBrokerExitIntent(broker, symbol);
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
                 final String orderId = id;
                 if (bypassCircuitBreaker) {
+                    requireMutationBefore(deadline);
                     delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
                 } else {
                     executeMutation("placeOrderTracked", () -> {
+                        requireMutationBefore(deadline);
                         delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
                         return null;
                     });
@@ -559,7 +582,16 @@ public class ResilientBrokerClient {
     }
 
     public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
-        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price));
+        return amendExitLimitBefore(orderId, clientId, price, null);
+    }
+
+    public JsonNode amendExitLimitBefore(String orderId, String clientId, java.math.BigDecimal price,
+                                         java.time.Instant deadline) {
+        requireMutationBefore(deadline);
+        return executeMutation("amendExitLimit", () -> {
+            requireMutationBefore(deadline);
+            return delegate.amendExitLimit(orderId, clientId, price);
+        });
     }
 
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {

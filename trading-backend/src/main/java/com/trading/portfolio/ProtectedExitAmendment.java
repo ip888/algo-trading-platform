@@ -17,6 +17,13 @@ final class ProtectedExitAmendment {
 
     static void request(ResilientBrokerClient client, TradeDatabase database, String broker,
                         String symbol, double qty, JsonNode orders) {
+        request(client, database, broker, symbol, qty, orders, null);
+    }
+
+    /** Optional exchange close deadline, rechecked after reads and durable claim. */
+    static void request(ResilientBrokerClient client, TradeDatabase database, String broker,
+                        String symbol, double qty, JsonNode orders, Instant notAfter) {
+        require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
         var lots = database.openReconciliationLots(broker).stream().filter(l -> symbol.equals(l.symbol())).toList();
         require(lots.size() == 1, "No unique open lot");
         var lot = lots.getFirst();
@@ -59,9 +66,12 @@ final class ProtectedExitAmendment {
         String clientId = "atp_am_" + UUID.randomUUID().toString().replace("-", "");
         String tpId = id(target);
         var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null);
+        require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed before claim");
         require(database.claimExitAmendment(intent, broker, symbol, lot.entryClientId(), limit.toPlainString()),
                 "Another exit owns the lot");
-        var replacement = client.amendExitLimit(tpId, clientId, limit);
+        require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed after claim");
+        var replacement = notAfter == null ? client.amendExitLimit(tpId, clientId, limit)
+                : client.amendExitLimitBefore(tpId, clientId, limit, notAfter);
         String replacementId = id(replacement);
         require(!replacementId.equals(tpId) && tpId.equals(replacement.path("replaces").textValue())
                 && clientId.equals(replacement.path("client_order_id").textValue())
@@ -71,6 +81,133 @@ final class ProtectedExitAmendment {
                 && value(replacement,"qty").compareTo(BigDecimal.valueOf(qty)) == 0
                 && value(replacement,"limit_price").compareTo(limit) == 0, "Amendment acknowledgement uncertain");
         database.acknowledgeExitAmendment(lot.id(), clientId, replacementId);
+    }
+
+    /**
+     * Recover a stranded, still-held full lot only when all linked SELLs have
+     * provably ended without executing any shares. Absence of an open order
+     * or an API reply is NOT terminal evidence. No broker mutation is performed.
+     *
+     * A working/partial/unknown amendment remains the exclusive owner of this
+     * lot. In particular, a timed-out PATCH with no identifiable successor
+     * cannot be unlocked, nor can a live protective stop be removed here.
+     */
+    static boolean recoverTerminalNoFill(ResilientBrokerClient client, TradeDatabase database,
+                                         String broker, String symbol, double qty) {
+        if (!Double.isFinite(qty) || qty <= 0) return false;
+        try {
+            var lots = database.openReconciliationLots(broker).stream()
+                    .filter(l -> symbol.equals(l.symbol())).toList();
+            if (lots.size() != 1) return false;
+            var lot = lots.getFirst();
+            if (lot.entryClientId() == null || lot.entryClientId().isBlank()
+                    || lot.exitClientId() != null || lot.alreadySold() != 0
+                    || lot.observedTargetId() != null || lot.observedTargetQty() != 0
+                    || lot.quantity() != qty) return false;
+            var amendment = database.getExitAmendment(lot.id());
+            if (amendment == null) return false;
+            var requestedPrice = new BigDecimal(amendment.targetPrice());
+            require(requestedPrice.signum() > 0, "Invalid persisted amendment price");
+            require(sameLong(client, symbol, qty) && noOpenOrders(client, symbol),
+                    "Position or working-order inventory changed");
+            var entry = client.getOrderByClientOrderId(lot.entryClientId());
+            var parent = client.getOrderById(amendment.parentId());
+            require(amendment.parentId().equals(id(entry)) && amendment.parentId().equals(id(parent))
+                    && lot.entryClientId().equals(entry.path("client_order_id").textValue())
+                    && lot.entryClientId().equals(parent.path("client_order_id").textValue())
+                    && symbol.equals(parent.path("symbol").textValue())
+                    && "buy".equals(parent.path("side").textValue())
+                    && "bracket".equals(parent.path("order_class").textValue())
+                    && "filled".equals(parent.path("status").textValue())
+                    && value(parent, "qty").compareTo(BigDecimal.valueOf(qty)) == 0
+                    && value(parent, "filled_qty").compareTo(BigDecimal.valueOf(qty)) == 0,
+                    "Unknown parent bracket");
+
+            var old = client.getOrderById(amendment.takeProfitId());
+            var stop = client.getOrderById(amendment.stopId());
+            require(exactLeg(old, amendment.takeProfitId(), symbol, "limit", qty)
+                    && exactLeg(stop, amendment.stopId(), symbol, "stop", qty)
+                    && !amendment.takeProfitId().equals(amendment.stopId())
+                    && !amendment.parentId().equals(amendment.takeProfitId())
+                    && !amendment.parentId().equals(amendment.stopId())
+                    && old.path("replaces").asText("").isBlank()
+                    && stop.path("replaces").asText("").isBlank()
+                    && terminalZero(stop),
+                    "Original protective legs not reconciled");
+
+            // A missing client-id lookup is ambiguous (including timeout before
+            // acknowledgement); never guess that the PATCH was not accepted.
+            var successor = client.getOrderByClientOrderId(amendment.clientId());
+            String successorId = id(successor);
+            var replacement = client.getOrderById(successorId);
+            require(!successorId.equals(amendment.takeProfitId())
+                    && !successorId.equals(amendment.stopId())
+                    && !successorId.equals(amendment.parentId())
+                    && (amendment.replacementId() == null || successorId.equals(amendment.replacementId()))
+                    && amendment.clientId().equals(successor.path("client_order_id").textValue())
+                    && exactLeg(replacement, successorId, symbol, "limit", qty)
+                    && amendment.clientId().equals(replacement.path("client_order_id").textValue())
+                    && amendment.takeProfitId().equals(replacement.path("replaces").textValue())
+                    && value(replacement, "limit_price").compareTo(requestedPrice) == 0
+                    && terminalZero(replacement), "Replacement terminal no-fill evidence unavailable");
+
+            boolean replaced = "replaced".equals(old.path("status").textValue());
+            if (replaced) {
+                require(successorId.equals(old.path("replaced_by").textValue())
+                        && value(old, "filled_qty").signum() == 0, "Original target replacement chain uncertain");
+            } else {
+                // A rejected PATCH may leave the original target intact. It is
+                // safe to unlock only if that original target later became
+                // terminal zero too, and no successful replacement is recorded.
+                require(amendment.replacementId() == null && terminalZero(old)
+                        && "rejected".equals(replacement.path("status").textValue()),
+                        "Original target terminal no-fill evidence unavailable");
+            }
+            var legs = parent.path("legs");
+            require(legs.isArray() && legs.size() == 2, "Parent bracket legs unavailable");
+            var expectedIds = new HashSet<String>();
+            expectedIds.add(amendment.stopId());
+            expectedIds.add(amendment.takeProfitId());
+            if (replaced && (successorId.equals(legs.get(0).path("id").textValue())
+                    || successorId.equals(legs.get(1).path("id").textValue()))) {
+                expectedIds.remove(amendment.takeProfitId());
+                expectedIds.add(successorId);
+            }
+            for (var leg : legs) require(expectedIds.remove(id(leg)), "Parent bracket identity changed");
+            require(expectedIds.isEmpty() && noOpenOrders(client, symbol) && sameLong(client, symbol, qty)
+                    && noOpenOrders(client, symbol), "Position or working-order inventory changed during reconciliation");
+            // The urgent incident stays in place. A subsequent exit follows
+            // the ordinary fresh-quantity/empty-book/durable SELL path.
+            return database.releaseTerminalNoFillAmendment(amendment, lot, broker, symbol);
+        } catch (RuntimeException unavailable) {
+            // No caller may infer order termination from missing or invalid data.
+            return false;
+        }
+    }
+
+    private static boolean sameLong(ResilientBrokerClient client, String symbol, double qty) {
+        var positions = client.getPositions();
+        if (positions == null) return false;
+        var matching = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol())).toList();
+        return matching.size() == 1 && matching.getFirst().isConfirmedLong()
+                && matching.getFirst().quantity() == qty;
+    }
+
+    private static boolean noOpenOrders(ResilientBrokerClient client, String symbol) {
+        var orders = client.getOpenOrders(symbol);
+        return orders != null && orders.isArray() && orders.isEmpty();
+    }
+
+    private static boolean exactLeg(JsonNode leg, String expectedId, String symbol, String type, double qty) {
+        return expectedId.equals(id(leg)) && symbol.equals(leg.path("symbol").textValue())
+                && "sell".equals(leg.path("side").textValue()) && type.equals(leg.path("type").textValue())
+                && value(leg, "qty").compareTo(BigDecimal.valueOf(qty)) == 0;
+    }
+
+    private static boolean terminalZero(JsonNode leg) {
+        return ResilientBrokerClient.isConfirmedNoFillCancellation(leg)
+                && value(leg, "filled_qty").signum() == 0
+                && leg.path("replaced_by").asText("").isBlank();
     }
 
     static BigDecimal targetPrice(JsonNode quote, BigDecimal stop, BigDecimal oldLimit, Instant now) {
@@ -106,3 +243,4 @@ final class ProtectedExitAmendment {
         if (!condition) throw new IllegalStateException(reason);
     }
 }
+

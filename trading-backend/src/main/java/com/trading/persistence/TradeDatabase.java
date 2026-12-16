@@ -1751,7 +1751,12 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public record ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
-                                String clientId, String replacementId) {}
+                                String clientId, String replacementId, String targetPrice) {
+        public ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
+                             String clientId, String replacementId) {
+            this(lotId, parentId, takeProfitId, stopId, clientId, replacementId, null);
+        }
+    }
 
     public ExitAmendment getExitAmendment(long lotId) {
         long stamp = lock.readLock();
@@ -1759,7 +1764,8 @@ public class TradeDatabase implements AutoCloseable {
             q.setLong(1, lotId);
             try (var r = q.executeQuery()) {
                 return r.next() ? new ExitAmendment(lotId, r.getString("parent_id"), r.getString("take_profit_id"),
-                    r.getString("stop_id"), r.getString("client_id"), r.getString("replacement_id")) : null;
+                    r.getString("stop_id"), r.getString("client_id"), r.getString("replacement_id"),
+                    r.getString("target_price")) : null;
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Exit amendment lookup unavailable", e);
@@ -1777,6 +1783,37 @@ public class TradeDatabase implements AutoCloseable {
             try (var r = q.executeQuery()) { return r.next(); }
         } catch (SQLException e) {
             throw new IllegalStateException("Pending exit amendment lookup unavailable", e);
+        } finally { lock.unlockRead(stamp); }
+    }
+
+    /** EOD verification: an acknowledgement alone is not a reconciled fill. */
+    public boolean hasUnresolvedBrokerIntents(String broker) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM trades t
+                              WHERE t.broker=? AND t.status='OPEN')
+                    OR EXISTS(SELECT 1 FROM urgent_exit_incidents i WHERE i.broker=?)
+                    OR EXISTS(SELECT 1 FROM protected_exit_amendments a LEFT JOIN trades t ON t.id=a.lot_id
+                              WHERE t.id IS NULL OR (t.broker=? AND t.status<>'CLOSED'))
+                    OR EXISTS(SELECT 1 FROM broker_entry_intents e WHERE e.broker=?
+                              AND (e.state<>'ACKNOWLEDGED' OR e.intended_qty IS NULL OR e.intended_qty<=0
+                                OR (SELECT COUNT(*) FROM trades t
+                                    WHERE t.broker=e.broker AND t.symbol=e.symbol
+                                      AND t.entry_client_order_id=e.client_order_id
+                                      AND t.status='CLOSED' AND t.quantity=e.intended_qty)<>1))
+                    OR EXISTS(SELECT 1 FROM broker_exit_intents x WHERE x.broker=?
+                              AND (x.state<>'CONSUMED'
+                                OR NOT EXISTS(SELECT 1 FROM trades t
+                                  WHERE t.id=x.trade_id AND t.broker=x.broker AND t.symbol=x.symbol
+                                    AND t.status='CLOSED')))
+                """)) {
+            for (int i = 1; i <= 5; i++) q.setString(i, broker);
+            try (var r = q.executeQuery()) {
+                if (!r.next()) throw new IllegalStateException("No EOD intent verification result");
+                return r.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify durable EOD obligations", e);
         } finally { lock.unlockRead(stamp); }
     }
 
@@ -1810,6 +1847,48 @@ public class TradeDatabase implements AutoCloseable {
             if (q.executeUpdate() != 1) throw new IllegalStateException("Amendment ownership changed");
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist exit amendment acknowledgement", e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
+    /**
+     * Compare and remove only the amendment/lot just reconciled by the caller against
+     * authoritative terminal zero-fill broker evidence. Never use this for a pending
+     * or partial execution, and never remove the separate urgent-exit incident here.
+     */
+    public boolean releaseTerminalNoFillAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                  String broker, String symbol) {
+        if (amendment == null || lot == null || amendment.lotId() != lot.id()
+                || !symbol.equals(lot.symbol()) || lot.entryClientId() == null
+                || lot.exitClientId() != null || lot.alreadySold() != 0
+                || lot.observedTargetId() != null || lot.observedTargetQty() != 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var q = connection.prepareStatement("""
+                DELETE FROM protected_exit_amendments
+                WHERE lot_id=? AND parent_id=? AND take_profit_id=? AND stop_id=?
+                  AND client_id=? AND replacement_id IS ? AND target_price=?
+                  AND EXISTS (SELECT 1 FROM trades t WHERE t.id=protected_exit_amendments.lot_id
+                    AND t.status='OPEN' AND t.broker=? AND t.symbol=?
+                    AND t.entry_client_order_id=? AND t.quantity=?
+                    AND coalesce(t.partial_qty_sold,0)=0
+                    AND t.observed_take_profit_id IS NULL
+                    AND coalesce(t.observed_take_profit_qty,0)=0)
+                  AND (SELECT COUNT(*) FROM trades t
+                    WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? AND x.symbol=?)
+                """)) {
+            q.setLong(1, amendment.lotId());
+            q.setString(2, amendment.parentId()); q.setString(3, amendment.takeProfitId());
+            q.setString(4, amendment.stopId()); q.setString(5, amendment.clientId());
+            q.setString(6, amendment.replacementId());
+            q.setString(7, amendment.targetPrice());
+            q.setString(8, broker); q.setString(9, symbol);
+            q.setString(10, lot.entryClientId()); q.setDouble(11, lot.quantity());
+            q.setString(12, broker); q.setString(13, symbol);
+            q.setString(14, broker); q.setString(15, symbol);
+            return q.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot release reconciled exit amendment", e);
         } finally { lock.unlockWrite(stamp); }
     }
 
@@ -2710,3 +2789,4 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 }
+

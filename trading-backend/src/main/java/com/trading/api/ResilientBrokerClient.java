@@ -133,15 +133,6 @@ public class ResilientBrokerClient {
         submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
     }
 
-    /** A discretionary full-position exit retains its strategy floor and exchange deadline. */
-    public void placeProfitTargetSellBefore(String symbol, double qty, java.math.BigDecimal floor, java.time.Instant deadline) {
-        java.util.Objects.requireNonNull(deadline);
-        double price = java.util.Objects.requireNonNull(floor).doubleValue();
-        if (!hasDurableSellSafety() || !Double.isFinite(price) || price <= 0
-                || floor.scale() != 2) throw new IllegalStateException("Invalid durable profit target floor");
-        submitSafelyTrackedSell(symbol, qty, "limit", "day", price, false, deadline);
-    }
-
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker,
                                          java.time.Instant deadline) {

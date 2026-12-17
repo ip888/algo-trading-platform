@@ -53,6 +53,54 @@ class ProtectedExitAmendmentTest {
         return legs.deepCopy();
     }
 
+    @Test void softwareTargetAmendmentNeverCancelsStopOrReportsFill() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            Instant deadline = Instant.now().plusSeconds(60);
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), eq(deadline)))
+                    .thenAnswer(call -> leg("replacement", "limit").put("replaces", "tp")
+                            .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100"));
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2, orders, deadline, new BigDecimal("100")));
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_PENDING,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2, orders, deadline, new BigDecimal("100")));
+            verify(broker, times(1)).amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), eq(deadline));
+            verify(broker, never()).cancelOrder(anyString());
+            assertEquals(1, db.openReconciliationLots("alpaca").size());
+        }
+    }
+
+    @Test void softwareTargetNeverCrossesMinimumOrDuplicatesNativeLimit() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            Instant deadline = Instant.now().plusSeconds(60);
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.WAITING_FOR_EXECUTABLE_PRICE,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2, orders, deadline, new BigDecimal("100.01")));
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.NATIVE_TARGET_WORKING,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2, orders, deadline, new BigDecimal("102")));
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.requestProfitTarget(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().minusSeconds(5), BigDecimal.ONE));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+        }
+    }
+
+    @Test void nativeObservationDistinguishesHigherTargetFromPartialOrUnknown() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            assertEquals(ProtectedExitAmendment.NativeTargetObservation.TARGET_ABOVE_STRATEGY,
+                    ProtectedExitAmendment.observeProfitTarget(orders, "SPY", 2, new BigDecimal("100")));
+            assertEquals(ProtectedExitAmendment.NativeTargetObservation.TARGET_AT_OR_BELOW_STRATEGY,
+                    ProtectedExitAmendment.observeProfitTarget(orders, "SPY", 2, new BigDecimal("102")));
+            ((ObjectNode) orders.get(0)).put("status", "partially_filled").put("filled_qty", "1");
+            assertEquals(ProtectedExitAmendment.NativeTargetObservation.UNKNOWN_OR_PARTIAL,
+                    ProtectedExitAmendment.observeProfitTarget(orders, "SPY", 2, new BigDecimal("102")));
+            assertEquals(ProtectedExitAmendment.NativeTargetObservation.UNKNOWN_OR_PARTIAL,
+                    ProtectedExitAmendment.observeProfitTarget(null, "SPY", 2, new BigDecimal("102")));
+            verify(broker, never()).cancelOrder(anyString());
+        }
+    }
+
     @Test void linkedLimitAmendedOnceStopUntouchedAndLotStillOpen() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             var orders = setup(db);

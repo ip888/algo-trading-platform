@@ -1386,25 +1386,10 @@ final class ExitEvaluator {
 
                         logger.info("{} Calling client.placeOrder({}, {}, sell, {}, {}, {})", profilePrefix, symbol, qty,
                             tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
-                        if (durable) {
-                            var floor = profitFloor(entryPrice, takeProfitPercent);
-                            // The original strategy floor is not permission to send a
-                            // market SELL below it on stale inventory/quotes.
-                            synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
-                                if (!Instant.now().isBefore(discretionaryDeadline)
-                                        || riskGate.urgentExitQueue().containsKey(brokerName + ":" + symbol)
-                                        || database.hasPendingExitAmendment(brokerName, symbol)
-                                        || database.unresolvedUrgentExits(brokerName).stream()
-                                            .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol()))) continue;
-                                if (!prepareLiveExitLocked(profilePrefix, symbol, null, null, discretionaryDeadline)) continue;
-                                client.placeProfitTargetSellBefore(symbol, qty, floor, discretionaryDeadline);
-                            }
-                        } else {
-                            client.placeOrder(symbol, qty, "sell", tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
-                        }
+                        client.placeOrder(symbol, qty, "sell", tpDecision.orderType(), tpDecision.timeInForce(), tpDecision.limitPrice());
                         double fillPrice = filledExitPrice(symbol, currentPrice);
                         TradingWebSocketHandler.broadcastOrderUpdate(
-                            profile.name(), symbol, qty, "sell", durable ? "limit" : tpDecision.orderType(), "filled", fillPrice);
+                            profile.name(), symbol, qty, "sell", tpDecision.orderType(), "filled", fillPrice);
                         logger.info("{} ✅ Order API call completed for {}", profilePrefix, symbol);
 
                         // Calculate actual P&L in dollars
@@ -1474,7 +1459,14 @@ final class ExitEvaluator {
                         .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol()))) return true;
             var orders = client.getOpenOrders(symbol);
             if (orders == null || !orders.isArray()) return true;
-            if (orders.isEmpty()) return false;
+            if (orders.isEmpty()) {
+                // The durable generic SELL gateway deliberately converts LIMIT to
+                // MARKET. It cannot guarantee a discretionary TP floor. Never
+                // send such a SELL as a substitute for a missing linked bracket;
+                // independent protective/urgent exit logic remains available.
+                logger.warn("{} {} protected TP deferred: no linked native orders", prefix, symbol);
+                return true;
+            }
             var floor = profitFloor(entryPrice, targetPercent);
             var state = ProtectedExitAmendment.observeProfitTarget(orders, symbol, qty, floor);
             logger.info("{} {} TP broker order state: {}", prefix, symbol, state);

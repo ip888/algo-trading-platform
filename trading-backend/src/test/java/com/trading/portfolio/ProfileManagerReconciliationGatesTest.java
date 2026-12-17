@@ -66,6 +66,37 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertTrue(invokeReconcile());
     }
 
+    @Test void protectedProfitTargetRequiresDeadlineAndNeverSupersedesPendingAmendment() throws Exception {
+        var exits = (ExitEvaluator) getField("exitEvaluator");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, null));
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().minusSeconds(1)));
+        when(mockDatabase.hasPendingExitAmendment("alpaca", "SPY")).thenReturn(true);
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().plusSeconds(60)));
+        assertThrows(IllegalStateException.class, () -> exits.raiseBrokerStop("SPY", 100, 2));
+        verify(mockClient, never()).getOpenOrders("SPY");
+        verify(mockClient, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+        verify(mockClient, never()).replaceOrder(anyString(), any(), any(), any());
+    }
+
+    @Test void currentNativeProfitTargetOrPartialNeverCreatesAnotherSell() throws Exception {
+        var exits = (ExitEvaluator) getField("exitEvaluator");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        var orders = MAPPER.readTree("""
+                [{"id":"target","symbol":"SPY","side":"sell","type":"limit","status":"new",
+                  "qty":"2","filled_qty":"0","limit_price":"101"},
+                 {"id":"stop","symbol":"SPY","side":"sell","type":"stop","status":"new",
+                  "qty":"2","filled_qty":"0","stop_price":"99"}]
+                """);
+        when(mockClient.getOpenOrders("SPY")).thenReturn(orders);
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().plusSeconds(60)));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) orders.get(0))
+                .put("status", "partially_filled").put("filled_qty", "1");
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().plusSeconds(60)));
+        verify(mockClient, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void heldAmendmentNeverFallsBackToOriginalBracketOrUnlinkedHistory() throws Exception {
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
         var amendment = new TradeDatabase.ExitAmendment(1, "parent", "target", "stop",

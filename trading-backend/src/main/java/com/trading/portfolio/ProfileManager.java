@@ -710,7 +710,7 @@ public class ProfileManager implements Runnable {
             String.format("%.2f", buyingPower), 
             String.format("%.2f", equity));
         
-        checkExistingPositionExits(profilePrefix);
+        checkExistingPositionExits(profilePrefix, Double.isFinite(currentVix) && currentVix > 0);
 
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
@@ -1171,6 +1171,10 @@ public class ProfileManager implements Runnable {
     }
 
     private void checkExistingPositionExits(String profilePrefix) {
+        checkExistingPositionExits(profilePrefix, false);
+    }
+
+    private void checkExistingPositionExits(String profilePrefix, boolean currentAnalysisAvailable) {
         // ========== CHECK ALL ALPACA POSITIONS FOR RISK EXITS ==========
         // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
         // even when the portfolio-level stop loss has been triggered
@@ -1182,7 +1186,22 @@ public class ProfileManager implements Runnable {
             // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
             // This ensures positions from previous regimes are still monitored for exits
             // Runs before portfolio halt to guarantee protective exits always execute
-            if (guardedRegularMarketOpen()) exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+            if (guardedRegularMarketOpen()) {
+                if (!client.hasDurableSellSafety()) {
+                    exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+                } else if (currentAnalysisAvailable) {
+                    var now = Instant.now();
+                    var calendar = calendarForEod(now);
+                    if (calendar != null && calendar.isPresent()) {
+                        var session = calendar.get();
+                        var cutoff = config.isEodExitEnabled() ? session.deadline() : session.close();
+                        if (!now.isBefore(session.open()) && now.isBefore(cutoff)
+                                && brokerConfirmsEodMarketOpen(session.close())) {
+                            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix, cutoff);
+                        }
+                    }
+                }
+            }
         } else {
             logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
         }
@@ -2028,11 +2047,28 @@ public class ProfileManager implements Runnable {
                 var lots = database.openReconciliationLots(brokerName);
                 var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
+                    var amendment = database.getExitAmendment(lot.id());
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
                         if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
                             unresolved.add(lot.symbol());
+                        } else if (amendment != null) {
+                            // A durable replacement is not a fill. Until the exact amended
+                            // chain is reconciled, hold new entries and never fall back to
+                            // the original bracket or an unlinked history match.
+                            unresolved.add(lot.symbol());
+                            if (held.getFirst().quantity() < lot.quantity()) {
+                                var partial = FlatExitReconciliation.amendedPartialTakeProfit(
+                                        client, lot, held.getFirst().quantity(), amendment);
+                                if (partial.isPresent()) {
+                                    var evidence = partial.get();
+                                    // Preserve cumulative fill evidence even if the residual
+                                    // stop remains unverified; the unresolved flag stays set.
+                                    database.checkpointAmendedPartialTakeProfit(brokerName, lot, amendment,
+                                            evidence.orderId(), evidence.quantity(), evidence.averagePrice());
+                                }
+                            }
                         } else if (lot.entryClientId() != null && lot.exitClientId() == null && lot.alreadySold() == 0
                                 && held.getFirst().quantity() < lot.quantity()) {
                             var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
@@ -2047,7 +2083,6 @@ public class ProfileManager implements Runnable {
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
-                    var amendment = database.getExitAmendment(lot.id());
                     var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
                             ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
                     // Only genuinely unlinked, broker-flat lots may use history. Rejected
@@ -2058,15 +2093,16 @@ public class ProfileManager implements Runnable {
                         legacyHistoryCandidates.add(lot.id());
                     }
                     var fill = amendment != null
-                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
-                                    amendment.stopId(), amendment.clientId(), amendment.replacementId())
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment)
                             : legacyIntent != null
                                 ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
                                 : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
-                    boolean closed = legacyIntent == null
-                            ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
+                    boolean closed = amendment != null
+                            ? database.closeReconciledAmendedLot(brokerName, lot, amendment, execution.time(), execution.price())
+                            : legacyIntent == null
+                                ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
                             : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
                                     legacyIntent.clientOrderId());
                     if (!closed) continue;

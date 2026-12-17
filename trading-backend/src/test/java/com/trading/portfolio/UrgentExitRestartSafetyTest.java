@@ -90,6 +90,53 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         }
         verifyNoInteractions(broker);
     }
+    @Test void brokerFlatDoesNotResolveUrgentIncidentWithUnreconciledLocalLot(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(broker.getPositions()).thenReturn(List.of());
+        when(broker.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+        try (var db = new TradeDatabase(directory.resolve("local-open.db").toString())) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
+                    100, 2, 99, 102);
+            db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "urgent full exit");
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            assertTrue(db.hasOpenTrade("SPY", "alpaca"), "The gate must not close or archive the lot");
+            assertFalse(db.claimBrokerEntryIntent("alpaca", "QQQ", "new-buy", 1, 99, 101));
+        }
+        verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(), anyString(), anyString(), any(), anyString());
+    }
+
+    @Test void urgentResolutionCasRequiresKnownTerminalLocalHistory(@TempDir Path directory) throws Exception {
+        String path = directory.resolve("local-history.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
+                    100, 2, 99, 102);
+            db.rememberUrgentExit("alpaca", "SPY", java.time.Instant.parse("2026-12-17T16:00:00Z").toEpochMilli(), "urgent full exit");
+            var incident = db.unresolvedUrgentExits("alpaca").getFirst();
+            assertFalse(db.resolveUrgentExit(incident));
+            try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path);
+                 var stmt = conn.createStatement()) {
+                stmt.executeUpdate("UPDATE trades SET status='UNKNOWN' WHERE symbol='SPY'");
+                assertFalse(db.resolveUrgentExit(incident));
+                stmt.executeUpdate("UPDATE trades SET status='CANCELLED',exit_time='invalid' WHERE symbol='SPY'");
+                assertFalse(db.resolveUrgentExit(incident));
+                stmt.executeUpdate("UPDATE trades SET exit_time='2026-12-16T16:00:00' WHERE symbol='SPY'");
+                assertFalse(db.resolveUrgentExit(incident), "Timezone-less cancellation is not proven historical");
+                stmt.executeUpdate("UPDATE trades SET exit_time='2026-12-17T16:01:00Z' WHERE symbol='SPY'");
+                assertFalse(db.resolveUrgentExit(incident), "Cancellation after trigger is not historical evidence");
+                stmt.executeUpdate("UPDATE trades SET exit_time='2026-12-16T16:00:00Z',entry_client_order_id='older-buy' WHERE symbol='SPY'");
+                assertFalse(db.resolveUrgentExit(incident), "Cancellation linked to broker entry needs reconciliation");
+                stmt.executeUpdate("UPDATE trades SET entry_client_order_id=NULL WHERE symbol='SPY'");
+                assertTrue(db.resolveUrgentExit(incident), "Only a valid older, unlinked, non-executed audit row is ignored");
+            }
+            assertTrue(db.unresolvedUrgentExits("alpaca").isEmpty());
+        }
+    }
+
     @Test void unknownOrExpiredUrgentDeadlineDoesNotSubmitOrClearQueue(@TempDir Path directory) throws Exception {
         var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         try (var db = new TradeDatabase(directory.resolve("deadline.db").toString())) {

@@ -53,13 +53,16 @@ class LinkedFlatExitTest {
                 .put("side","buy").put("order_class","bracket").put("status","filled")
                 .put("symbol","SPY").put("qty","2").put("filled_qty","2");
         var legs = parent.putArray("legs");
-        legs.add(sale());
+        legs.add(sale().put("type", "stop"));
         var sibling = legs.addObject().put("id","tp").put("symbol","SPY").put("side","sell")
-                .put("status","pending_cancel").put("filled_qty","0");
+                .put("type","limit").put("status","pending_cancel").put("filled_qty","0");
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
         assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
         sibling.put("status","canceled");
+        sibling.remove("type");
+        assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
+        sibling.put("type","limit");
         assertEquals(99,FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).orElseThrow().price());
     }
 
@@ -68,8 +71,8 @@ class LinkedFlatExitTest {
                 .put("side","buy").put("order_class","bracket").put("status","filled")
                 .put("symbol","SPY").put("qty","2").put("filled_qty","2");
         var legs = parent.putArray("legs");
-        var stop = sale().put("id", "stop").put("qty", "1").put("filled_qty", "1");
-        var target = sale().put("id", "target").put("status", "canceled")
+        var stop = sale().put("id", "stop").put("type", "stop").put("qty", "1").put("filled_qty", "1");
+        var target = sale().put("id", "target").put("type", "limit").put("status", "canceled")
                 .put("filled_qty", "1").put("filled_avg_price", "105").put("canceled_at", sold.toString());
         legs.add(stop).add(target);
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
@@ -215,9 +218,9 @@ class LinkedFlatExitTest {
                 .put("side", "buy").put("order_class", "bracket").put("status", "filled")
                 .put("symbol", "SPY").put("qty", "2").put("filled_qty", "2");
         var legs = parent.putArray("legs");
-        var target = sale().put("id", "target").put("status", "canceled").put("filled_qty", "1")
+        var target = sale().put("id", "target").put("type", "limit").put("status", "canceled").put("filled_qty", "1")
                 .put("filled_avg_price", "105").put("canceled_at", sold.toString());
-        legs.add(target).add(sale().put("id", "stop").put("qty", "1").put("filled_qty", "1"));
+        legs.add(target).add(sale().put("id", "stop").put("type", "stop").put("qty", "1").put("filled_qty", "1"));
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
         var checkpoint = new ReconciliationLot(1, "SPY", opened, 100, 2, 0, "entry", null,

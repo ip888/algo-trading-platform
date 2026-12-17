@@ -1737,10 +1737,33 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
-    /** A repeated journal write invalidates any older broker snapshot, including after delete/reinsert. */
+    /**
+     * A repeated journal write invalidates any older broker snapshot, including after delete/reinsert.
+     * Broker flatness does not prove the corresponding local lot was reconciled. Check the
+     * terminal local state atomically with the generation CAS; never close or archive a lot here.
+     */
     public boolean resolveUrgentExit(UrgentExitIncident sampled) {
         long stamp = lock.writeLock();
-        try (var ps = connection.prepareStatement("DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?")) {
+        try (var ps = connection.prepareStatement("""
+                DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM trades t
+                    WHERE t.symbol=urgent_exit_incidents.symbol COLLATE NOCASE
+                      AND (t.broker=urgent_exit_incidents.broker COLLATE NOCASE
+                           OR t.broker IS NULL OR trim(t.broker)='')
+                      AND NOT (t.status IS 'CLOSED' OR (
+                          t.status IS 'CANCELLED'
+                          AND substr(t.exit_time,-1,1) IS 'Z' AND substr(t.entry_time,-1,1) IS 'Z'
+                          AND COALESCE(julianday(t.exit_time) >= julianday(t.entry_time), 0)
+                          AND COALESCE(julianday(t.exit_time) < julianday(urgent_exit_incidents.first_failed_ms / 1000.0, 'unixepoch'), 0)
+                          AND t.entry_client_order_id IS NULL AND t.exit_price IS NULL AND t.pnl IS NULL
+                          AND t.partial_qty_sold IS 0.0 AND t.observed_take_profit_qty IS 0.0
+                          AND t.observed_take_profit_id IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=t.id)
+                          AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.trade_id=t.id)
+                      ))
+                )
+                """)) {
             ps.setString(1, sampled.broker());
             ps.setString(2, sampled.symbol());
             ps.setString(3, sampled.generation());

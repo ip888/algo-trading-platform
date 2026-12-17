@@ -97,6 +97,8 @@ def require_prepare_state(result):
     require_release_state(result)
     if result.get("alpaca_market_open") is not False:
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
+    if result.get("admin_token_configured") is not True:
+        fail("Release requires the existing protected dashboard admin credential")
 
 
 def maintenance_source(mode, deployment_id):
@@ -166,19 +168,9 @@ def prepare():
     source = Path(__file__).with_name("production_readonly.py").read_text()
     initial = execute(token, machine, source)
     deployment_id=sha+'-'+secrets.token_hex(8)
-    archive = (initial.get("db_broker_intents_clear") is False
-               and os.environ.get("GITHUB_JOB") == "production-deploy"
-               and os.environ.get("GITHUB_REF") == "refs/heads/main"
-               and os.environ.get("GITHUB_EVENT_NAME") == "push")
-    if archive:
-        require_health(initial, flat=True)
-        require_no_exit_obligations(initial)
-        if initial.get("alpaca_market_open") is not False:
-            fail("Archive requires a closed regular session")
-        check_archive(token, machine, source, None, deployment_id)
-        print(json.dumps({"read_only_archive_evidence_verified": True}))
-    else:
-        require_prepare_state(initial)
+    # Release must never archive or reset journals to manufacture readiness.
+    # Even a normal main push requires empty reconciled journals before maintenance.
+    require_prepare_state(initial)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
     drained=execute(token,machine,maintenance_source('prepare',deployment_id))
@@ -187,9 +179,8 @@ def prepare():
     maintenance_id=drained.get('maintenance_id','')
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
-    if archive:
-        check_archive(token, machine, source, maintenance_id, deployment_id)
-        print(json.dumps({"reviewed_archive_and_restore_verified": True}))
+    if drained.get("admin_token_configured") is not True:
+        fail("Release requires the existing protected dashboard admin credential")
     # Exposure and market status may change while completed cycles drain.
     require_prepare_state(execute(token, machine, source))
     backup_source = '''import json,os,sqlite3,time
@@ -220,15 +211,6 @@ print(json.dumps({'completed':True,'backup_ok':ok}))
     # GitHub masks these pre-existing secret values; write them only to the runner's env file.
     with open(os.environ["GITHUB_ENV"], "a") as file:
         file.write("FLY_API_TOKEN=" + token + "\nFLY_ACCESS_TOKEN=" + token + "\n")
-    if not drained.get('admin_token_configured'):
-        # Stage only: never restart the old process while it holds the maintenance lock.
-        admin=secrets.token_hex(32)
-        env=os.environ.copy();env['FLY_API_TOKEN']=token;env['FLY_ACCESS_TOKEN']=token
-        staged=subprocess.run(['flyctl','secrets','set','--app',probe.APP,'--stage','TRADING_ADMIN_TOKEN=-'],
-            input=admin.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-        if staged.returncode:
-            private_diagnostic({'stage_error':staged.stderr.decode(errors='replace')})
-            fail('Could not stage protected dashboard admin credential')
     print(json.dumps({"release_preflight_passed": True, "sqlite_backup_verified": True}))
 
 
@@ -330,3 +312,4 @@ if __name__ == "__main__":
         # Exception text from network/SQLite APIs can contain private data; do not print it.
         print(json.dumps({"release_failed": True, "error_type": type(error).__name__}))
         raise SystemExit(1)
+

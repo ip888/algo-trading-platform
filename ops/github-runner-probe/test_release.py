@@ -83,7 +83,8 @@ class ReleaseGatesTest(unittest.TestCase):
                 execute.assert_called_once()
                 maintenance.assert_not_called()
 
-    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
     def test_unresolved_or_unknown_intent_state_blocks_maintenance_on_flat_account(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
@@ -93,11 +94,13 @@ class ReleaseGatesTest(unittest.TestCase):
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={
                         **healthy, "alpaca_market_open": False, "db_broker_intents_clear": intent_state
-                    }) as execute, patch.object(release, "maintenance_source") as maintenance:
+                    }) as execute, patch.object(release, "maintenance_source") as maintenance, \
+                    patch.object(release, "check_archive") as archive:
                 with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
                     release.prepare()
                 execute.assert_called_once()
                 maintenance.assert_not_called()
+                archive.assert_not_called()
 
     def test_readonly_probe_checks_both_intent_journals_and_handles_older_schema(self):
         script = Path(release.__file__).with_name("production_readonly.py")
@@ -139,7 +142,9 @@ class ReleaseGatesTest(unittest.TestCase):
                         patch.object(release, "execute", return_value=result) as execute, \
                         patch.object(release, "maintenance_source") as maintenance, \
                         patch.object(release, "check_archive") as archive:
-                    with self.assertRaisesRegex(RuntimeError, "reconciled urgent exits and protected amendments"):
+                    error = ("reconciled urgent exits and protected amendments" if broker_intents_clear
+                             else "verified empty SQLite broker intent journals")
+                    with self.assertRaisesRegex(RuntimeError, error):
                         release.prepare()
                     execute.assert_called_once()
                     maintenance.assert_not_called()
@@ -196,7 +201,9 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear"), True)
         healthy["alpaca_market_open"] = False
-        drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
+        healthy["admin_token_configured"] = True
+        drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16,
+                   "admin_token_configured": True}
         for after_drain, error in (
                 ({"account_flat": False}, "Release health gate failed"),
                 ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
@@ -204,7 +211,9 @@ class ReleaseGatesTest(unittest.TestCase):
                 ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
                 ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
                 ({"alpaca_market_open": True}, "regular stock session is closed"),
-                ({"alpaca_market_open": None}, "regular stock session is closed")):
+                ({"alpaca_market_open": None}, "regular stock session is closed"),
+                ({"admin_token_configured": False}, "existing protected dashboard admin credential"),
+                ({"admin_token_configured": None}, "existing protected dashboard admin credential")):
             with self.subTest(after_drain=after_drain), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, **after_drain}]) as execute:
@@ -214,6 +223,36 @@ class ReleaseGatesTest(unittest.TestCase):
                 first, maintenance, second = [call.args[2] for call in execute.call_args_list]
                 self.assertEqual(first, second)
                 self.assertNotEqual(first, maintenance)
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
+    def test_production_release_never_stages_admin_credential_or_treats_unknown_as_configured(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid", "orders_response_complete",
+                                 "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear",
+                                 "db_broker_intents_clear", "admin_token_configured"), True)
+        healthy["alpaca_market_open"] = False
+        for credential_state in (False, None, 1, "true"):
+            for after_drain in (False, True):
+                state = {**healthy, "admin_token_configured": credential_state}
+                drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16,
+                           "admin_token_configured": credential_state}
+                replies = [healthy, drained] if after_drain else [state]
+                with self.subTest(credential_state=credential_state, after_drain=after_drain), \
+                        patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                        patch.object(release, "execute", side_effect=replies) as execute, \
+                        patch.object(release, "maintenance_source") as maintenance, \
+                        patch.object(release, "STATE") as saved, \
+                        patch.object(release, "check_archive") as archive, \
+                        patch.object(release.subprocess, "run") as process:
+                    with self.assertRaisesRegex(RuntimeError, "existing protected dashboard admin credential"):
+                        release.prepare()
+                    self.assertEqual(2 if after_drain else 1, execute.call_count)
+                    if not after_drain:
+                        maintenance.assert_not_called()
+                    archive.assert_not_called()
+                    process.assert_not_called()
+                    saved.write_text.assert_not_called()
 
     def test_readonly_probe_verifies_persistent_maintenance_owner(self):
         owner = "a" * 40 + "-" + "b" * 16
@@ -252,6 +291,7 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
                                  "db_broker_intents_clear", "db_exit_obligations_clear", "entries_paused", "maintenance_owner_verified"), True)
         healthy["alpaca_market_open"] = False
+        healthy["admin_token_configured"] = True
         state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume",
                  "deployment_id": "a" * 40 + "-" + "b" * 16}
         with patch.object(release, "STATE") as saved, \
@@ -268,6 +308,8 @@ class ReleaseGatesTest(unittest.TestCase):
                     ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
                     ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
                     ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
+                    ({"admin_token_configured": False}, "existing protected dashboard admin credential"),
+                    ({"admin_token_configured": None}, "existing protected dashboard admin credential"),
                     ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
                     ({"entries_paused": False}, "entry pause immediately before deploy")):
                 with self.subTest(override=override):
@@ -354,3 +396,4 @@ class ReleaseGatesTest(unittest.TestCase):
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):
             with self.subTest(reply=reply), patch.object(probe, "http", return_value=(200, reply)), self.assertRaises(RuntimeError):
                 release.execute("dummy-token", self.machine(), "print('test')")
+

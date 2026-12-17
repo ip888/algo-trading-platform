@@ -71,12 +71,26 @@ class AlpacaTransportDeadlineTest {
             assertInstanceOf(BrokerMutationBarrier.MutationFrozen.class, cancelAllError.getCause());
             verifyNoInteractions(transport);
 
-            @SuppressWarnings("unchecked")
-            HttpResponse<String> readResponse = mock(HttpResponse.class);
-            when(readResponse.statusCode()).thenReturn(200);
-            when(readResponse.body()).thenReturn("{\"status\":\"ACTIVE\"}");
+            // Avoid inline-mocking the JDK HttpResponse interface on Java 25.
+            // The injected transport returns an entirely local response.
             when(transport.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-                    .thenReturn(readResponse);
+                    .thenAnswer(call -> new HttpResponse<String>() {
+                        private final HttpRequest request = call.getArgument(0);
+                        public int statusCode() { return 200; }
+                        public HttpRequest request() { return request; }
+                        public java.util.Optional<HttpResponse<String>> previousResponse() {
+                            return java.util.Optional.empty();
+                        }
+                        public java.net.http.HttpHeaders headers() {
+                            return java.net.http.HttpHeaders.of(java.util.Map.of(), (name, value) -> true);
+                        }
+                        public String body() { return "{\"status\":\"ACTIVE\"}"; }
+                        public java.util.Optional<javax.net.ssl.SSLSession> sslSession() {
+                            return java.util.Optional.empty();
+                        }
+                        public java.net.URI uri() { return request.uri(); }
+                        public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
+                    });
             assertEquals("ACTIVE", second.getAccount().path("status").asText());
             verify(transport).send(argThat(request -> "GET".equals(request.method())), any(HttpResponse.BodyHandler.class));
             verifyNoMoreInteractions(transport);

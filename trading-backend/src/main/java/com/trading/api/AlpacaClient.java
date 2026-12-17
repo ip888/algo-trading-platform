@@ -28,6 +28,10 @@ public final class AlpacaClient implements BrokerClient {
     private static final Logger logger = LoggerFactory.getLogger(AlpacaClient.class);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     
+    // Shared across Alpaca clients in this process. Admission is open by
+    // default; no release or maintenance endpoint activates it in this PR.
+    static final BrokerMutationBarrier MUTATIONS = new BrokerMutationBarrier();
+
     private final HttpClient httpClient;
     private final Config config;
     private final ObjectMapper objectMapper;
@@ -806,7 +810,17 @@ public final class AlpacaClient implements BrokerClient {
             default -> throw new IllegalArgumentException(String.format("Unsupported HTTP method: %s", method));
         };
 
-        var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        // Acquire immediately before transport dispatch, after rate limiting.
+        // GET remains available to read-only observation during a future drain.
+        // A returned transport permit is not proof of terminal broker state.
+        final HttpResponse<String> response;
+        if ("GET".equals(request.method())) {
+            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        } else {
+            try (var permit = MUTATIONS.enterMutation()) {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            }
+        }
 
         if (response.statusCode() >= 200 && response.statusCode() < 300) {
             // Success - record for adaptive rate limiting

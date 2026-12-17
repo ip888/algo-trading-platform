@@ -16,7 +16,7 @@ import static org.mockito.ArgumentMatchers.*;
 
 class AlpacaTransportDeadlineTest {
     private final Instant deadline = Instant.parse("2026-12-17T21:00:00Z");
-    private final HttpClient transport = mock(HttpClient.class);
+    private final HttpClient transport = mock(HttpClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
 
     private AlpacaClient client() {
         Config config = mock(Config.class);

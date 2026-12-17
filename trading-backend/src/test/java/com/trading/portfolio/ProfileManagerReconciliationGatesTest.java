@@ -93,6 +93,8 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         ((com.fasterxml.jackson.databind.node.ObjectNode) orders.get(0))
                 .put("status", "partially_filled").put("filled_qty", "1");
         assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().plusSeconds(60)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.createArrayNode());
+        assertTrue(exits.handleProtectedProfitTarget("[MAIN]", "SPY", 2, 100, 1, Instant.now().plusSeconds(60)));
         verify(mockClient, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
         verify(mockClient, never()).cancelOrder(anyString());
     }

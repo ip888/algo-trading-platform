@@ -97,6 +97,8 @@ def require_prepare_state(result):
     require_release_state(result)
     if result.get("alpaca_market_open") is not False:
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
+    if result.get("alpaca_clock_fresh") is not True:
+        fail("Release requires a fresh timezone-aware Alpaca clock sample")
     if result.get("admin_token_configured") is not True:
         fail("Release requires the existing protected dashboard admin credential")
 
@@ -262,9 +264,7 @@ def verify():
             # Bound the heartbeat observation using the start of the remote read.
             sampled_after = time.monotonic()
             checked=execute(token,machine,source)
-            require_release_state(checked)
-            if checked.get('admin_token_configured') is not True:
-                fail('Protected dashboard admin credential not active')
+            require_prepare_state(checked)
             if checked.get('maintenance_active') is not True:
                 fail('New process did not retain deployment maintenance')
             # Count each completed heartbeat at most once, even if a healthy

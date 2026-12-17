@@ -4,6 +4,21 @@ import os
 from pathlib import Path
 import sqlite3
 import urllib.request
+from datetime import datetime, timezone
+
+def broker_clock_fresh(clock, now):
+    if not isinstance(clock, dict) or type(clock.get("is_open")) is not bool:
+        return False
+    raw = clock.get("timestamp")
+    if not isinstance(raw, str):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            return False
+        return abs((timestamp.astimezone(timezone.utc) - now).total_seconds()) <= 30
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 expected_maintenance_id = None
 result = {}
@@ -90,8 +105,10 @@ try:
         clock = get("/v2/clock")
         is_open = clock.get("is_open") if isinstance(clock, dict) else None
         result["alpaca_market_open"] = is_open if type(is_open) is bool else None
+        result["alpaca_clock_fresh"] = broker_clock_fresh(clock, datetime.now(timezone.utc))
     except Exception:
         result["alpaca_market_open"] = None
+        result["alpaca_clock_fresh"] = False
 except Exception:
     result["alpaca_live_read_access"] = False
 

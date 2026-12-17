@@ -201,6 +201,7 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear"), True)
         healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
         healthy["admin_token_configured"] = True
         drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16,
                    "admin_token_configured": True}
@@ -232,6 +233,7 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear",
                                  "db_broker_intents_clear", "admin_token_configured"), True)
         healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
         for credential_state in (False, None, 1, "true"):
             for after_drain in (False, True):
                 state = {**healthy, "admin_token_configured": credential_state}
@@ -291,6 +293,7 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
                                  "db_broker_intents_clear", "db_exit_obligations_clear", "entries_paused", "maintenance_owner_verified"), True)
         healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
         healthy["admin_token_configured"] = True
         state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume",
                  "deployment_id": "a" * 40 + "-" + "b" * 16}
@@ -327,6 +330,26 @@ class ReleaseGatesTest(unittest.TestCase):
                         release.predeploy()
                     execute.assert_not_called()
 
+    def test_broker_clock_requires_recent_explicit_timezone(self):
+        import ast
+        from datetime import datetime, timezone
+        path = Path(__file__).with_name("production_readonly.py")
+        module = ast.parse(path.read_text())
+        fn = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "broker_clock_fresh")
+        ns = {"datetime": datetime, "timezone": timezone}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
+        now = datetime.fromisoformat("2026-12-17T21:01:00+00:00")
+        check = ns["broker_clock_fresh"]
+        self.assertTrue(check({"is_open": False, "timestamp": "2026-12-17T16:00:45-05:00"}, now))
+        for stamp in ("2026-12-17T21:00:00Z", "2026-12-17T21:01:00", "not-a-time", None):
+            self.assertFalse(check({"is_open": False, "timestamp": stamp}, now))
+        self.assertFalse(check({"is_open": "false", "timestamp": "2026-12-17T21:01:00Z"}, now))
+
+    def test_market_open_or_stale_clock_during_verify_keeps_maintenance(self):
+        self.check_verify_cycle_gate(intent_failure={"alpaca_market_open": True}, error="regular stock session is closed")
+        self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": False}, error="fresh timezone-aware")
+        self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": None}, error="fresh timezone-aware")
+
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()
 
@@ -355,6 +378,8 @@ class ReleaseGatesTest(unittest.TestCase):
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear",
                                  "admin_token_configured", "maintenance_active"), True)
+        healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
         sampled = []

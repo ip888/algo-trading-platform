@@ -117,7 +117,7 @@ final class FlatExitReconciliation {
         return order.path("replaces").asText("").isBlank() && order.path("replaced_by").asText("").isBlank();
     }
 
-    private static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot, String entryId) {
+    static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot, String entryId) {
         var entry = broker.getOrderByClientOrderId(entryId);
         if (!identified(entry, entryId)) return null;
         var parent = broker.getOrderById(entry.path("id").asText());
@@ -187,7 +187,48 @@ final class FlatExitReconciliation {
         }
     }
 
+    /** Checkpoint a cumulative native fill on the exact current limit successor. */
+    static Optional<PartialTakeProfit> amendedPartialTakeProfit(ResilientBrokerClient broker,
+            ReconciliationLot lot, double remainingQuantity, com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
+        if (!Double.isFinite(remainingQuantity) || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) {
+            return Optional.empty();
+        }
+        try {
+            var verified = ProtectedExitAmendment.verifyAmendment(broker, lot, amendment);
+            var target = verified.target();
+            var stop = verified.stop();
+            // A canceled partially filled target is evidence too, but never
+            // permission for a residual SELL. Keep the journal and require the
+            // linked stop to cover the exact remaining quantity.
+            String status = target.path("status").asText();
+            if (!"partially_filled".equals(status) && !"canceled".equals(status)) return Optional.empty();
+            var filled = new BigDecimal(target.path("filled_qty").asText());
+            var delta = BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity));
+            double average = new BigDecimal(target.path("filled_avg_price").asText()).doubleValue();
+            if (filled.compareTo(delta) != 0 || !Double.isFinite(average) || average <= 0) return Optional.empty();
+            String targetId = target.path("id").textValue();
+            if (lot.observedTargetId() != null && !lot.observedTargetId().equals(targetId)) return Optional.empty();
+            boolean stopConfirmed = "new".equals(stop.path("status").asText())
+                    && quantityMatches(stop, "qty", remainingQuantity) && quantityMatches(stop, "filled_qty", 0)
+                    && isPositivePrice(stop.path("stop_price"));
+            return Optional.of(new PartialTakeProfit(targetId, filled.doubleValue(), average, stopConfirmed));
+        } catch (RuntimeException unknown) {
+            return Optional.empty();
+        }
+    }
+
     /** The caller has verified the position is flat and the symbol has no open orders. */
+    static Optional<Fill> amendedFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
+                                      com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
+        try {
+            var verified = ProtectedExitAmendment.verifyAmendment(broker, lot, amendment);
+            return reconcileTerminalPair(verified.target(), verified.stop(), lot, now);
+        } catch (RuntimeException unknown) {
+            return Optional.empty();
+        }
+    }
+
+    /** Legacy single-hop API: retained for older callers/tests; use the durable record overload. */
     static Optional<Fill> amendedFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
                                      String oldId, String stopId, String clientId, String replacementId) {
         if (lot.exitClientId() != null || lot.alreadySold() != 0 || !Double.isFinite(lot.quantity())

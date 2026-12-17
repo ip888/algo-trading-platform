@@ -205,17 +205,29 @@ final class ExitEvaluator {
     }
 
     private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            return prepareLiveExitLocked(prefix, symbol, strategyStop, urgentQuantity, close);
+        }
+    }
+
+    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
         requireBeforeClose(close);
         if (urgentQuantity != null) {
             database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "urgent full exit requested");
         }
-        if (database.hasPendingExitAmendment(brokerName, symbol)
-                && (urgentQuantity == null || !ProtectedExitAmendment.recoverTerminalNoFill(
-                    client, database, brokerName, symbol, urgentQuantity))) {
+        boolean pending = database.hasPendingExitAmendment(brokerName, symbol);
+        if (pending && urgentQuantity == null) {
             throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
         }
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
+        if (pending && orders.isEmpty()) {
+            if (!ProtectedExitAmendment.recoverTerminalNoFill(client, database, brokerName, symbol, urgentQuantity)) {
+                throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
+            }
+            orders = client.getOpenOrders(symbol);
+            if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
+        }
         var positions = client.getPositions();
         double quantity = positions == null ? Double.NaN : positions.stream()
                 .filter(p -> symbol.equalsIgnoreCase(p.symbol()) && p.isConfirmedLong())
@@ -230,9 +242,9 @@ final class ExitEvaluator {
             }
             if (urgentQuantity != null) {
                 requireBeforeClose(close);
-                ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
+                var outcome = ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
                 TradingWebSocketHandler.broadcastActivity(prefix + " " + symbol
-                        + " urgent limit amendment acknowledged; awaiting broker fill", "WARN");
+                        + " urgent protected exit " + outcome + "; awaiting authoritative broker fill", "WARN");
                 return false;
             }
             throw new IllegalStateException("Working broker orders retained; exit requires reconciliation for " + symbol);
@@ -290,6 +302,15 @@ final class ExitEvaluator {
 
     /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
     void raiseBrokerStop(String symbol, double stopPrice, double trackedQty) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            if (client.hasDurableSellSafety() && database.hasPendingExitAmendment(brokerName, symbol)) {
+                throw new IllegalStateException("Protected exit amendment pending; preserve linked stop identity");
+            }
+            raiseBrokerStopLocked(symbol, stopPrice, trackedQty);
+        }
+    }
+
+    private void raiseBrokerStopLocked(String symbol, double stopPrice, double trackedQty) {
         if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
         double positionQty = sellableQuantity(symbol, trackedQty);
         var orders=client.getOpenOrders(symbol);
@@ -1179,6 +1200,13 @@ final class ExitEvaluator {
      * Only the MAIN profile should execute exits to avoid duplicate orders.
      */
     void checkAllPositionsForProfitTargets(String profilePrefix) {
+        checkAllPositionsForProfitTargets(profilePrefix, null);
+    }
+
+    void checkAllPositionsForProfitTargets(String profilePrefix, Instant discretionaryDeadline) {
+        boolean durable = client.hasDurableSellSafety();
+        if (durable && (discretionaryDeadline == null || !Instant.now().isBefore(discretionaryDeadline)
+                || !Double.isFinite(latestVix.getAsDouble()) || latestVix.getAsDouble() <= 0)) return;
         // PDT circuit breaker: skip sell attempts if Alpaca recently rejected with 403 PDT
         if (System.currentTimeMillis() < riskGate.staticPdtBlockedUntil()) {
             logger.debug("{} Skipping profit target checks — PDT blocked for {} more seconds",
@@ -1232,8 +1260,13 @@ final class ExitEvaluator {
                 // Calculate P&L percentage
                 double pnlPercent = ((currentPrice - entryPrice) / entryPrice) * 100.0;
 
-                // Check breakeven stop (move stop to entry at +0.3% profit)
-                checkBreakevenStop(profilePrefix, symbol, entryPrice, pnlPercent, qty);
+                // Urgent and pending durable amendments take precedence. Preserve
+                // the exact linked stop rather than replacing it ahead of a TP attempt.
+                if (durable && (riskGate.urgentExitQueue().containsKey(brokerName + ":" + symbol)
+                        || database.hasPendingExitAmendment(brokerName, symbol)
+                        || database.unresolvedUrgentExits(brokerName).stream()
+                            .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol())))) continue;
+                if (!durable) checkBreakevenStop(profilePrefix, symbol, entryPrice, pnlPercent, qty);
 
                 // ========== PHASE 2 EXIT STRATEGIES ==========
                 // Create temporary position for Phase 2 exit evaluation.
@@ -1264,13 +1297,19 @@ final class ExitEvaluator {
 
                 // Check EOD Profit Lock (Feature #23)
                 var eodDecision = phase2ExitStrategies.evaluateEODProfitLock(tempPosition, currentPrice);
-                if (eodDecision.type() != ExitStrategyManager.ExitType.NONE) {
+                if (eodDecision.type() != ExitStrategyManager.ExitType.NONE
+                        && (!durable || !eodDecision.isPartial())) {
                     logger.info("{} 🔒 EOD PROFIT LOCK: {} - {}", profilePrefix, symbol, eodDecision.reason());
 
                     try {
                         double exitQty = eodDecision.isPartial() ? eodDecision.quantity() : qty;
-                        cancelExistingOrders(profilePrefix, symbol);
-                        client.placeOrder(symbol, exitQty, "sell", "market", "day", null);
+                        if (durable) {
+                            if (exitQty != qty || !prepareLiveExit(profilePrefix, symbol, null, null, discretionaryDeadline)) continue;
+                            client.placeEodSellBefore(symbol, exitQty, discretionaryDeadline);
+                        } else {
+                            cancelExistingOrders(profilePrefix, symbol);
+                            client.placeOrder(symbol, exitQty, "sell", "market", "day", null);
+                        }
                             currentPrice = filledExitPrice(symbol, currentPrice);
 
                         double pnlDollars = (currentPrice - entryPrice) * exitQty;
@@ -1326,6 +1365,11 @@ final class ExitEvaluator {
                     logger.info("{} Attempting to place SELL order for {} qty={}", profilePrefix, symbol, qty);
 
                     try {
+                        // A native bracket is already the broker-side exit. Do not invoke
+                        // cancellation/replacement SELL against held shares. Diagnose target
+                        // mismatch explicitly; a TP acknowledgement is never a confirmed fill.
+                        if (durable && handleProtectedProfitTarget(profilePrefix, symbol, qty,
+                                entryPrice, takeProfitPercent, discretionaryDeadline)) continue;
                         // CRITICAL: Cancel any existing orders for this symbol first
                         // to free up held shares
                         logger.info("{} Canceling any existing orders for {} to free up shares", profilePrefix, symbol);
@@ -1383,6 +1427,8 @@ final class ExitEvaluator {
                         // Stack trace logged at debug level to avoid log noise
                         logger.debug("{} Full stack trace:", profilePrefix, e);
                     }
+                } else if (durable && Instant.now().isBefore(discretionaryDeadline)) {
+                    checkBreakevenStop(profilePrefix, symbol, entryPrice, pnlPercent, qty);
                 }
                 // NOTE: Stop-loss exits are intentionally NOT checked here.
                 // checkAllPositionsForRiskExits() handles stops via evaluateExit() → isStopLossHit()
@@ -1393,6 +1439,43 @@ final class ExitEvaluator {
             }
         } catch (Exception e) {
             logger.error("{} Error checking positions for profit targets: {}", profilePrefix, e.getMessage(), e);
+        }
+    }
+
+    private static java.math.BigDecimal profitFloor(double entryPrice, double targetPercent) {
+        return java.math.BigDecimal.valueOf(entryPrice).multiply(
+                java.math.BigDecimal.ONE.add(java.math.BigDecimal.valueOf(targetPercent).movePointLeft(2)))
+                .setScale(2, java.math.RoundingMode.CEILING);
+    }
+
+    /** True means the native path owns the exit, or the evidence forbids a discretionary SELL. */
+    boolean handleProtectedProfitTarget(String prefix, String symbol, double qty, double entryPrice,
+            double targetPercent, Instant deadline) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            if (deadline == null || !Instant.now().isBefore(deadline)
+                    || riskGate.urgentExitQueue().containsKey(brokerName + ":" + symbol)
+                    || database.hasPendingExitAmendment(brokerName, symbol)
+                    || database.unresolvedUrgentExits(brokerName).stream()
+                        .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol()))) return true;
+            var orders = client.getOpenOrders(symbol);
+            if (orders == null || !orders.isArray()) return true;
+            if (orders.isEmpty()) {
+                // The durable generic SELL gateway deliberately converts LIMIT to
+                // MARKET. It cannot guarantee a discretionary TP floor. Never
+                // send such a SELL as a substitute for a missing linked bracket;
+                // independent protective/urgent exit logic remains available.
+                logger.warn("{} {} protected TP deferred: no linked native orders", prefix, symbol);
+                return true;
+            }
+            var floor = profitFloor(entryPrice, targetPercent);
+            var state = ProtectedExitAmendment.observeProfitTarget(orders, symbol, qty, floor);
+            logger.info("{} {} TP broker order state: {}", prefix, symbol, state);
+            if (state == ProtectedExitAmendment.NativeTargetObservation.TARGET_ABOVE_STRATEGY) {
+                var outcome = ProtectedExitAmendment.requestProfitTarget(client, database, brokerName,
+                        symbol, qty, orders, deadline, floor);
+                logger.info("{} {} protected TP outcome: {}; not a broker fill", prefix, symbol, outcome);
+            }
+            return true;
         }
     }
 

@@ -105,6 +105,21 @@ public class ResilientBrokerClient {
         }
     }
 
+    private void dispatchTrackedSell(String symbol, double qty, String type, String tif, Double price,
+            String orderId, java.time.Instant deadline, java.util.concurrent.atomic.AtomicBoolean delegateStarted) {
+        if (deadline != null && delegate instanceof AlpacaClient alpaca) {
+            try {
+                alpaca.placeOrderTrackedBefore(symbol, qty, "sell", type, tif, price, orderId, deadline, mutationClock);
+            } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                // The concrete transport positively attested that HTTP send never started.
+                delegateStarted.set(false);
+                throw new MutationDeadlineElapsed();
+            }
+        } else {
+            delegate.placeOrderTracked(symbol, qty, "sell", type, tif, price, orderId);
+        }
+    }
+
     private void requireMutationBefore(java.time.Instant deadline) {
         if (deadline != null && !mutationClock.instant().isBefore(deadline)) {
             throw new MutationDeadlineElapsed();
@@ -211,12 +226,12 @@ public class ResilientBrokerClient {
                     if (bypassCircuitBreaker) {
                         requireMutationBefore(deadline);
                         delegateStarted.set(true);
-                        delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
+                        dispatchTrackedSell(symbol, qty, executionType, executionTif, executionLimit, orderId, deadline, delegateStarted);
                     } else {
                         executeMutation("placeOrderTracked", () -> {
                             requireMutationBefore(deadline);
                             delegateStarted.set(true);
-                            delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
+                            dispatchTrackedSell(symbol, qty, executionType, executionTif, executionLimit, orderId, deadline, delegateStarted);
                             return null;
                         });
                     }
@@ -457,7 +472,7 @@ public class ResilientBrokerClient {
             .tag("operation", operation)
             .register(meterRegistry);
         return timer.record(() -> {
-            try (var scope = beginMutationScope()) {
+            try {
                 var decorated = RateLimiter.decorateSupplier(rateLimiter,
                     CircuitBreaker.decorateSupplier(circuitBreaker, supplier));
                 T result = decorated.get();
@@ -617,9 +632,7 @@ public class ResilientBrokerClient {
         if ("sell".equalsIgnoreCase(side)) {
             submitSafelyTrackedSell(symbol, qty, type, timeInForce, limitPrice, true);
         } else {
-            try (var scope = beginMutationScope()) {
-                delegate.placeOrder(symbol, qty, side, type, timeInForce, limitPrice);
-            }
+            delegate.placeOrder(symbol, qty, side, type, timeInForce, limitPrice);
         }
     }
 
@@ -653,7 +666,19 @@ public class ResilientBrokerClient {
         return executeMutation("amendExitLimit", () -> {
             requireMutationBefore(deadline);
             try {
+                if (deadline != null && delegate instanceof AlpacaClient alpaca) {
+                    try {
+                        return alpaca.amendExitLimitBefore(orderId, clientId, price, deadline, mutationClock);
+                    } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                        // Convert only our concrete, pre-dispatch signal, outside the
+                        // ambiguous delegate exception handler below.
+                        throw beforeHttp;
+                    }
+                }
                 return delegate.amendExitLimit(orderId, clientId, price);
+            } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                if (delegate instanceof AlpacaClient) throw new MutationDeadlineElapsed();
+                throw new IllegalStateException("Amendment submission outcome unknown", beforeHttp);
             } catch (MutationDeadlineElapsed downstream) {
                 // Only this gateway's local pre-delegate check is safe to classify as never sent.
                 throw new IllegalStateException("Amendment submission outcome unknown", downstream);
@@ -691,4 +716,3 @@ public class ResilientBrokerClient {
         String state
     ) {}
 }
-

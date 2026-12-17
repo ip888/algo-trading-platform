@@ -8,6 +8,14 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class BrokerMutationBarrierTest {
+    static void awaitClosed(BrokerMutationBarrier barrier) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!barrier.admissionClosed() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertTrue(barrier.admissionClosed(), "drain must close admission before waiting");
+    }
+
     @Test void frozenRejectsNewWritesAndOnlyOwnerCanReopen() throws Exception {
         var barrier = new BrokerMutationBarrier();
         var first = barrier.tryFreeze(Duration.ZERO).orElseThrow();
@@ -23,33 +31,32 @@ class BrokerMutationBarrierTest {
 
     @Test void timeoutDoesNotClaimDrainAndReopensAdmission() throws Exception {
         var barrier = new BrokerMutationBarrier();
-        try (var pending = barrier.enterMutation()) {
-            assertTrue(barrier.tryFreeze(Duration.ZERO).isEmpty());
-            try (var next = barrier.enterMutation()) { assertNotNull(next); }
+        try (var pending = barrier.enterMutation(); var pool = Executors.newSingleThreadExecutor()) {
+            assertTrue(pool.submit(() -> barrier.tryFreeze(Duration.ZERO)).get(2, TimeUnit.SECONDS).isEmpty());
+            pool.submit(() -> {
+                try (var next = barrier.enterMutation()) { assertNotNull(next); }
+            }).get(2, TimeUnit.SECONDS);
         }
         try (var lease = barrier.tryFreeze(Duration.ZERO).orElseThrow()) {
             assertThrows(BrokerMutationBarrier.MutationFrozen.class, barrier::enterMutation);
         }
     }
 
-    @Test void freezeWaitsForAdmittedWriteAndRejectsLaterWrite() throws Exception {
+    @Test void freezeAllowsAdmittedNestedWriteButRejectsNewThreadAndWaitsForOuterScope() throws Exception {
         var barrier = new BrokerMutationBarrier();
         var pending = barrier.enterMutation();
-        var entered = new CountDownLatch(1);
-        try (var pool = Executors.newSingleThreadExecutor()) {
-            var future = pool.submit(() -> {
-                entered.countDown();
-                return barrier.tryFreeze(Duration.ofSeconds(5));
-            });
-            assertTrue(entered.await(1, TimeUnit.SECONDS));
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            boolean rejected = false;
-            while (System.nanoTime() < deadline) {
-                try (var late = barrier.enterMutation()) { Thread.yield(); }
-                catch (BrokerMutationBarrier.MutationFrozen expected) { rejected = true; break; }
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var future = pool.submit(() -> barrier.tryFreeze(Duration.ofSeconds(5)));
+            awaitClosed(barrier);
+            pool.submit(() -> assertThrows(BrokerMutationBarrier.MutationFrozen.class,
+                barrier::enterMutation)).get(2, TimeUnit.SECONDS);
+            assertFalse(future.isDone(), "outer operation has not returned");
+            // A previously admitted operation must be able to complete its
+            // nested HTTP send even if freeze started after its durable claim.
+            try (var transport = barrier.enterMutation()) {
+                assertFalse(future.isDone());
             }
-            assertTrue(rejected, "drain must close admission before waiting");
-            assertFalse(future.isDone(), "existing write has not returned");
+            assertFalse(future.isDone(), "transport ended but durable acknowledgement may remain");
             pending.close();
             try (var lease = future.get(2, TimeUnit.SECONDS).orElseThrow()) {
                 assertThrows(BrokerMutationBarrier.MutationFrozen.class, barrier::enterMutation);
@@ -60,10 +67,10 @@ class BrokerMutationBarrierTest {
     @Test void permitDoubleCloseCannotFalselyDrainAnotherWrite() throws Exception {
         var barrier = new BrokerMutationBarrier();
         var first = barrier.enterMutation();
-        try (var second = barrier.enterMutation()) {
+        try (var second = barrier.enterMutation(); var pool = Executors.newSingleThreadExecutor()) {
             first.close();
             first.close();
-            assertTrue(barrier.tryFreeze(Duration.ZERO).isEmpty());
+            assertTrue(pool.submit(() -> barrier.tryFreeze(Duration.ZERO)).get(2, TimeUnit.SECONDS).isEmpty());
         }
         try (var lease = barrier.tryFreeze(Duration.ZERO).orElseThrow()) {
             assertThrows(BrokerMutationBarrier.MutationFrozen.class, barrier::enterMutation);
@@ -80,16 +87,29 @@ class BrokerMutationBarrierTest {
                 catch (InterruptedException expected) { Thread.currentThread().interrupt(); }
                 finally { done.countDown(); }
             });
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            boolean rejected = false;
-            while (System.nanoTime() < deadline) {
-                try (var late = barrier.enterMutation()) { Thread.yield(); }
-                catch (BrokerMutationBarrier.MutationFrozen expected) { rejected = true; break; }
-            }
-            assertTrue(rejected);
+            awaitClosed(barrier);
             future.cancel(true);
             assertTrue(done.await(2, TimeUnit.SECONDS));
-            try (var next = barrier.enterMutation()) { assertNotNull(next); }
+            pool.submit(() -> {
+                try (var next = barrier.enterMutation()) { assertNotNull(next); }
+            }).get(2, TimeUnit.SECONDS);
         } finally { pending.close(); }
+    }
+
+    @Test void otherThreadCannotClosePermitAndFalselyClaimDrain() throws Exception {
+        var barrier = new BrokerMutationBarrier();
+        try (var pending = barrier.enterMutation(); var pool = Executors.newSingleThreadExecutor()) {
+            pool.submit(() -> assertThrows(IllegalStateException.class, pending::close)).get(2, TimeUnit.SECONDS);
+            assertTrue(pool.submit(() -> barrier.tryFreeze(Duration.ZERO)).get(2, TimeUnit.SECONDS).isEmpty());
+        }
+        barrier.tryFreeze(Duration.ZERO).orElseThrow().close();
+    }
+
+    @Test void admissionOwnerCannotWaitForItsOwnScope() throws Exception {
+        var barrier = new BrokerMutationBarrier();
+        try (var pending = barrier.enterMutation()) {
+            assertTrue(barrier.tryFreeze(Duration.ofSeconds(1)).isEmpty());
+            assertFalse(barrier.admissionClosed());
+        }
     }
 }

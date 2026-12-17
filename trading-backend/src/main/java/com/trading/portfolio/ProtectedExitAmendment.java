@@ -20,9 +20,53 @@ final class ProtectedExitAmendment {
         request(client, database, broker, symbol, qty, orders, null);
     }
 
+    enum ProfitTargetOutcome { NATIVE_TARGET_WORKING, WAITING_FOR_EXECUTABLE_PRICE, AMENDMENT_PENDING, AMENDMENT_ACKNOWLEDGED }
+
     /** Optional exchange close deadline, rechecked after reads and durable claim. */
     static void request(ResilientBrokerClient client, TradeDatabase database, String broker,
                         String symbol, double qty, JsonNode orders, Instant notAfter) {
+        requestInternal(client, database, broker, symbol, qty, orders, notAfter, null);
+    }
+
+    /** Observation only: a matching limit does not prove bracket linkage, protection or fill. */
+    enum NativeTargetObservation { TARGET_AT_OR_BELOW_STRATEGY, TARGET_ABOVE_STRATEGY, UNKNOWN_OR_PARTIAL }
+
+    static NativeTargetObservation observeProfitTarget(JsonNode orders, String symbol, double qty, BigDecimal minimumPrice) {
+        try {
+            if (orders == null || !orders.isArray() || orders.size() != 2 || !Double.isFinite(qty)
+                    || qty <= 0 || minimumPrice == null || minimumPrice.signum() <= 0) {
+                return NativeTargetObservation.UNKNOWN_OR_PARTIAL;
+            }
+            JsonNode target = null, stop = null;
+            var ids = new HashSet<String>();
+            for (var order : orders) {
+                if (!working(order, symbol, qty) || !ids.add(id(order))) return NativeTargetObservation.UNKNOWN_OR_PARTIAL;
+                if ("limit".equals(order.path("type").textValue())) target = order;
+                if ("stop".equals(order.path("type").textValue())) stop = order;
+            }
+            if (target == null || stop == null || value(stop, "stop_price").signum() <= 0
+                    || value(target, "limit_price").compareTo(value(stop, "stop_price")) <= 0) {
+                return NativeTargetObservation.UNKNOWN_OR_PARTIAL;
+            }
+            return value(target, "limit_price").compareTo(minimumPrice) <= 0
+                    ? NativeTargetObservation.TARGET_AT_OR_BELOW_STRATEGY : NativeTargetObservation.TARGET_ABOVE_STRATEGY;
+        } catch (RuntimeException invalid) {
+            return NativeTargetObservation.UNKNOWN_OR_PARTIAL;
+        }
+    }
+
+    /** Software TP must never lower the native limit below its strategy floor. */
+    static ProfitTargetOutcome requestProfitTarget(ResilientBrokerClient client, TradeDatabase database,
+                                                  String broker, String symbol, double qty, JsonNode orders,
+                                                  Instant notAfter, BigDecimal minimumPrice) {
+        require(notAfter != null && minimumPrice != null && minimumPrice.signum() > 0,
+                "Profit exit requires market deadline and positive minimum price");
+        return requestInternal(client, database, broker, symbol, qty, orders, notAfter, minimumPrice);
+    }
+
+    private static ProfitTargetOutcome requestInternal(ResilientBrokerClient client, TradeDatabase database,
+                                                        String broker, String symbol, double qty, JsonNode orders,
+                                                        Instant notAfter, BigDecimal minimumPrice) {
         require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
         var lots = database.openReconciliationLots(broker).stream().filter(l -> symbol.equals(l.symbol())).toList();
         require(lots.size() == 1, "No unique open lot");
@@ -31,6 +75,7 @@ final class ProtectedExitAmendment {
                 && lot.exitClientId() == null && qty > 0 && Double.isFinite(qty)
                 && qty == lot.quantity(), "Position or lot identity changed");
         if (database.getExitAmendment(lot.id()) != null) {
+            if (minimumPrice != null) return ProfitTargetOutcome.AMENDMENT_PENDING;
             throw new IllegalStateException("Prior exit amendment awaits fill reconciliation");
         }
         var entry = client.getOrderByClientOrderId(lot.entryClientId());
@@ -62,7 +107,23 @@ final class ProtectedExitAmendment {
                 "Broker position changed");
         var quote = client.latestExitQuote(symbol);
         require(symbol.equals(quote.path("symbol").textValue()), "Wrong quote symbol");
-        var limit = targetPrice(quote.path("quote"), value(stop,"stop_price"), value(target,"limit_price"), Instant.now());
+        var oldLimit = value(target, "limit_price");
+        var stopPrice = value(stop, "stop_price");
+        require(stopPrice.signum() > 0 && oldLimit.compareTo(stopPrice) > 0, "Invalid native bracket prices");
+        final BigDecimal limit;
+        if (minimumPrice == null) {
+            limit = targetPrice(quote.path("quote"), stopPrice, oldLimit, Instant.now());
+        } else {
+            var executable = freshBidLimit(quote.path("quote"), Instant.now());
+            if (oldLimit.compareTo(minimumPrice) <= 0 || executable.compareTo(oldLimit) >= 0) {
+                return ProfitTargetOutcome.NATIVE_TARGET_WORKING;
+            }
+            if (executable.compareTo(minimumPrice) < 0
+                    || executable.subtract(stopPrice).compareTo(new BigDecimal("0.01")) < 0) {
+                return ProfitTargetOutcome.WAITING_FOR_EXECUTABLE_PRICE;
+            }
+            limit = executable;
+        }
         String clientId = "atp_am_" + UUID.randomUUID().toString().replace("-", "");
         String tpId = id(target);
         var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null,
@@ -96,6 +157,7 @@ final class ProtectedExitAmendment {
                 && value(replacement,"qty").compareTo(BigDecimal.valueOf(qty)) == 0
                 && value(replacement,"limit_price").compareTo(limit) == 0, "Amendment acknowledgement uncertain");
         database.acknowledgeExitAmendment(lot.id(), clientId, replacementId);
+        return ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED;
     }
 
     /**
@@ -226,15 +288,19 @@ final class ProtectedExitAmendment {
     }
 
     static BigDecimal targetPrice(JsonNode quote, BigDecimal stop, BigDecimal oldLimit, Instant now) {
+        var limit = freshBidLimit(quote, now);
+        require(stop.signum() > 0 && limit.subtract(stop).compareTo(new BigDecimal("0.01")) >= 0
+                && limit.compareTo(oldLimit) < 0, "No admissible lower limit above the existing stop");
+        return limit;
+    }
+
+    private static BigDecimal freshBidLimit(JsonNode quote, Instant now) {
         var age = Duration.between(Instant.parse(quote.path("t").asText()), now);
         require(!age.isNegative() && age.compareTo(Duration.ofSeconds(2)) <= 0, "Stale exit quote");
         var bid = value(quote,"bp");
         require(bid.signum() > 0 && value(quote,"ap").compareTo(bid) >= 0
                 && value(quote,"bs").signum() > 0 && value(quote,"as").signum() > 0, "Invalid exit quote");
-        var limit = bid.setScale(bid.compareTo(BigDecimal.ONE) < 0 ? 4 : 2, RoundingMode.DOWN);
-        require(stop.signum() > 0 && limit.subtract(stop).compareTo(new BigDecimal("0.01")) >= 0
-                && limit.compareTo(oldLimit) < 0, "No admissible lower limit above the existing stop");
-        return limit;
+        return bid.setScale(bid.compareTo(BigDecimal.ONE) < 0 ? 4 : 2, RoundingMode.DOWN);
     }
 
     private static boolean working(JsonNode order, String symbol, double qty) {

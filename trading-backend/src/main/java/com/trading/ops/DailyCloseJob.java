@@ -2,6 +2,7 @@ package com.trading.ops;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.trading.api.BrokerClient;
+import com.trading.api.ResilientBrokerClient;
 import com.trading.config.Config;
 import com.trading.persistence.TradeDatabase;
 import com.trading.persistence.TradeDatabase.TradeRow;
@@ -135,6 +136,20 @@ public final class DailyCloseJob {
 
     /** Reconcile fills, build + persist the digest for {@code date} (ET). Safe to re-run (idempotent). */
     public synchronized Map<String, Object> runFor(LocalDate date) {
+        var admitted = ResilientBrokerClient.tryBeginBackgroundMutationScope();
+        if (admitted.isEmpty()) {
+            // No fill corrections, digest, or done timestamp was written. A
+            // scheduled tick will sleep normally and may retry next time.
+            logger.info("Daily digest deferred: mutation admission closed");
+            return Map.of("date", date.toString(), "status", ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED,
+                    "success", false, "error", "Background job deferred; mutation admission closed");
+        }
+        try (var scope = admitted.orElseThrow()) {
+            return runAdmitted(date);
+        }
+    }
+
+    private Map<String, Object> runAdmitted(LocalDate date) {
         var digest = new LinkedHashMap<String, Object>();
         var alerts = new ArrayList<String>();
         digest.put("date", date.toString());
@@ -430,3 +445,4 @@ public final class DailyCloseJob {
 
     private static double round2(double v) { return Math.round(v * 100.0) / 100.0; }
 }
+

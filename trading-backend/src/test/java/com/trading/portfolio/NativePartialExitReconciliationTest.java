@@ -62,11 +62,65 @@ class NativePartialExitReconciliationTest {
         assertTrue(FlatExitReconciliation.linkedFill(broker(bracket()),lot("stop",3,98),NOW).isEmpty());
     }
 
+    @Test void incompleteCheckpointIsNeverTreatedAsAbsentOrValid() throws Exception {
+        assertTrue(FlatExitReconciliation.linkedFill(broker(bracket()),lot(null,0,0),NOW).isPresent());
+        for (var malformed : java.util.List.of(lot(null,2,105), lot(null,0,105),
+                lot("target",0,105), lot("target",2,0), lot("target",2,Double.NaN),
+                lot("target",5,105), lot("",2,105))) {
+            assertTrue(FlatExitReconciliation.linkedFill(broker(bracket()),malformed,NOW).isEmpty());
+        }
+    }
+
+    @Test void partialCheckpointCannotBeIgnoredByDirectSellPath() {
+        var broker = mock(ResilientBrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        var malformed = new ReconciliationLot(1,"TEST",ENTRY,100,5,0,null,"exit",null,2,105);
+        assertTrue(FlatExitReconciliation.linkedFill(broker,malformed,NOW).isEmpty());
+        verifyNoInteractions(broker);
+    }
+
+    @Test void malformedReplacementLinksAndNonTextOrderIdentityCannotProveOriginalLegs() throws Exception {
+        var parent = bracket();
+        var stop = (ObjectNode) parent.path("legs").get(0);
+        stop.putObject("replaces");
+        assertTrue(FlatExitReconciliation.linkedFill(broker(parent),lot("target",2,105),NOW).isEmpty());
+        stop.remove("replaces");
+        var target = (ObjectNode) parent.path("legs").get(1);
+        target.putArray("replaced_by");
+        assertTrue(FlatExitReconciliation.linkedFill(broker(parent),lot("target",2,105),NOW).isEmpty());
+        target.remove("replaced_by");
+        stop.put("id", 123);
+        assertTrue(FlatExitReconciliation.linkedFill(broker(parent),lot("target",2,105),NOW).isEmpty());
+    }
+
     @Test void noFlatReconciliationWhileResidualStopIsStillWorking() throws Exception {
         var parent = bracket();
         ((ObjectNode)parent.path("legs").get(0))
                 .put("status","new").put("filled_qty","0");
         assertTrue(FlatExitReconciliation.linkedFill(broker(parent),lot("target",2,105),NOW).isEmpty());
     }
-}
 
+    @Test void legacyAmendmentRejectsNonTextReciprocalLinksAndNonOriginalRoot() throws Exception {
+        var parent = bracket();
+        var target = ((ObjectNode) parent.path("legs").get(1)).put("id", "456")
+                .put("client_order_id", "patch-id").put("replaces", "123");
+        var stop = (ObjectNode) parent.path("legs").get(0);
+        var old = target.deepCopy().put("id", "123").put("status", "replaced")
+                .put("filled_qty", "0").put("replaced_by", "456");
+        old.remove("replaces");
+        var broker = mock(ResilientBrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(broker.getOrderById("123")).thenReturn(old);
+        when(broker.getOrderById("456")).thenReturn(target);
+        when(broker.getOrderById("stop")).thenReturn(stop);
+        java.util.function.Supplier<java.util.Optional<FlatExitReconciliation.Fill>> read = () ->
+                FlatExitReconciliation.amendedFill(broker, lot(null,0,0), NOW, "123", "stop", "patch-id", "456");
+        assertTrue(read.get().isPresent());
+        old.put("replaced_by", 456);
+        assertTrue(read.get().isEmpty());
+        old.put("replaced_by", "456");
+        target.put("replaces", 123);
+        assertTrue(read.get().isEmpty());
+        target.put("replaces", "123");
+        old.putObject("replaces");
+        assertTrue(read.get().isEmpty());
+    }
+}

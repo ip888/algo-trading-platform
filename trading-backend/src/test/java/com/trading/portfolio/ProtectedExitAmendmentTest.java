@@ -248,6 +248,12 @@ class ProtectedExitAmendmentTest {
             f.stop().put("qty", "1");
             when(broker.getOrderById("second")).thenReturn(second);
             when(broker.getOrderByClientOrderId(current.clientId())).thenReturn(second);
+            when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode());
+            var unverified = FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, current).orElseThrow();
+            assertFalse(unverified.stopConfirmed());
+            assertEquals(1d, unverified.quantity());
+            var partialOpenBook = json.createArrayNode().add(second.deepCopy()).add(f.stop().deepCopy());
+            when(broker.getOpenOrders("SPY")).thenReturn(partialOpenBook);
             var evidence = FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, current).orElseThrow();
             assertTrue(evidence.stopConfirmed());
             assertEquals("second", evidence.orderId());
@@ -260,6 +266,12 @@ class ProtectedExitAmendmentTest {
             assertTrue(FlatExitReconciliation.amendedFill(broker, lot, Instant.now(), current).isEmpty());
             Instant terminal = Instant.now().minusMillis(1);
             second.put("status", "canceled").put("canceled_at", terminal.toString());
+            when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode().add(f.stop().deepCopy()));
+            assertTrue(FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, current)
+                    .orElseThrow().stopConfirmed());
+            when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode());
+            assertFalse(FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, current)
+                    .orElseThrow().stopConfirmed());
             f.stop().put("status", "filled").put("filled_qty", "1").put("filled_avg_price", "99")
                     .put("filled_at", terminal.toString());
             var fill = FlatExitReconciliation.amendedFill(broker, lot, Instant.now(), current).orElseThrow();
@@ -382,8 +394,13 @@ class ProtectedExitAmendmentTest {
             when(broker.getOrderById("replacement")).thenReturn(target);
             when(broker.getOrderByClientOrderId(amendment.clientId())).thenReturn(target);
             f.current().put("qty", "1");
+            var partialOpenBook = json.createArrayNode().add(target.deepCopy()).add(f.current().deepCopy());
+            when(broker.getOpenOrders("SPY")).thenReturn(partialOpenBook);
             var partial = FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, amendment).orElseThrow();
             assertTrue(partial.stopConfirmed());
+            ((ObjectNode)partialOpenBook.get(1)).put("replaces", "unrelated-stop");
+            assertFalse(FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, amendment)
+                    .orElseThrow().stopConfirmed());
             assertEquals(1d, partial.quantity());
             assertTrue(db.checkpointAmendedPartialTakeProfit("alpaca", lot, amendment,
                     partial.orderId(), partial.quantity(), partial.averagePrice()));
@@ -788,5 +805,3 @@ class ProtectedExitAmendmentTest {
         }
     }
 }
-
-

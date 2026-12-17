@@ -130,7 +130,9 @@ public final class DashboardController {
         app.post("/api/validation/weekly/run", ctx -> {
             var job = com.trading.ops.WeeklyValidationJob.instance();
             if (job == null) { ctx.status(503).json(Map.of("error", "weekly validation job not running")); return; }
-            ctx.json(job.runNow());
+            var result = job.runNow();
+            if (ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED.equals(result.get("status"))) ctx.status(503);
+            ctx.json(result);
         });
         app.get("/api/digest/history", ctx -> {
             var job = com.trading.ops.DailyCloseJob.instance();
@@ -145,7 +147,9 @@ public final class DashboardController {
             String d = ctx.queryParam("date");
             var date = d == null || d.isBlank()
                 ? java.time.LocalDate.now(java.time.ZoneId.of("America/New_York")) : java.time.LocalDate.parse(d);
-            ctx.json(job.runFor(date));
+            var result = job.runFor(date);
+            if (ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED.equals(result.get("status"))) ctx.status(503);
+            ctx.json(result);
         });
 
         // Market analysis endpoints
@@ -1631,3 +1635,4 @@ public final class DashboardController {
         }
     }
 }
+

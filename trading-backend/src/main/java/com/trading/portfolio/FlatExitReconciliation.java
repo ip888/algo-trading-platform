@@ -17,7 +17,7 @@ final class FlatExitReconciliation {
         if (lot.alreadySold() != 0 || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
                 || !Double.isFinite(lot.price()) || lot.price() <= 0) return Optional.empty();
         if (lot.exitClientId() != null) {
-            if (lot.observedTargetId() != null) return Optional.empty();
+            if (!noObservedTarget(lot)) return Optional.empty();
             var order = broker.getOrderByClientOrderId(lot.exitClientId());
             if (!identified(order, lot.exitClientId())) return Optional.empty();
             return fill(order, lot, now);
@@ -31,6 +31,7 @@ final class FlatExitReconciliation {
         if (lot.entryClientId() != null || lot.exitClientId() != null || lot.alreadySold() != 0
                 || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
                 || !Double.isFinite(lot.price()) || lot.price() <= 0
+                || !noObservedTarget(lot)
                 || intent == null || !"alpaca".equals(intent.broker()) || !lot.symbol().equals(intent.symbol())
                 || !"ACKNOWLEDGED".equals(intent.state()) || lot.quantity() != intent.intendedQty()
                 || intent.clientOrderId() == null || !intent.clientOrderId().startsWith("atp_")
@@ -70,20 +71,25 @@ final class FlatExitReconciliation {
 
     record PartialTakeProfit(String orderId, double quantity, double averagePrice, boolean stopConfirmed) {}
 
+    private static boolean noObservedTarget(ReconciliationLot lot) {
+        return lot.observedTargetId() == null && lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0;
+    }
+
+    private static boolean validObservedTarget(ReconciliationLot lot) {
+        return lot.observedTargetId() != null && !lot.observedTargetId().isBlank()
+                && lot.entryClientId() != null && !lot.entryClientId().isBlank()
+                && lot.exitClientId() == null && lot.alreadySold() == 0
+                && Double.isFinite(lot.quantity()) && lot.quantity() > 0
+                && Double.isFinite(lot.observedTargetQty()) && lot.observedTargetQty() > 0
+                && lot.observedTargetQty() < lot.quantity()
+                && Double.isFinite(lot.observedTargetPrice()) && lot.observedTargetPrice() > 0;
+    }
+
     /** A recorded cumulative broker fill cannot disappear on a later inventory read. */
     static boolean observedTargetConsistentWithRemaining(ReconciliationLot lot, double remainingQuantity) {
-        if (lot.observedTargetId() == null && lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0) {
-            return true; // no native partial checkpoint
-        }
-        if (lot.observedTargetId() == null || lot.observedTargetId().isBlank()
-                || lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
-                || !Double.isFinite(lot.quantity()) || !Double.isFinite(remainingQuantity)
-                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()
-                || !Double.isFinite(lot.observedTargetQty()) || lot.observedTargetQty() <= 0
-                || lot.observedTargetQty() >= lot.quantity()
-                || !Double.isFinite(lot.observedTargetPrice()) || lot.observedTargetPrice() <= 0) {
-            return false;
-        }
+        if (noObservedTarget(lot)) return true;
+        if (!validObservedTarget(lot) || !Double.isFinite(remainingQuantity)
+                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) return false;
         return BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity))
                 .compareTo(BigDecimal.valueOf(lot.observedTargetQty())) >= 0;
     }
@@ -92,7 +98,8 @@ final class FlatExitReconciliation {
                                                          double remainingQuantity) {
         if (lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
                 || !Double.isFinite(lot.quantity()) || !Double.isFinite(remainingQuantity)
-                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) return Optional.empty();
+                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()
+                || !observedTargetConsistentWithRemaining(lot, remainingQuantity)) return Optional.empty();
         var parent = filledBracketParent(broker, lot, lot.entryClientId());
         if (parent == null) return Optional.empty();
         var legs = parent.path("legs");
@@ -102,6 +109,7 @@ final class FlatExitReconciliation {
         String limitId = limit.path("id").asText("");
         String stopId = stop.path("id").asText("");
         if (limitId.isBlank() || limitId.equals(stopId) || limitId.equals(parent.path("id").asText())
+                || (lot.observedTargetId() != null && !lot.observedTargetId().equals(limitId))
                 || !expectedLeg(limit, lot, limitId, "limit") || !isOriginalLeg(limit)
                 || !"partially_filled".equals(limit.path("status").asText())
                 || !quantityMatches(limit, "qty", lot.quantity())) return Optional.empty();
@@ -135,20 +143,24 @@ final class FlatExitReconciliation {
         } catch (RuntimeException unavailable) {
             return false;
         }
-        if (orders == null || !orders.isArray() || orders.size() != 2) return false;
+        // An amended partial target may already be terminal canceled; in
+        // that case the only allowed open order is its exact residual stop.
+        boolean targetWorking = "partially_filled".equals(target.path("status").textValue());
+        if (!targetWorking && !"canceled".equals(target.path("status").textValue())) return false;
+        if (orders == null || !orders.isArray() || orders.size() != (targetWorking ? 2 : 1)) return false;
         String targetId = target.path("id").textValue();
         String stopId = stop.path("id").textValue();
         if (targetId == null || stopId == null) return false;
-        boolean foundTarget = false, foundStop = false;
+        boolean foundTarget = !targetWorking, foundStop = false;
         for (var order : orders) {
-            if (expectedLeg(order, lot, targetId, "limit") && isOriginalLeg(order)
+            if (targetWorking && expectedLeg(order, lot, targetId, "limit") && sameCurrentLineage(order, target)
                     && "partially_filled".equals(order.path("status").asText())
                     && quantityMatches(order, "qty", lot.quantity())
                     && sameDecimal(order, target, "filled_qty")
                     && sameDecimal(order, target, "filled_avg_price")) {
                 if (foundTarget) return false;
                 foundTarget = true;
-            } else if (expectedLeg(order, lot, stopId, "stop") && isOriginalLeg(order)
+            } else if (expectedLeg(order, lot, stopId, "stop") && sameCurrentLineage(order, stop)
                     && "new".equals(order.path("status").asText())
                     && quantityMatches(order, "qty", remainingQuantity)
                     && quantityMatches(order, "filled_qty", 0)
@@ -178,8 +190,22 @@ final class FlatExitReconciliation {
         }
     }
 
+    private static boolean noLink(JsonNode order, String field) {
+        var link = order.get(field);
+        return link == null || link.isNull() || (link.isTextual() && link.textValue().isBlank());
+    }
+
     private static boolean isOriginalLeg(JsonNode order) {
-        return order.path("replaces").asText("").isBlank() && order.path("replaced_by").asText("").isBlank();
+        return noLink(order, "replaces") && noLink(order, "replaced_by");
+    }
+
+    /** Compare exact lineage; malformed object/array links are never blank. */
+    private static boolean sameCurrentLineage(JsonNode current, JsonNode verified) {
+        if (!noLink(current, "replaced_by") || !noLink(verified, "replaced_by")) return false;
+        if (noLink(current, "replaces") && noLink(verified, "replaces")) return true;
+        var link = verified.get("replaces");
+        return link != null && link.isTextual() && !link.textValue().isBlank()
+                && link.equals(current.get("replaces"));
     }
 
     static JsonNode filledBracketParent(ResilientBrokerClient broker, ReconciliationLot lot, String entryId) {
@@ -194,6 +220,7 @@ final class FlatExitReconciliation {
     }
 
     private static Optional<Fill> reconcileTerminalPair(JsonNode limit, JsonNode stop, ReconciliationLot lot, Instant now) {
+        if (!noObservedTarget(lot) && !validObservedTarget(lot)) return Optional.empty();
         var first = terminalLeg(limit, lot, now);
         var second = terminalLeg(stop, lot, now);
         if (first.isEmpty() || second.isEmpty()) return Optional.empty();
@@ -223,9 +250,10 @@ final class FlatExitReconciliation {
     private record TerminalLeg(BigDecimal quantity, BigDecimal proceeds, Instant completedAt) {}
 
     private static Optional<TerminalLeg> terminalLeg(JsonNode order, ReconciliationLot lot, Instant now) {
-        if (order.path("id").asText("").isBlank() || !lot.symbol().equals(order.path("symbol").asText())
-                || !"sell".equals(order.path("side").asText())
-                || !order.path("replaced_by").asText("").isBlank()) return Optional.empty();
+        String id = order.path("id").textValue();
+        if (id == null || id.isBlank() || !lot.symbol().equals(order.path("symbol").textValue())
+                || !"sell".equals(order.path("side").textValue())
+                || !noLink(order, "replaced_by")) return Optional.empty();
         if (terminalZero(order)) return Optional.of(new TerminalLeg(BigDecimal.ZERO, BigDecimal.ZERO, null));
         try {
             String status = order.path("status").asText();
@@ -249,7 +277,8 @@ final class FlatExitReconciliation {
     /** Checkpoint a cumulative native fill on the exact current limit successor. */
     static Optional<PartialTakeProfit> amendedPartialTakeProfit(ResilientBrokerClient broker,
             ReconciliationLot lot, double remainingQuantity, com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
-        if (!Double.isFinite(remainingQuantity) || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()) {
+        if (!Double.isFinite(remainingQuantity) || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()
+                || !observedTargetConsistentWithRemaining(lot, remainingQuantity)) {
             return Optional.empty();
         }
         try {
@@ -266,10 +295,12 @@ final class FlatExitReconciliation {
             double average = new BigDecimal(target.path("filled_avg_price").asText()).doubleValue();
             if (filled.compareTo(delta) != 0 || !Double.isFinite(average) || average <= 0) return Optional.empty();
             String targetId = target.path("id").textValue();
-            if (lot.observedTargetId() != null && !lot.observedTargetId().equals(targetId)) return Optional.empty();
+            if (targetId == null || targetId.isBlank()
+                    || (lot.observedTargetId() != null && !lot.observedTargetId().equals(targetId))) return Optional.empty();
             boolean stopConfirmed = "new".equals(stop.path("status").asText())
                     && quantityMatches(stop, "qty", remainingQuantity) && quantityMatches(stop, "filled_qty", 0)
-                    && isPositivePrice(stop.path("stop_price"));
+                    && isPositivePrice(stop.path("stop_price"))
+                    && confirmsOpenPartialPair(broker, lot, target, stop, remainingQuantity);
             return Optional.of(new PartialTakeProfit(targetId, filled.doubleValue(), average, stopConfirmed));
         } catch (RuntimeException unknown) {
             return Optional.empty();
@@ -299,19 +330,18 @@ final class FlatExitReconciliation {
         var stop = broker.getOrderById(stopId);
         if (!expectedLeg(old, lot, oldId, "limit") || !quantityMatches(old, "qty", lot.quantity())
                 || !expectedLeg(stop, lot, stopId, "stop")
-                || !stop.path("replaces").asText("").isBlank()
-                || !stop.path("replaced_by").asText("").isBlank()) return Optional.empty();
+                || !isOriginalLeg(stop) || !noLink(old, "replaces")) return Optional.empty();
         var limit = old;
         if ("replaced".equals(old.path("status").asText())) {
-            String successor = old.path("replaced_by").asText("");
-            if (successor.isBlank() || successor.equals(oldId) || successor.equals(stopId)
+            String successor = old.path("replaced_by").textValue();
+            if (successor == null || successor.isBlank() || successor.equals(oldId) || successor.equals(stopId)
                     || (replacementId != null && !replacementId.equals(successor))
                     || !quantityMatches(old, "filled_qty", 0)) return Optional.empty();
             limit = broker.getOrderById(successor);
             if (!expectedLeg(limit, lot, successor, "limit") || !quantityMatches(limit, "qty", lot.quantity())
                     || !identified(limit, clientId)
-                    || !oldId.equals(limit.path("replaces").asText())) return Optional.empty();
-        } else if (replacementId != null) {
+                    || !oldId.equals(limit.path("replaces").textValue())) return Optional.empty();
+        } else if (replacementId != null || !isOriginalLeg(old)) {
             return Optional.empty();
         }
         return reconcileTerminalPair(limit, stop, lot, now);
@@ -328,8 +358,9 @@ final class FlatExitReconciliation {
     }
 
     private static boolean identified(JsonNode order, String clientId) {
-        return order != null && order.isObject() && !clientId.isBlank()
-                && clientId.equals(order.path("client_order_id").asText()) && !order.path("id").asText("").isBlank();
+        if (order == null || !order.isObject() || clientId == null || clientId.isBlank()) return false;
+        String id = order.path("id").textValue();
+        return clientId.equals(order.path("client_order_id").textValue()) && id != null && !id.isBlank();
     }
 
     private static boolean quantityMatches(JsonNode order, String field, double quantity) {

@@ -2154,6 +2154,7 @@ public class ProfileManager implements Runnable {
                     // bracket/amendment evidence must never downgrade to quantity matching.
                     if (amendment == null && legacyIntent == null && lot.entryClientId() == null
                             && lot.exitClientId() == null && lot.alreadySold() == 0 && lot.observedTargetId() == null
+                            && lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0
                             && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
                         legacyHistoryCandidates.add(lot.id());
                     }

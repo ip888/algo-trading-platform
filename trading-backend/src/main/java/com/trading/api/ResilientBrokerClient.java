@@ -155,6 +155,23 @@ public class ResilientBrokerClient {
         return permit::close;
     }
 
+    /**
+     * Non-critical synchronous background jobs must defer without stamping a
+     * completed attempt while process mutation admission is closed.
+     * The caller owns the remaining local work until the permit closes.
+     * This only admits work; it cannot activate a freeze.
+     */
+    public static final String BACKGROUND_MUTATION_DEFERRED = "MUTATION_ADMISSION_CLOSED";
+
+    public static Optional<MutationScope> tryBeginBackgroundMutationScope() {
+        try {
+            var permit = AlpacaClient.MUTATIONS.enterMutation();
+            return Optional.<MutationScope>of(permit::close);
+        } catch (BrokerMutationBarrier.MutationFrozen frozen) {
+            return Optional.empty();
+        }
+    }
+
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker,
                                          java.time.Instant deadline) {
@@ -723,3 +740,4 @@ public class ResilientBrokerClient {
         String state
     ) {}
 }
+

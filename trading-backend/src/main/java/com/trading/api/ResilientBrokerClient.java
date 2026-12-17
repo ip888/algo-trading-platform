@@ -118,9 +118,36 @@ public class ResilientBrokerClient {
         submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
     }
 
+    /**
+     * Admission scope for one synchronous operation, from BEFORE any durable
+     * claim through its last local acknowledgement. Callers making a journal
+     * write outside this gateway must acquire their own outer scope. Scope
+     * admission is not release authorization; no freeze activation exists.
+     */
+    public interface MutationScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    public MutationScope beginMutationScope() {
+        var permit = AlpacaClient.MUTATIONS.enterMutation();
+        return permit::close;
+    }
+
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker,
                                          java.time.Instant deadline) {
+        requireMutationBefore(deadline);
+        // Freeze must see the durable claim, broker call and journal
+        // acknowledgement as one admitted operation. The transport's inner
+        // scope can be admitted on this thread while a drain is waiting.
+        try (var scope = beginMutationScope()) {
+            submitSafelyTrackedSellAdmitted(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline);
+        }
+    }
+
+    private void submitSafelyTrackedSellAdmitted(String symbol, double qty, String type,
+                                                 String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                                 java.time.Instant deadline) {
         requireMutationBefore(deadline);
         var db = durableOrderDatabase;
         if (db == null) {
@@ -430,7 +457,7 @@ public class ResilientBrokerClient {
             .tag("operation", operation)
             .register(meterRegistry);
         return timer.record(() -> {
-            try {
+            try (var scope = beginMutationScope()) {
                 var decorated = RateLimiter.decorateSupplier(rateLimiter,
                     CircuitBreaker.decorateSupplier(circuitBreaker, supplier));
                 T result = decorated.get();
@@ -590,7 +617,9 @@ public class ResilientBrokerClient {
         if ("sell".equalsIgnoreCase(side)) {
             submitSafelyTrackedSell(symbol, qty, type, timeInForce, limitPrice, true);
         } else {
-            delegate.placeOrder(symbol, qty, side, type, timeInForce, limitPrice);
+            try (var scope = beginMutationScope()) {
+                delegate.placeOrder(symbol, qty, side, type, timeInForce, limitPrice);
+            }
         }
     }
 
@@ -662,3 +691,4 @@ public class ResilientBrokerClient {
         String state
     ) {}
 }
+

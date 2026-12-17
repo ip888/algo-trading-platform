@@ -39,7 +39,7 @@ class UrgentRetryOwnershipTest extends ProfileManagerTestBase {
         return mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
     }
 
-    @Test void symbolOnlyLegacyRetryCannotAuthorizeNewSell() {
+    @Test void symbolOnlyLegacyRetryCannotAuthorizeNewSell() throws Exception {
         try (var db = new TradeDatabase(dir.resolve("legacy-owner.db").toString())) {
             record(db, "new-entry");
             var broker = broker();
@@ -61,7 +61,7 @@ class UrgentRetryOwnershipTest extends ProfileManagerTestBase {
         }
     }
 
-    @Test void outstandingQueueRetainsOriginalOwnerAndRejectsSameSymbolReplacement() {
+    @Test void outstandingQueueRetainsOriginalOwnerAndRejectsSameSymbolReplacement() throws Exception {
         try (var db = new TradeDatabase(dir.resolve("queue-owner.db").toString())) {
             record(db, "original-entry");
             var original = db.captureUrgentRetryOwner("alpaca", "SPY", 2);
@@ -112,7 +112,7 @@ class UrgentRetryOwnershipTest extends ProfileManagerTestBase {
         }
     }
 
-    @Test void directSellAdmissionCannotClaimReplacementLotBetweenSnapshotAndClaim() {
+    @Test void directSellAdmissionCannotClaimReplacementLotBetweenSnapshotAndClaim() throws Exception {
         try (var db = new TradeDatabase(dir.resolve("claim-race.db").toString())) {
             record(db, "original-entry");
             var owner = db.captureUrgentRetryOwner("alpaca", "SPY", 2);
@@ -150,7 +150,7 @@ class UrgentRetryOwnershipTest extends ProfileManagerTestBase {
         }
     }
 
-    @Test void completeOwnedSellReturnsExactFillAndBooksOnlyOriginalLot() {
+    @Test void completeOwnedSellReturnsExactFillAndBooksOnlyOriginalLot() throws Exception {
         try (var db = new TradeDatabase(dir.resolve("owned-fill.db").toString())) {
             record(db, "original-entry");
             var owner = db.captureUrgentRetryOwner("alpaca", "SPY", 2);

@@ -95,6 +95,9 @@ final class ExitEvaluator {
 
     /** EOD-exit-executed-today guard. Per-instance (one ExitEvaluator per ProfileManager), so owned directly rather than shared. */
     private LocalDate eodExitExecutedDate = null;
+    private String urgentIncidentReason = "URGENT_STATE_UNKNOWN";
+
+    String urgentIncidentReason() { return urgentIncidentReason; }
 
     ExitEvaluator(TradingProfile profile, String brokerName, Config config, TradeDatabase database,
                   ResilientBrokerClient client, PortfolioManager portfolio, RiskGate riskGate,
@@ -179,18 +182,36 @@ final class ExitEvaluator {
     }
 
     void requireUrgentExitReady(String prefix, String symbol, double quantity) {
+        requireUrgentExitReady(prefix, symbol, quantity, null);
+    }
+
+    private void requireUrgentExitReady(String prefix, String symbol, double quantity, Instant close) {
+        requireBeforeClose(close);
         if (!client.hasDurableSellSafety()) {
             cancelExistingOrders(prefix, symbol);
-        } else if (!prepareLiveExit(prefix, symbol, null, quantity)) {
+        } else if (!prepareLiveExit(prefix, symbol, null, quantity, close)) {
             throw new IllegalStateException("Urgent exit awaits broker reconciliation for " + symbol);
         }
     }
 
+    private static void requireBeforeClose(Instant close) {
+        if (close != null && !Instant.now().isBefore(close)) {
+            throw new IllegalStateException("Regular session deadline elapsed");
+        }
+    }
+
     private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity) {
+        return prepareLiveExit(prefix, symbol, strategyStop, urgentQuantity, null);
+    }
+
+    private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
+        requireBeforeClose(close);
         if (urgentQuantity != null) {
             database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "urgent full exit requested");
         }
-        if (database.hasPendingExitAmendment(brokerName, symbol)) {
+        if (database.hasPendingExitAmendment(brokerName, symbol)
+                && (urgentQuantity == null || !ProtectedExitAmendment.recoverTerminalNoFill(
+                    client, database, brokerName, symbol, urgentQuantity))) {
             throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
         }
         var orders = client.getOpenOrders(symbol);
@@ -208,7 +229,8 @@ final class ExitEvaluator {
                 return false;
             }
             if (urgentQuantity != null) {
-                ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders);
+                requireBeforeClose(close);
+                ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
                 TradingWebSocketHandler.broadcastActivity(prefix + " " + symbol
                         + " urgent limit amendment acknowledged; awaiting broker fill", "WARN");
                 return false;
@@ -1429,6 +1451,7 @@ final class ExitEvaluator {
 
     /** Run after managing existing positions. Unreadable evidence must block fresh exposure. */
     boolean urgentIncidentBlocksEntries(String profilePrefix) {
+        urgentIncidentReason = "URGENT_STATE_UNKNOWN";
         if (!client.hasDurableSellSafety()) return false;
         try {
             var incidents = database.unresolvedUrgentExits(brokerName);
@@ -1441,17 +1464,23 @@ final class ExitEvaluator {
                 var intent = database.getBrokerExitIntent(brokerName, symbol);
                 boolean held = positions.stream().anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()));
                 var orders = client.getOpenOrders(symbol);
-                if (held || orders == null || !orders.isArray() || !orders.isEmpty()
-                        || (intent != null && !"CONSUMED".equals(intent.state()))
-                        || database.hasPendingExitAmendment(brokerName, symbol)
-                        || !entryIntentIsTerminal(symbol)) {
-                    unresolved = true;
-                } else if (!database.resolveUrgentExit(incident)) {
+                // Fixed codes only: never put a symbol, order ID or exception text in public telemetry.
+                String reason = null;
+                if (intent != null && !"CONSUMED".equals(intent.state())) reason = "URGENT_SELL_INTENT_PENDING";
+                else if (database.hasPendingExitAmendment(brokerName, symbol)) reason = "URGENT_AMENDMENT_PENDING";
+                else if (orders == null || !orders.isArray()) reason = "URGENT_ORDERS_UNKNOWN";
+                else if (!orders.isEmpty()) reason = "URGENT_ORDERS_UNRESOLVED";
+                else if (held) reason = "URGENT_POSITION_HELD";
+                else if (!entryIntentIsTerminal(symbol)) reason = "URGENT_ENTRY_INTENT_UNRESOLVED";
+                else if (!database.resolveUrgentExit(incident)) reason = "URGENT_JOURNAL_CHANGED";
+                if (reason != null) {
+                    if (!unresolved) urgentIncidentReason = reason;
                     unresolved = true;
                 }
             }
             return unresolved;
         } catch (RuntimeException unavailable) {
+            urgentIncidentReason = "URGENT_STATE_UNKNOWN";
             logger.error("{} Cannot verify unresolved urgent exits; new entries blocked", profilePrefix, unavailable);
             return true;
         }
@@ -1661,20 +1690,32 @@ final class ExitEvaluator {
                 return; // not yet time
             }
             if (eodExitExecutedDate != null && eodExitExecutedDate.equals(today)) {
-                return; // already ran today
+                return; // legacy caller; regular-session scheduler rechecks for late fills
             }
+            checkAndExecuteEodExit(profilePrefix, today, null);
+        } catch (Exception e) {
+            logger.error("{} Error during EOD exit check: {}", profilePrefix, e.getMessage(), e);
+        }
+    }
 
-            logger.warn("{} ⏰ END OF DAY EXIT TIME ({}) - Closing all positions", profilePrefix, eodTimeStr);
-
-            // Get all open positions
+    /** The regular-session scheduler supplies the verified session date and actual close instant. */
+    String checkAndExecuteEodExit(String profilePrefix, LocalDate today, Instant close) {
+        if (!profile.isMainProfile()) return "EOD_UNKNOWN";
+        try {
+            requireBeforeClose(close);
             var positions = client.getPositions();
+            if (positions == null) return "EOD_UNKNOWN";
 
             if (positions.isEmpty()) {
                 requireFlatEodOrderBook();
+                if (client.hasDurableSellSafety() && (urgentIncidentBlocksEntries(profilePrefix)
+                        || database.hasUnresolvedBrokerIntents(brokerName))) return "EOD_UNRESOLVED";
                 eodExitExecutedDate = today;
                 logger.info("{} No positions to close for EOD", profilePrefix);
-                return;
+                return "EOD_COMPLETE";
             }
+            // A previously flat account can receive a late fill. Do not trust a once-per-day latch.
+            eodExitExecutedDate = null;
 
             logger.warn("{} 🔴 Closing {} position(s) for end of day", profilePrefix, positions.size());
 
@@ -1702,11 +1743,13 @@ final class ExitEvaluator {
                     profilePrefix, symbol, qty, entryPrice, currentPrice, pnl, String.format("%.2f", pnlPercent));
 
                 try {
-                    requireUrgentExitReady(profilePrefix, symbol, qty);
+                    requireUrgentExitReady(profilePrefix, symbol, qty, close);
+                    requireBeforeClose(close);
 
                     logger.warn("{} 🔴 EOD SELL: {} - {} shares @ market", profilePrefix, symbol, qty);
-                    client.placeOrder(symbol, qty, "sell", "market", "day", null);
-                            currentPrice = filledExitPrice(symbol, currentPrice);
+                    if (close != null && client.hasDurableSellSafety()) client.placeEodSellBefore(symbol, qty, close);
+                    else client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                    currentPrice = filledExitPrice(symbol, currentPrice);
                     pnl = (currentPrice-entryPrice)*qty;
                     TradingWebSocketHandler.broadcastOrderUpdate(
                         profile.name(), symbol, qty, "sell", "market", "filled", currentPrice);
@@ -1739,8 +1782,11 @@ final class ExitEvaluator {
             // If any sell failed, eodExitExecutedDate stays null → retries every 10s
             // until market closes at 16:00 (30-minute retry window).
             var remaining = client.getPositions();
+            if (remaining == null) return "EOD_UNKNOWN";
             if (remaining.isEmpty()) {
                 requireFlatEodOrderBook();
+                if (client.hasDurableSellSafety() && (urgentIncidentBlocksEntries(profilePrefix)
+                        || database.hasUnresolvedBrokerIntents(brokerName))) return "EOD_UNRESOLVED";
                 eodExitExecutedDate = today;
                 logger.warn("{} ✅ END OF DAY EXIT COMPLETE - All positions closed", profilePrefix);
                 // Write daily summary to DB and send push notification (async, non-blocking).
@@ -1795,13 +1841,16 @@ final class ExitEvaluator {
                         }
                     });
                 }
+                return "EOD_COMPLETE";
             } else {
                 logger.error("{} ⚠️ EOD EXIT INCOMPLETE - {} position(s) failed to close, will retry",
                     profilePrefix, remaining.size());
+                return "EOD_UNRESOLVED";
             }
 
         } catch (Exception e) {
             logger.error("{} Error during EOD exit check: {}", profilePrefix, e.getMessage(), e);
+            return "EOD_UNKNOWN";
         }
     }
 

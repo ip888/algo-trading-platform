@@ -339,6 +339,46 @@ class ProfileManagerEodExitTest {
     }
 
     @Test
+    void regularEodDoesNotSubmitAfterVerifiedClose() throws Exception {
+        var date = LocalDate.now();
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", date, java.time.Instant.now().minusSeconds(1));
+        assertEquals("EOD_UNKNOWN", outcome);
+        verify(mockClient, never()).getPositions();
+        verify(mockClient, never()).placeOrder(any(), anyDouble(), any(), any(), any(), any());
+    }
+
+    @Test
+    void regularEodRechecksLatePositionAfterEarlierFlatConfirmation() throws Exception {
+        var date = LocalDate.now();
+        var deadline = java.time.Instant.now().plusSeconds(120);
+        when(mockClient.getPositions()).thenReturn(List.of(), List.of(aaplPosition()), List.of());
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(emptyOrders());
+        var signature = new Class[]{String.class, LocalDate.class, java.time.Instant.class};
+        assertEquals("EOD_COMPLETE", invokeOnExitEvaluator("checkAndExecuteEodExit",
+                signature, "[MAIN]", date, deadline));
+        assertEquals("EOD_COMPLETE", invokeOnExitEvaluator("checkAndExecuteEodExit",
+                signature, "[MAIN]", date, deadline));
+        verify(mockClient).placeOrder("AAPL", 2.0, "sell", "market", "day", null);
+    }
+
+    @Test
+    void regularEodBrokerFlatButUnresolvedJournalIsNotCompletion() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of());
+        when(mockClient.getOpenOrders(isNull())).thenReturn(emptyOrders());
+        when(mockDatabase.unresolvedUrgentExits("alpaca")).thenReturn(List.of());
+        when(mockDatabase.hasUnresolvedBrokerIntents("alpaca")).thenReturn(true);
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", LocalDate.now(), java.time.Instant.now().plusSeconds(120));
+        assertEquals("EOD_UNRESOLVED", outcome);
+        assertNull(getExitEvaluatorField("eodExitExecutedDate"));
+        verify(mockClient, never()).placeOrder(any(), anyDouble(), any(), any(), any(), any());
+    }
+
+    @Test
     @DisplayName("EOD exit skips on EXPERIMENTAL profile — only MAIN executes it")
     void eodExitSkipsForExperimentalProfile() throws Exception {
         var expProfile = new TradingProfile("EXPERIMENTAL", false, 0.40, 1.5, 0.8, 0.7,

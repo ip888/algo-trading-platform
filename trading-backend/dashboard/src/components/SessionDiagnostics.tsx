@@ -22,6 +22,7 @@ interface Session {
   cycleStops: Counts;
   rejections: Counts;
   explanation: string;
+  postClose?: {status: string; outcome: string | null; observedAt: string | null};
 }
 
 const time = (iso?: string) => iso ? new Date(iso).toLocaleTimeString('en-US',
@@ -67,5 +68,11 @@ export function SessionDiagnostics() {
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
       {reasons(data.rejections) && <div>Skipped checks · {reasons(data.rejections)}</div>}
     </>}
+    {data?.postClose && <div style={{marginTop:8,color:data.postClose.status === 'OBSERVED' &&
+      data.postClose.outcome === 'EOD_BROKER_FLAT' ? '#5eead4' :
+      data.postClose.outcome === 'EOD_MISSED_CLOSE' ? '#fda4af' : '#fcd34d'}}>
+      After-close check · {data.postClose.status} · {data.postClose.outcome?.replaceAll('_',' ') ?? 'Unconfirmed'}
+      {data.postClose.observedAt && <> · {time(data.postClose.observedAt)}</>}
+    </div>}
   </section>;
 }

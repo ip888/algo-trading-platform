@@ -51,6 +51,7 @@ public class ResilientBrokerClient {
     private final RateLimiter rateLimiter;
     private final Retry retry;
     private final MeterRegistry meterRegistry;
+    private final java.time.Clock mutationClock;
 
     // Enabled by production orchestration before ProfileManager is constructed.
     private com.trading.persistence.TradeDatabase durableOrderDatabase;
@@ -94,6 +95,33 @@ public class ResilientBrokerClient {
 
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker) {
+        submitSafelyTrackedSell(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, null);
+    }
+
+    /** Positive local evidence that this invocation stopped BEFORE calling the broker delegate. */
+    public static final class MutationDeadlineElapsed extends IllegalStateException {
+        private MutationDeadlineElapsed() {
+            super("Regular session deadline elapsed before broker mutation");
+        }
+    }
+
+    private void requireMutationBefore(java.time.Instant deadline) {
+        if (deadline != null && !mutationClock.instant().isBefore(deadline)) {
+            throw new MutationDeadlineElapsed();
+        }
+    }
+
+    /** EOD must use the same durable SELL gateway, with a final deadline check inside the mutation. */
+    public void placeEodSellBefore(String symbol, double qty, java.time.Instant deadline) {
+        java.util.Objects.requireNonNull(deadline);
+        if (!hasDurableSellSafety()) throw new IllegalStateException("Durable SELL safety unavailable");
+        submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
+    }
+
+    private void submitSafelyTrackedSell(String symbol, double qty, String type,
+                                         String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                         java.time.Instant deadline) {
+        requireMutationBefore(deadline);
         var db = durableOrderDatabase;
         if (db == null) {
             // Compatibility with historical non-production mock clients; live
@@ -143,18 +171,39 @@ public class ResilientBrokerClient {
                 throw new IllegalStateException("SELL blocked: only full-position exits are enabled; requested "
                     + qty + ", broker holds " + brokerQty + " of " + symbol);
             }
+            requireMutationBefore(deadline);
             String id = "atp_sell_" + java.util.UUID.randomUUID().toString().replace("-", "");
             if (db.claimBrokerExitIntent(broker, symbol, id, qty)) {
                 intent = db.getBrokerExitIntent(broker, symbol);
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
                 final String orderId = id;
-                if (bypassCircuitBreaker) {
-                    delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
-                } else {
-                    executeMutation("placeOrderTracked", () -> {
+                // Track the delegate boundary, not the response. A transport failure
+                // after entering the delegate remains ambiguous.
+                var delegateStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
+                try {
+                    if (bypassCircuitBreaker) {
+                        requireMutationBefore(deadline);
+                        delegateStarted.set(true);
                         delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
-                        return null;
-                    });
+                    } else {
+                        executeMutation("placeOrderTracked", () -> {
+                            requireMutationBefore(deadline);
+                            delegateStarted.set(true);
+                            delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
+                            return null;
+                        });
+                    }
+                } catch (MutationDeadlineElapsed beforeSend) {
+                    if (!delegateStarted.get()) {
+                        try {
+                            if (!db.releaseLocallyUnsubmittedBrokerExitIntent(broker, symbol, orderId)) {
+                                beforeSend.addSuppressed(new IllegalStateException("Unsubmitted SELL ownership changed"));
+                            }
+                        } catch (RuntimeException cleanupFailure) {
+                            beforeSend.addSuppressed(cleanupFailure);
+                        }
+                    }
+                    throw beforeSend;
                 }
             } else {
                 intent = db.getBrokerExitIntent(broker, symbol);
@@ -211,8 +260,15 @@ public class ResilientBrokerClient {
 
 
     public ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry) {
+        this(delegate, meterRegistry, java.time.Clock.systemUTC());
+    }
+
+    /** Deterministic deadline tests; production construction uses the UTC system clock. */
+    protected ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry,
+                                    java.time.Clock mutationClock) {
         this.delegate = delegate;
         this.meterRegistry = meterRegistry;
+        this.mutationClock = java.util.Objects.requireNonNull(mutationClock);
 
         // Circuit Breaker: Open after 50% failures in 10 requests
         // AUTO-RECOVERY: Wait only 15 seconds before trying again (faster for trading)
@@ -223,7 +279,7 @@ public class ResilientBrokerClient {
             .slidingWindowSize(10)
             .permittedNumberOfCallsInHalfOpenState(5)  // More test calls in half-open
             .automaticTransitionFromOpenToHalfOpenEnabled(true)  // Auto-transition!
-            .ignoreExceptions(PDTRejectedException.class)  // PDT is not an infra failure
+            .ignoreExceptions(PDTRejectedException.class, MutationDeadlineElapsed.class) // Local cutoff is not an API failure
             .build();
         this.circuitBreaker = CircuitBreaker.of("alpaca-api", cbConfig);
 
@@ -559,7 +615,21 @@ public class ResilientBrokerClient {
     }
 
     public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
-        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price));
+        return amendExitLimitBefore(orderId, clientId, price, null);
+    }
+
+    public JsonNode amendExitLimitBefore(String orderId, String clientId, java.math.BigDecimal price,
+                                         java.time.Instant deadline) {
+        requireMutationBefore(deadline);
+        return executeMutation("amendExitLimit", () -> {
+            requireMutationBefore(deadline);
+            try {
+                return delegate.amendExitLimit(orderId, clientId, price);
+            } catch (MutationDeadlineElapsed downstream) {
+                // Only this gateway's local pre-delegate check is safe to classify as never sent.
+                throw new IllegalStateException("Amendment submission outcome unknown", downstream);
+            }
+        });
     }
 
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {

@@ -185,6 +185,20 @@ public class ProfileManager implements Runnable {
         return false;
     }
 
+    private static final java.time.ZoneId EOD_ET = java.time.ZoneId.of("America/New_York");
+    private static final java.time.LocalTime REGULAR_OPEN = java.time.LocalTime.of(9, 30);
+    private static final java.time.LocalTime REGULAR_CLOSE = java.time.LocalTime.of(16, 0);
+    record EodSession(Instant open, Instant close, Instant deadline) {}
+    // Profile-thread-owned calendar cache. Null = unknown; Optional.empty = confirmed closed date.
+    private java.time.LocalDate eodCalendarDate;
+    private Optional<EodSession> eodCalendar;
+    private Instant nextEodCalendarAttempt;
+    private Instant eodClockValidUntil;
+    private Instant eodClockClose;
+    private java.time.LocalDate eodPostCloseDate;
+    private Instant nextEodPostCloseCheck;
+    private String eodPostCloseOutcome;
+
     private int buys, sells, attempts;
     private String cycleOutcome = "SCANNED";
     private List<String> reasons = new ArrayList<>();
@@ -542,12 +556,16 @@ public class ProfileManager implements Runnable {
             logger.error("{} Cannot recover urgent exit incidents; verify broker protection", profilePrefix, e);
         }
 
+        // Give scheduled liquidation first ownership of the exit path. It must be reachable
+        // even if account equity, regime, market bars or other analysis is unavailable.
+        if (processScheduledEod(profilePrefix, reconciliationReady)) return;
+
         // Retry any protective exits that failed in a previous cycle (e.g., API down).
         // Only drain during market hours — pre-market market orders get rejected by Alpaca
         // (extended_hours=false), which throws an exception and keeps the symbol in the queue,
         // causing a cancel-and-replace loop every 20s from market close until open.
         if (!riskGate.urgentExitQueue().isEmpty()) {
-            if (marketHoursFilter.isMarketOpen()) {
+            if (guardedRegularMarketOpen()) {
                 exitEvaluator.drainUrgentExitQueue(profilePrefix);
             } else {
                 logger.debug("{} Urgent exit queue has {} symbol(s) — holding until market open",
@@ -694,16 +712,10 @@ public class ProfileManager implements Runnable {
         
         checkExistingPositionExits(profilePrefix);
 
-        // ========== END OF DAY EXIT (3:30 PM) ==========
-        // Close all positions before market close to avoid overnight risk
-        // Only during market hours — sell orders can't fill pre-market
-        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
-        }
-
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
             cycleOutcome = "URGENT_EXIT";
+            observed(exitEvaluator.urgentIncidentReason());
             return;
         }
 
@@ -804,12 +816,12 @@ public class ProfileManager implements Runnable {
         // ========== CLEANUP EXCESS POSITIONS ==========
         // Auto-close worst positions if over limit
         // Only during market hours — sell orders can't fill pre-market
-        if (marketHoursFilter.isMarketOpen()) {
+        if (guardedRegularMarketOpen()) {
             exitEvaluator.cleanupExcessPositions(profilePrefix);
         }
 
         // Check market hours
-        boolean isMarketOpen = marketHoursFilter.isMarketOpen();
+        boolean isMarketOpen = guardedRegularMarketOpen();
         boolean bypassMarketHours = config.isMarketHoursBypassEnabled();
 
         if (!isMarketOpen && !bypassMarketHours) {
@@ -950,6 +962,191 @@ public class ProfileManager implements Runnable {
         broadcastProfitTargetsData();
     }
     
+    // Resolve a broker calendar row, preserving the configured lead time on early closes.
+    // Do not treat malformed data or an invalid configuration as a holiday.
+    static Optional<EodSession> parseEodSession(java.time.LocalDate date, JsonNode rows, String configuredExitTime) {
+        if (rows == null || !rows.isArray()) throw new IllegalArgumentException("Invalid market calendar");
+        if (rows.isEmpty()) return Optional.empty();
+        if (rows.size() != 1 || !date.toString().equals(rows.get(0).path("date").asText())) {
+            throw new IllegalArgumentException("Unexpected market calendar date");
+        }
+        var row = rows.get(0);
+        var configured = java.time.LocalTime.parse(configuredExitTime);
+        if (configured.isBefore(REGULAR_OPEN) || !configured.isBefore(REGULAR_CLOSE)) {
+            throw new IllegalArgumentException("EOD exit must be before regular close");
+        }
+        var open = date.atTime(java.time.LocalTime.parse(row.path("open").asText())).atZone(EOD_ET).toInstant();
+        var close = date.atTime(java.time.LocalTime.parse(row.path("close").asText())).atZone(EOD_ET).toInstant();
+        if (!close.isAfter(open)) throw new IllegalArgumentException("Invalid regular session interval");
+        var deadline = close.minus(Duration.between(configured, REGULAR_CLOSE));
+        if (deadline.isBefore(open)) deadline = open;
+        return Optional.of(new EodSession(open, close, deadline));
+    }
+
+    private Optional<EodSession> calendarForEod(Instant now) {
+        var date = now.atZone(EOD_ET).toLocalDate();
+        if (date.equals(eodCalendarDate)
+                && (eodCalendar != null || (nextEodCalendarAttempt != null && now.isBefore(nextEodCalendarAttempt)))) {
+            return eodCalendar;
+        }
+        eodCalendarDate = date;
+        eodCalendar = null;
+        nextEodCalendarAttempt = now.plus(Duration.ofMinutes(1));
+        try {
+            eodCalendar = parseEodSession(date, client.getDelegate().getMarketCalendar(date), config.getEodExitTime());
+        } catch (Exception unavailable) {
+            logger.warn("EOD_CALENDAR_UNKNOWN: regular session or exit deadline unavailable ({})",
+                    unavailable.getClass().getSimpleName());
+        }
+        return eodCalendar;
+    }
+
+    // Broker clock must confirm the same regular session and be fresh. Unknown never
+    // authorizes a new order. This also prevents a local clock/configuration error
+    // from sending EOD orders during premarket, after-hours or an unexpected closure.
+    static boolean eodClockConfirmsOpen(JsonNode clock, Instant now, Instant expectedClose) {
+        try {
+            if (clock == null || !clock.path("is_open").isBoolean() || !clock.path("is_open").booleanValue()) return false;
+            var brokerNow = java.time.OffsetDateTime.parse(clock.path("timestamp").asText()).toInstant();
+            var close = java.time.OffsetDateTime.parse(clock.path("next_close").asText()).toInstant();
+            return Duration.between(brokerNow, now).abs().compareTo(Duration.ofSeconds(30)) <= 0
+                    && brokerNow.isBefore(close) && now.isBefore(close)
+                    && (expectedClose == null || expectedClose.equals(close));
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private boolean brokerConfirmsEodMarketOpen(Instant expectedClose) {
+        var now = Instant.now();
+        // Reuse only a recent confirmed sample within a cycle; never let it
+        // authorize an action at/after the reported regular-session close.
+        if (eodClockValidUntil != null && now.isBefore(eodClockValidUntil)) {
+            return eodClockClose != null && now.isBefore(eodClockClose)
+                    && (expectedClose == null || expectedClose.equals(eodClockClose));
+        }
+        eodClockClose = null;
+        eodClockValidUntil = now.plusSeconds(10); // throttle unavailable clock retries
+        try {
+            var clock = client.getDelegate().getClock();
+            now = Instant.now();
+            if (!eodClockConfirmsOpen(clock, now, expectedClose)) return false;
+            eodClockClose = java.time.OffsetDateTime.parse(clock.path("next_close").asText()).toInstant();
+            var brokerNow = java.time.OffsetDateTime.parse(clock.path("timestamp").asText()).toInstant();
+            // Bound sample age, and avoid per-symbol requests during a normal scan.
+            eodClockValidUntil = now.plusSeconds(20);
+            if (brokerNow.plusSeconds(30).isBefore(eodClockValidUntil)) {
+                eodClockValidUntil = brokerNow.plusSeconds(30);
+            }
+            return true;
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
+    private boolean guardedRegularMarketOpen() {
+        if (!marketHoursFilter.isMarketOpen()) return false;
+        if (!config.isEodExitEnabled() || client == null || !client.hasDurableSellSafety()) return true;
+        var now = Instant.now();
+        var calendar = calendarForEod(now);
+        if (calendar == null) return brokerConfirmsEodMarketOpen(null);
+        if (calendar.isEmpty()) return false;
+        var session = calendar.get();
+        now = Instant.now();
+        return !now.isBefore(session.open()) && now.isBefore(session.close())
+                && brokerConfirmsEodMarketOpen(session.close());
+    }
+
+    enum EodPhase { BEFORE_OPEN, BEFORE_DEADLINE, LIQUIDATE, AFTER_CLOSE }
+
+    static EodPhase eodPhase(EodSession session, Instant now) {
+        if (now.isBefore(session.open())) return EodPhase.BEFORE_OPEN;
+        if (!now.isBefore(session.close())) return EodPhase.AFTER_CLOSE;
+        if (now.isBefore(session.deadline())) return EodPhase.BEFORE_DEADLINE;
+        return EodPhase.LIQUIDATE;
+    }
+
+    private boolean processScheduledEod(String profilePrefix, boolean reconciliationReady) {
+        if (!config.isEodExitEnabled() || !profile.isMainProfile()) return false;
+        if (!client.hasDurableSellSafety()) {
+            // Historical/mock compatibility. Live Alpaca always enables durable SELL safety.
+            if (marketHoursFilter.isMarketOpen()) exitEvaluator.checkAndExecuteEodExit(profilePrefix);
+            return false;
+        }
+        var now = Instant.now();
+        var date = now.atZone(EOD_ET).toLocalDate();
+        var calendar = calendarForEod(now);
+        if (calendar == null) {
+            // Calendar failure must not introduce fresh exposure. Existing protective
+            // exits remain reachable only if the actual market clock confirms open.
+            cycleOutcome = "EOD_CALENDAR_UNKNOWN";
+            if (brokerConfirmsEodMarketOpen(null)) {
+                exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                checkExistingPositionExits(profilePrefix);
+            }
+            return true;
+        }
+        if (calendar.isEmpty()) {
+            cycleOutcome = "MARKET_CLOSED";
+            return true;
+        }
+        var session = calendar.get();
+        // Use a fresh instant after a potentially slow calendar call.
+        now = Instant.now();
+        switch (eodPhase(session, now)) {
+            case BEFORE_OPEN -> { cycleOutcome = "MARKET_CLOSED"; return true; }
+            case AFTER_CLOSE -> {
+                cycleOutcome = observeEodAfterClose(profilePrefix, date, now, reconciliationReady);
+                return true; // Never attempt a new EOD/ordinary exit outside the regular session.
+            }
+            case BEFORE_DEADLINE -> {
+                if (brokerConfirmsEodMarketOpen(session.close())) return false;
+                cycleOutcome = "MARKET_CLOCK_UNKNOWN_OR_CLOSED";
+                return true;
+            }
+            case LIQUIDATE -> { /* continue to confirmed regular-session liquidation */ }
+        }
+
+        if (!brokerConfirmsEodMarketOpen(session.close())) {
+            cycleOutcome = "EOD_CLOCK_UNKNOWN_OR_CLOSED";
+            return true;
+        }
+        cycleOutcome = exitEvaluator.checkAndExecuteEodExit(profilePrefix, date, session.close());
+        // While flattening, there must be no second independent exit path or new entries.
+        // A failed attempt is retried next cycle, after fresh broker reconciliation.
+        return true;
+    }
+
+    private String observeEodAfterClose(String profilePrefix, java.time.LocalDate date, Instant now,
+                                        boolean reconciliationReady) {
+        if (date.equals(eodPostCloseDate) && nextEodPostCloseCheck != null
+                && now.isBefore(nextEodPostCloseCheck)) return eodPostCloseOutcome;
+        String outcome;
+        try {
+            var positions = client.getPositions();
+            var orders = client.getOpenOrders(null);
+            if (positions == null || orders == null || !orders.isArray()) outcome = "EOD_CLOSE_UNKNOWN";
+            else if (!positions.isEmpty() || !orders.isEmpty()) outcome = "EOD_MISSED_CLOSE";
+            else if (!reconciliationReady || exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)
+                    || !database.openReconciliationLots(brokerName).isEmpty()
+                    || database.hasUnresolvedBrokerIntents(brokerName)) outcome = "EOD_FLAT_RECONCILIATION_UNKNOWN";
+            else outcome = "EOD_BROKER_FLAT";
+        } catch (RuntimeException unavailable) {
+            outcome = "EOD_CLOSE_UNKNOWN";
+        }
+        if (!date.equals(eodPostCloseDate) || !outcome.equals(eodPostCloseOutcome)) {
+            if ("EOD_BROKER_FLAT".equals(outcome)) logger.info("{} {}", profilePrefix, outcome);
+            else {
+                logger.error("{} {} — verify broker exposure and durable exit evidence", profilePrefix, outcome);
+                TradingWebSocketHandler.broadcastActivity(profilePrefix + " " + outcome, "ERROR");
+            }
+        }
+        eodPostCloseDate = date;
+        eodPostCloseOutcome = outcome;
+        nextEodPostCloseCheck = now.plus(Duration.ofMinutes(1));
+        return outcome;
+    }
+
     record CycleFunds(JsonNode account, double equity, double buyingPower) {}
 
     static CycleFunds readCycleFunds(Supplier<JsonNode> accountReader, Runnable exitsOnFailure) {
@@ -978,14 +1175,14 @@ public class ProfileManager implements Runnable {
         // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
         // even when the portfolio-level stop loss has been triggered
         // Only run during market hours — orders with extended_hours=false can't fill pre-market
-        if (marketHoursFilter.isMarketOpen()) {
+        if (guardedRegularMarketOpen()) {
             exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
 
             // ========== CHECK ALL POSITIONS FOR PROFIT TARGETS ==========
             // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
             // This ensures positions from previous regimes are still monitored for exits
             // Runs before portfolio halt to guarantee protective exits always execute
-            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+            if (guardedRegularMarketOpen()) exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
         } else {
             logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
         }
@@ -1099,6 +1296,11 @@ public class ProfileManager implements Runnable {
         // Get position quantity
         var qty = currentPosition.map(TradePosition::quantity).orElse(0.0);
         
+        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) {
+            observed("MARKET_CLOCK_UNKNOWN_OR_CLOSED");
+            return;
+        }
+
         // ========== ADVANCED RISK MANAGEMENT: MAX LOSS & TIME-BASED EXITS ==========
         if (currentPosition.isPresent() && qty > 0) {
             var pos = currentPosition.get();
@@ -1113,6 +1315,7 @@ public class ProfileManager implements Runnable {
 
                 try {
                     exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
+                    if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
                     client.placeOrder(symbol, qty, "sell", "market", "day", null);
                     var filled = client.getOrderHistory(symbol, 50);
                     logger.info("{} Max-loss SELL confirmed at broker for {} (order history entries {})",
@@ -1141,6 +1344,7 @@ public class ProfileManager implements Runnable {
                     
                     try {
                         exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
+                        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
                         client.placeOrder(symbol, qty, "sell", "market", "day", null);
                         logger.info("{} ✅ Time-based exit order placed for {}", profilePrefix, symbol);
 
@@ -1179,6 +1383,12 @@ public class ProfileManager implements Runnable {
         
         logger.info("{} {} strategy_decision={} reason={} bar_time={}", profilePrefix, symbol,
             signal.toAction(), signal.reason(), bar.get().timestamp());
+
+        // Re-check regular market hours after potentially slow strategy analysis.
+        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) {
+            observed("MARKET_CLOCK_UNKNOWN_OR_CLOSED");
+            return;
+        }
 
         // Handle signal
         if (signal instanceof TradingSignal.ScalpBuy scalpBuy && qty == 0) {
@@ -1448,7 +1658,12 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        // Reject stale/invalid data before even checking broker-dependent timing.
         if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
+        if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
+            observed("EOD_ENTRY_WINDOW");
+            return;
+        }
         double currentPrice = referenceBar.close();
 
         // A cycle may have passed the outer guard before an operator paused it.
@@ -1597,6 +1812,13 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!validateUnsubmittedBuy(symbol, clientOrderId, referenceBar)) return;
+            // The scan and sizing/admission work may have crossed the entry cutoff.
+            // Only this never-submitted intent is released; ambiguous submissions remain durable.
+            if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
+                database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
+                observed("EOD_ENTRY_WINDOW");
+                return;
+            }
             submittedClientOrderId = clientOrderId;
             logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
             attempts++;
@@ -2204,6 +2426,18 @@ public class ProfileManager implements Runnable {
         // immediately closed by the EOD exit, creating churn and potential overnight holds.
         // isAvoidFirst15Minutes defaults false, so this was dead code before — fixed.
         if (config.isEodExitEnabled()) {
+            if (client != null && client.hasDurableSellSafety()) {
+                // Re-check live timing for each entry. A slow scan must not continue to
+                // admit BUYs after the actual early/regular close or EOD entry cutoff.
+                var calendar = calendarForEod(now.toInstant());
+                if (calendar == null || calendar.isEmpty()) return false;
+                var session = calendar.get();
+                var entryNow = Instant.now();
+                if (entryNow.isBefore(session.open())
+                        || !entryNow.isBefore(session.deadline()
+                                .minus(Duration.ofMinutes(Math.max(0, config.getMainEodEntryCutoffMinutes()))))
+                        || !brokerConfirmsEodMarketOpen(session.close())) return false;
+            }
             try {
                 var eodTime = java.time.LocalTime.parse(config.getEodExitTime());
                 var entryDeadline = eodTime.minusMinutes(config.getMainEodEntryCutoffMinutes());

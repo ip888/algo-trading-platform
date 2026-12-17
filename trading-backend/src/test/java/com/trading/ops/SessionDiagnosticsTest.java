@@ -80,4 +80,55 @@ class SessionDiagnosticsTest {
             assertEquals(100, SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(100)).get("buyAttempts"));
         } finally { db.close(); }
     }
+
+    @Test void postCloseOutcomeDoesNotAlterRegularSessionCountsOrExposePrivateFields() {
+        try (var db = new TradeDatabase(dir.resolve("post-close.db").toString())) {
+            var scan = close.minusSeconds(1);
+            db.recordEvaluationCycle("alpaca", "ALPACA", scan, true, 1, 0, 0, 0, 0,
+                    new ScanDetail(scan, 1, 0, 0, "SCANNED", ""));
+            assertFalse(SessionDiagnostics.read(db,"alpaca",open,close,scan).containsKey("postClose"));
+            var missing = (Map<?,?>) SessionDiagnostics.read(db,"alpaca",open,close,close).get("postClose");
+            assertEquals("NO_DATA", missing.get("status"));
+            assertNull(missing.get("outcome"));
+            var sample = close.plusSeconds(20);
+            db.recordEvaluationCycle("alpaca", "ALPACA", sample, true, 0, 0, 0, 0, 0,
+                    new ScanDetail(sample, 0, 0, 0, "EOD_MISSED_CLOSE", "not exposed"));
+            var unrelated = sample.plusSeconds(1);
+            db.recordEvaluationCycle("alpaca", "other", unrelated, true, 0, 0, 0, 0, 0,
+                    new ScanDetail(unrelated, 0, 0, 0, "EOD_BROKER_FLAT", ""));
+            var future = sample.plusSeconds(60);
+            db.recordEvaluationCycle("alpaca", "ALPACA", future, true, 0, 0, 0, 0, 0,
+                    new ScanDetail(future, 0, 0, 0, "EOD_BROKER_FLAT", ""));
+            var data = SessionDiagnostics.read(db,"alpaca",open,close,sample.plusSeconds(2));
+            assertEquals(1, data.get("completed"));
+            assertEquals(Map.of(), data.get("cycleStops"));
+            var post = (Map<?,?>) data.get("postClose");
+            assertEquals(Map.of("status","OBSERVED","outcome","EOD_MISSED_CLOSE","observedAt",sample.toString()), post);
+            assertFalse(data.toString().contains("not exposed"));
+            var later = (Map<?,?>) SessionDiagnostics.read(db,"alpaca",open,close,future.plusSeconds(301)).get("postClose");
+            assertEquals("DELAYED", later.get("status"));
+        }
+    }
+
+    @Test void postCloseUnknownNeverBecomesSuccess() {
+        try (var db = new TradeDatabase(dir.resolve("unknown-eod.db").toString())) {
+            var at = close.plusSeconds(10);
+            db.recordEvaluationCycle("alpaca", "ALPACA", at, true, 0, 0, 0, 0, 0,
+                    new ScanDetail(at, 0, 0, 0, "EOD_FLAT_RECONCILIATION_UNKNOWN", ""));
+            var first = (Map<?,?>) SessionDiagnostics.read(db,"alpaca",open,close,at).get("postClose");
+            assertEquals("UNKNOWN", first.get("status"));
+            var err = at.plusSeconds(1);
+            db.recordEvaluationCycle("alpaca", "ALPACA", err, false, 0, 0, 0, 0, 0,
+                    new ScanDetail(err, 0, 0, 0, "CYCLE_ERROR", "private reason"));
+            var second = (Map<?,?>) SessionDiagnostics.read(db,"alpaca",open,close,err).get("postClose");
+            assertEquals("UNKNOWN", second.get("status"));
+            assertNull(second.get("outcome"));
+            var nextDay = close.plusSeconds(9 * 3600);
+            db.recordEvaluationCycle("alpaca", "ALPACA", nextDay, true, 0, 0, 0, 0, 0,
+                    new ScanDetail(nextDay, 0, 0, 0, "EOD_BROKER_FLAT", ""));
+            var historical = (Map<?,?>) SessionDiagnostics.read(db,"alpaca",open,close,nextDay).get("postClose");
+            assertEquals("DELAYED", historical.get("status"));
+            assertNull(historical.get("outcome"));
+        }
+    }
 }

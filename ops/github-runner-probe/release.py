@@ -81,10 +81,16 @@ def require_health(result, flat=False):
         fail("Release health gate failed" + ("; pre-deploy account must be flat with no open orders" if flat else ""))
 
 
+def require_no_exit_obligations(result):
+    if result.get("db_exit_obligations_clear") is not True:
+        fail("Release requires verified reconciled urgent exits and protected amendments")
+
+
 def require_release_state(result):
     require_health(result, flat=True)
     if result.get("db_broker_intents_clear") is not True:
         fail("Release requires verified empty SQLite broker intent journals")
+    require_no_exit_obligations(result)
 
 
 def require_prepare_state(result):
@@ -138,6 +144,8 @@ def archive_source(source, owner, backup_id):
         fail("Unexpected probe format")
     source = source.rstrip().removesuffix(marker)
     return source + "\n" + code + f"""
+if result.get("db_exit_obligations_clear") is not True:
+    raise ValueError("Unresolved urgent exits or protected amendments")
 archive_reviewed(result, get, {owner!r}, {backup_id!r})
 print(json.dumps({{"completed":True,"archive_checked":True}}))
 """
@@ -164,6 +172,7 @@ def prepare():
                and os.environ.get("GITHUB_EVENT_NAME") == "push")
     if archive:
         require_health(initial, flat=True)
+        require_no_exit_obligations(initial)
         if initial.get("alpaca_market_open") is not False:
             fail("Archive requires a closed regular session")
         check_archive(token, machine, source, None, deployment_id)

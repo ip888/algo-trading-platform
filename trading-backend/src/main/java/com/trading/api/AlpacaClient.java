@@ -34,10 +34,12 @@ public final class AlpacaClient implements BrokerClient {
     private final RateLimiter rateLimiter;
 
     public AlpacaClient(Config config) {
+        this(config, HttpClient.newBuilder().connectTimeout(REQUEST_TIMEOUT).build());
+    }
+
+    AlpacaClient(Config config, HttpClient httpClient) {
         this.config = config;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(REQUEST_TIMEOUT)
-                .build();
+        this.httpClient = java.util.Objects.requireNonNull(httpClient);
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule());
         
@@ -315,6 +317,11 @@ public final class AlpacaClient implements BrokerClient {
     @Override
     public void placeOrderTracked(String symbol, double qty, String side, String type,
                                   String timeInForce, Double limitPrice, String clientOrderId) {
+        placeOrderTrackedBefore(symbol, qty, side, type, timeInForce, limitPrice, clientOrderId, null, java.time.Clock.systemUTC());
+    }
+
+    void placeOrderTrackedBefore(String symbol, double qty, String side, String type,
+            String timeInForce, Double limitPrice, String clientOrderId, java.time.Instant deadline, java.time.Clock clock) {
         if (clientOrderId == null || !clientOrderId.matches("[A-Za-z0-9_-]{1,48}") ||
             !Double.isFinite(qty) || qty <= 0) {
             throw new IllegalArgumentException("Invalid tracked order id or quantity");
@@ -334,7 +341,9 @@ public final class AlpacaClient implements BrokerClient {
             if (config.isExtendedHoursEnabled() && "limit".equals(type)) {
                 order.put("extended_hours", true);
             }
-            sendRequest(config.baseUrl() + "/v2/orders", "POST", objectMapper.writeValueAsString(order));
+            sendRequest(config.baseUrl() + "/v2/orders", "POST", objectMapper.writeValueAsString(order), deadline, clock);
+        } catch (TransportDeadlineElapsed beforeSend) {
+            throw beforeSend;
         } catch (Exception e) {
             throw new IllegalStateException("Tracked broker order unconfirmed: " + clientOrderId, e);
         }
@@ -357,13 +366,20 @@ public final class AlpacaClient implements BrokerClient {
 
     @Override
     public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
+        return amendExitLimitBefore(orderId, clientId, price, null, java.time.Clock.systemUTC());
+    }
+
+    JsonNode amendExitLimitBefore(String orderId, String clientId, java.math.BigDecimal price,
+            java.time.Instant deadline, java.time.Clock clock) {
         if (!orderId.matches("[A-Za-z0-9-]{1,64}") || !clientId.matches("[A-Za-z0-9_-]{1,48}")
                 || price.signum() <= 0) throw new IllegalArgumentException("Invalid exit amendment");
         try {
             var patch = objectMapper.createObjectNode().put("client_order_id", clientId)
                     .put("limit_price", price.toPlainString());
             return objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/orders/" + orderId,
-                    "PATCH", objectMapper.writeValueAsString(patch)));
+                    "PATCH", objectMapper.writeValueAsString(patch), deadline, clock));
+        } catch (TransportDeadlineElapsed beforeSend) {
+            throw beforeSend;
         } catch (Exception failure) {
             throw new IllegalStateException("Exit amendment outcome unknown", failure);
         }
@@ -788,6 +804,16 @@ public final class AlpacaClient implements BrokerClient {
     }
 
     private String sendRequest(String url, String method, String body) throws Exception {
+        return sendRequest(url, method, body, null, java.time.Clock.systemUTC());
+    }
+
+    /** Only created by the concrete transport before HttpClient.send is entered. */
+    static final class TransportDeadlineElapsed extends IllegalStateException {
+        private TransportDeadlineElapsed() { super("Deadline elapsed before HTTP dispatch"); }
+    }
+
+    private String sendRequest(String url, String method, String body,
+            java.time.Instant deadline, java.time.Clock clock) throws Exception {
         // Apply rate limiting before making request
         rateLimiter.waitIfNeeded();
         
@@ -806,6 +832,9 @@ public final class AlpacaClient implements BrokerClient {
             default -> throw new IllegalArgumentException(String.format("Unsupported HTTP method: %s", method));
         };
 
+        if (deadline != null && !clock.instant().isBefore(deadline)) {
+            throw new TransportDeadlineElapsed();
+        }
         var response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
         if (response.statusCode() >= 200 && response.statusCode() < 300) {

@@ -53,6 +53,53 @@ class ProtectedExitAmendmentTest {
         return legs.deepCopy();
     }
 
+    @Test void deniedAdmissionMustNotClaimOrPatch() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            when(broker.beginMutationScope()).thenThrow(new IllegalStateException("admission denied"));
+            assertThrows(IllegalStateException.class,
+                    () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void requestHoldsAdmissionThroughPatchAndJournalAcknowledgement() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            var open = new java.util.concurrent.atomic.AtomicBoolean(false);
+            var closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            when(broker.beginMutationScope()).thenAnswer(call -> {
+                assertTrue(open.compareAndSet(false, true));
+                return (ResilientBrokerClient.MutationScope) () -> {
+                    assertTrue(open.compareAndSet(true, false));
+                    var lot = db.openReconciliationLots("alpaca").getFirst();
+                    assertEquals("replacement", db.getExitAmendment(lot.id()).replacementId());
+                    closed.set(true);
+                };
+            });
+            when(broker.amendExitLimit(eq("tp"), anyString(), eq(new BigDecimal("100.00"))))
+                    .thenAnswer(call -> {
+                        assertTrue(open.get());
+                        assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+                        return leg("replacement", "limit").put("replaces", "tp")
+                                .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100");
+                    });
+            ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders);
+            assertTrue(closed.get());
+            assertFalse(open.get());
+        }
+    }
+
+    @Test void deniedAdmissionMustNotClearRecoveryJournal() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            terminalFixture(db, false);
+            when(broker.beginMutationScope()).thenThrow(new IllegalStateException("admission denied"));
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+        }
+    }
+
     @Test void linkedLimitAmendedOnceStopUntouchedAndLotStillOpen() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             var orders = setup(db);

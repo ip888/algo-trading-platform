@@ -19,7 +19,7 @@ class AlpacaTransportDeadlineTest {
     private final HttpClient transport = mock(HttpClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
 
     private AlpacaClient client() {
-        Config config = mock(Config.class);
+        Config config = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(config.baseUrl()).thenReturn("https://example.invalid");
         when(config.apiKey()).thenReturn("unit-test-key");
         when(config.apiSecret()).thenReturn("unit-test-secret");

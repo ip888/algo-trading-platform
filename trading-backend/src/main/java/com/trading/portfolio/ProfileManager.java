@@ -1762,6 +1762,11 @@ public class ProfileManager implements Runnable {
 
         if (!acceptLiveBar(symbol, referenceBar, "sized")) return;
 
+        // Admission spans the caller-owned durable entry claim, submission,
+        // acknowledgement, fill read and local lot recording. Test simulation
+        // does not send broker mutations.
+        try (var scope = testSimulator == null ? client.beginMutationScope() : null) {
+
         // Place order (skip if in test mode)
         if (testSimulator == null) {
             // Calculate order value
@@ -1802,6 +1807,12 @@ public class ProfileManager implements Runnable {
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
 
+            // A maintenance pause may have arrived during sizing. Do not claim
+            // a new entry after it has been observed.
+            if (com.trading.bot.TradingBot.isTradingPaused()) {
+                observed("PAUSED");
+                return;
+            }
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
@@ -1965,6 +1976,8 @@ public class ProfileManager implements Runnable {
             symbol, "BUY", verifiedFillPrice, positionSize,
             profile.name() + " Profile"
         );
+
+        } // Release mutation scope only after the final caller-owned local acknowledgement.
 
         } finally {
             // Always release the in-flight lock — covers success, early returns, and thrown exceptions.

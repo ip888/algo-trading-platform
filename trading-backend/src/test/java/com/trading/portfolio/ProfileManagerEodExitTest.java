@@ -425,6 +425,37 @@ class ProfileManagerEodExitTest {
     }
 
     @Test
+    void regularEodPreservesProtectionAndReportsUnresolvedAfterNativePartialTarget() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(new Position("AAPL", 1, 300, 300, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(
+                new TradeDatabase.ReconciliationLot(1, "AAPL", java.time.Instant.now().minusSeconds(100),
+                        300, 2, 0, "entry", null, "target", 1, 305)));
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(MAPPER.readTree("""
+                [{"id":"target","type":"limit","symbol":"AAPL","side":"sell","status":"partially_filled",
+                   "qty":"2","filled_qty":"1","filled_avg_price":"305","limit_price":"306"},
+                 {"id":"stop","type":"stop","symbol":"AAPL","side":"sell","status":"new",
+                   "qty":"1","filled_qty":"0","stop_price":"290"}]
+                """));
+        var tracked = new com.trading.risk.TradePosition("AAPL", 300.0, 2.0, 290.0, 310.0,
+                java.time.Instant.now().minusSeconds(100), 300.0, 0);
+        portfolio.setPosition("AAPL", Optional.of(tracked));
+
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", LocalDate.now(), java.time.Instant.now().plusSeconds(120));
+
+        assertEquals("EOD_UNRESOLVED", outcome);
+        assertEquals(Optional.of(tracked), portfolio.getPosition("AAPL"));
+        assertNull(getExitEvaluatorField("eodExitExecutedDate"));
+        verify(mockDatabase).rememberUrgentExit(eq("alpaca"), eq("AAPL"), anyLong(), anyString());
+        verify(mockClient, never()).cancelOrder(anyString());
+        verify(mockClient, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+        verify(mockClient, never()).placeEodSellBefore(anyString(), anyDouble(), any());
+        verify(mockDatabase, never()).closeTrade(anyString(), any(), anyDouble(), anyDouble(), anyString(), anyString());
+    }
+
+    @Test
     void regularEodBrokerFlatButUnresolvedJournalIsNotCompletion() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(List.of());

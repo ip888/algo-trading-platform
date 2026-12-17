@@ -763,8 +763,7 @@ final class ExitEvaluator {
                                 } catch (Exception e) {
                                     logger.error("{} Failed pre-earnings exit for {}",
                                         profilePrefix, symbol, e);
-                                    riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol),
-                                        new RiskGate.UrgentExit(brokerName, symbol, qty,
+                                    queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty,
                                             "pre-earnings", System.currentTimeMillis()));
                                 }
                             }
@@ -997,7 +996,7 @@ final class ExitEvaluator {
                         } catch (Exception e) {
                             logger.error("{} Failed to place enhanced exit order for {}",
                                 profilePrefix, symbol, e);
-                            riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol), new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis(), stopThreshold));
+                            queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis(), stopThreshold));
                             TradingWebSocketHandler.broadcastActivity(
                                 String.format("[%s] ⚠️ EXIT FAILED, QUEUED FOR RETRY: %s (%s)",
                                     profile.name(), symbol, exitDecision.reason()),
@@ -1051,8 +1050,7 @@ final class ExitEvaluator {
                                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
                             } catch (Exception e) {
                                 logger.error("{} Failed regime exit for {}: {}", profilePrefix, symbol, e.getMessage());
-                                riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol),
-                                    new RiskGate.UrgentExit(brokerName, symbol, qty, "regime-bearish", System.currentTimeMillis()));
+                                queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty, "regime-bearish", System.currentTimeMillis()));
                             }
                             continue;
                         }
@@ -1190,7 +1188,7 @@ final class ExitEvaluator {
                     } catch (Exception e) {
                         logger.error("{} Failed to place max loss exit order for {}",
                             profilePrefix, symbol, e);
-                        riskGate.urgentExitQueue().put(RiskGate.urgentKey(brokerName, symbol), new RiskGate.UrgentExit(brokerName, symbol, qty,
+                        queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty,
                             String.format("max loss (%.1f%%)", Math.abs(lossPercent)), System.currentTimeMillis()));
                         TradingWebSocketHandler.broadcastActivity(
                             String.format("[%s] ⚠️ MAX LOSS EXIT FAILED, QUEUED FOR RETRY: %s",
@@ -1529,6 +1527,24 @@ final class ExitEvaluator {
         }
     }
 
+    /**
+     * Record the failure before publishing its retry to the in-process queue.
+     * A restart between this write and the first drain must not lose the incident.
+     * The journal is evidence for entry blocking/reconciliation only, never
+     * permission to execute a historical symbol-only SELL after restart.
+     */
+    void queueUrgentExit(RiskGate.UrgentExit exit) {
+        try {
+            if (client.hasDurableSellSafety()) {
+                database.rememberUrgentExit(exit.broker(), exit.symbol(), exit.firstFailedAt(), exit.reason());
+            }
+        } finally {
+            // Retain the running process's retry even if durable persistence failed;
+            // propagate the failure and fail closed on an unjournaled queue entry.
+            riskGate.urgentExitQueue().put(RiskGate.urgentKey(exit.broker(), exit.symbol()), exit);
+        }
+    }
+
     private boolean journalChecked;
 
     /** Restore operator visibility without selling a newly acquired position based on a stale symbol. */
@@ -1549,6 +1565,14 @@ final class ExitEvaluator {
         if (!client.hasDurableSellSafety()) return false;
         try {
             var incidents = database.unresolvedUrgentExits(brokerName);
+            // A transient SQLite write failure can leave a local retry without its
+            // durable incident even if reads still work. Never interpret that as
+            // a clear urgent state or admit new exposure.
+            boolean unjournaledRetry = riskGate.urgentExitQueue().values().stream()
+                    .filter(exit -> brokerName.equals(exit.broker()))
+                    .anyMatch(exit -> incidents.stream().noneMatch(incident ->
+                            exit.symbol().equalsIgnoreCase(incident.symbol())));
+            if (unjournaledRetry) return true;
             if (incidents.isEmpty()) return false;
             var positions = client.getPositions();
             if (positions == null) throw new IllegalStateException("Broker positions unavailable");

@@ -15,6 +15,13 @@ import java.util.UUID;
 final class ProtectedExitAmendment {
     private ProtectedExitAmendment() {}
     private static final int MAX_REPLACEMENTS = 16;
+    // One root plus up to MAX_REPLACEMENTS-1 attempts. A rejected PATCH
+    // does not grow the broker replacement lineage, so the count travels
+    // in our versioned client ID in the same durable compare-and-swap row.
+    // Previous, unversioned IDs carry no count and must never authorize a
+    // new attempt; they can still be reconciled using broker evidence.
+    private static final java.util.regex.Pattern ATTEMPT_CLIENT_ID =
+            java.util.regex.Pattern.compile("atp_am_v1_([1-9][0-9]?)_[0-9a-f]{32}");
     private static final Object[] mutationLocks = new Object[64];
     static {
         java.util.Arrays.setAll(mutationLocks, ignored -> new Object());
@@ -104,6 +111,7 @@ final class ProtectedExitAmendment {
         String parentId;
         String rootId;
         boolean rejectedRetry = false;
+        int verifiedLineageSize = 0;
         if (previous == null) {
             var parent = FlatExitReconciliation.filledBracketParent(client, lot, lot.entryClientId());
             require(parent != null, "Unknown parent bracket");
@@ -148,15 +156,18 @@ final class ProtectedExitAmendment {
                     && working(verified.stop(), symbol, qty),
                     "Prior exit amendment not working or chain bound reached");
             rejectedRetry = !verified.accepted();
+            verifiedLineageSize = verified.lineageSize();
             target = verified.target();
             stop = verified.stop();
             parentId = previous.parentId();
             rootId = previous.rootTakeProfitId();
             if (verified.accepted() && previous.replacementId() == null) {
                 // Recover lost acknowledgement only from the exact linked successor.
-                database.acknowledgeExitAmendment(lot.id(), previous.clientId(), id(target));
+                String provenClientId = previous.clientId();
+                database.acknowledgeExitAmendment(lot.id(), provenClientId, id(target));
                 previous = database.getExitAmendment(lot.id());
-                require(previous != null && id(target).equals(previous.replacementId()),
+                require(previous != null && provenClientId.equals(previous.clientId())
+                        && id(target).equals(previous.replacementId()),
                         "Amendment ownership changed");
             }
         }
@@ -190,7 +201,8 @@ final class ProtectedExitAmendment {
             }
             limit = executable;
         }
-        String clientId = "atp_am_" + UUID.randomUUID().toString().replace("-", "");
+        int attempt = nextAttemptNumber(previous, verifiedLineageSize, rejectedRetry);
+        String clientId = "atp_am_v1_" + attempt + "_" + UUID.randomUUID().toString().replace("-", "");
         String tpId = id(target);
         var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null,
                 limit.toPlainString(), rootId);
@@ -237,6 +249,23 @@ final class ProtectedExitAmendment {
                 && value(replacement,"limit_price").compareTo(limit) == 0, "Amendment acknowledgement uncertain");
         database.acknowledgeExitAmendment(lot.id(), clientId, replacementId);
         return ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED;
+    }
+
+    private static int nextAttemptNumber(TradeDatabase.ExitAmendment previous,
+                                         int verifiedLineageSize, boolean rejectedRetry) {
+        if (previous == null) return 1;
+        String previousId = previous.clientId();
+        require(previousId != null, "Exit amendment attempt count unavailable");
+        var match = ATTEMPT_CLIENT_ID.matcher(previousId);
+        require(match.matches(), "Exit amendment attempt count unavailable");
+        int sent = Integer.parseInt(match.group(1));
+        // Accepted current attempt is already represented in the lineage;
+        // a terminal rejection is not. A count below the observable lower
+        // bound is invalid. Do not reset the budget for any unknown history.
+        require(sent >= verifiedLineageSize - (rejectedRetry ? 0 : 1),
+                "Exit amendment attempt count conflicts with replacement lineage");
+        require(sent < MAX_REPLACEMENTS - 1, "Exit amendment attempt budget exhausted");
+        return sent + 1;
     }
 
     /**

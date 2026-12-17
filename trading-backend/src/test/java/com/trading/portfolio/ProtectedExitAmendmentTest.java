@@ -157,6 +157,7 @@ class ProtectedExitAmendmentTest {
             ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders);
             var lot = db.openReconciliationLots("alpaca").getFirst();
             assertEquals("replacement", db.getExitAmendment(lot.id()).replacementId());
+            assertTrue(db.getExitAmendment(lot.id()).clientId().matches("atp_am_v1_1_[0-9a-f]{32}"));
             assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "other", 2));
             verify(broker).amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class));
         }
@@ -444,20 +445,28 @@ class ProtectedExitAmendmentTest {
                                    ObjectNode stop, ObjectNode replacement) {}
 
     private RecoveryFixture terminalFixture(TradeDatabase db, boolean acknowledged) {
+        return terminalFixture(db, acknowledged, "attempt");
+    }
+
+    private static String attemptId(int attempt) {
+        return "atp_am_v1_" + attempt + "_0123456789abcdef0123456789abcdef";
+    }
+
+    private RecoveryFixture terminalFixture(TradeDatabase db, boolean acknowledged, String clientId) {
         setup(db);
         var lot = db.openReconciliationLots("alpaca").getFirst();
         assertTrue(db.claimExitAmendment(new TradeDatabase.ExitAmendment(
-                lot.id(), "parent", "tp", "sl", "attempt", null), "alpaca", "SPY", "entry", "100.00"));
-        if (acknowledged) db.acknowledgeExitAmendment(lot.id(), "attempt", "replacement");
+                lot.id(), "parent", "tp", "sl", clientId, null), "alpaca", "SPY", "entry", "100.00"));
+        if (acknowledged) db.acknowledgeExitAmendment(lot.id(), clientId, "replacement");
         db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "exit requested");
         var old = leg("tp", "limit").put("status", "replaced").put("replaced_by", "replacement");
         var stop = leg("sl", "stop").put("status", "expired");
-        var replacement = leg("replacement", "limit").put("client_order_id", "attempt")
+        var replacement = leg("replacement", "limit").put("client_order_id", clientId)
                 .put("replaces", "tp").put("limit_price", "100.00").put("status", "expired");
         when(broker.getOrderById("tp")).thenReturn(old);
         when(broker.getOrderById("sl")).thenReturn(stop);
         when(broker.getOrderById("replacement")).thenReturn(replacement);
-        when(broker.getOrderByClientOrderId("attempt")).thenReturn(replacement);
+        when(broker.getOrderByClientOrderId(clientId)).thenReturn(replacement);
         when(broker.getOpenOrders("SPY")).thenReturn(json.createArrayNode());
         return new RecoveryFixture(lot, old, stop, replacement);
     }
@@ -523,7 +532,7 @@ class ProtectedExitAmendmentTest {
 
     @Test void provenRejectedAttemptCanRetrySameWorkingPredecessorOnlyWithUrgentIncident() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
-            var f = terminalFixture(db, false);
+            var f = terminalFixture(db, false, attemptId(1));
             f.old().remove("replaced_by");
             f.old().put("status", "new").put("limit_price", "102");
             f.stop().put("status", "new").put("stop_price", "99");
@@ -531,11 +540,11 @@ class ProtectedExitAmendmentTest {
             var orders = json.createArrayNode().add(f.old()).add(f.stop());
             when(broker.getOpenOrders("SPY")).thenReturn(orders);
             var previous = db.getExitAmendment(f.lot().id());
-            when(broker.getOrderByClientOrderId("attempt")).thenReturn(null);
+            when(broker.getOrderByClientOrderId(previous.clientId())).thenReturn(null);
             assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
                     broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
             assertEquals(previous, db.getExitAmendment(f.lot().id()));
-            when(broker.getOrderByClientOrderId("attempt")).thenReturn(f.replacement());
+            when(broker.getOrderByClientOrderId(previous.clientId())).thenReturn(f.replacement());
             assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_PENDING,
                     ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2,
                             orders, Instant.now().plusSeconds(60), new BigDecimal("100")));
@@ -554,6 +563,7 @@ class ProtectedExitAmendmentTest {
                     ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
             var current = db.getExitAmendment(f.lot().id());
             assertEquals("second", current.replacementId());
+            assertTrue(current.clientId().matches("atp_am_v1_2_[0-9a-f]{32}"));
             assertEquals("tp", current.rootTakeProfitId());
             assertEquals("sl", current.stopId());
             assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
@@ -564,7 +574,7 @@ class ProtectedExitAmendmentTest {
 
     @Test void knownPreDispatchAbortRestoresExactlyRejectedClaim() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
-            var f = terminalFixture(db, false);
+            var f = terminalFixture(db, false, attemptId(1));
             f.old().remove("replaced_by");
             f.old().put("status", "new").put("limit_price", "102");
             f.stop().put("status", "new").put("stop_price", "99");
@@ -587,6 +597,71 @@ class ProtectedExitAmendmentTest {
             assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "parallel", 2));
             assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
             verify(delegate, never()).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void exhaustedRejectedAttemptBudgetSurvivesRestartAndPreservesProtection() {
+        String path = dir.resolve("test.db").toString();
+        ArrayNode orders;
+        TradeDatabase.ExitAmendment lastAttempt;
+        try (var db = new TradeDatabase(path)) {
+            var f = terminalFixture(db, false, attemptId(14));
+            f.old().remove("replaced_by");
+            f.old().put("status", "new").put("limit_price", "102");
+            f.stop().put("status", "new").put("stop_price", "99");
+            f.replacement().put("status", "rejected");
+            orders = json.createArrayNode().add(f.old()).add(f.stop());
+            when(broker.getOpenOrders("SPY")).thenReturn(orders);
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class)))
+                    .thenAnswer(call -> leg("last-rejection", "limit").put("replaces", "tp")
+                            .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100.00")
+                            .put("status", "rejected"));
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
+            // The rejected PATCH has consumed the final slot, although its
+            // predecessor is unchanged and the broker lineage has not grown.
+            lastAttempt = db.getExitAmendment(f.lot().id());
+            assertTrue(lastAttempt.clientId().matches("atp_am_v1_15_[0-9a-f]{32}"));
+            assertNull(lastAttempt.replacementId());
+            var rejection = leg("last-rejection", "limit").put("replaces", "tp")
+                    .put("client_order_id", lastAttempt.clientId()).put("limit_price", "100.00")
+                    .put("status", "rejected");
+            when(broker.getOrderById("last-rejection")).thenReturn(rejection);
+            when(broker.getOrderByClientOrderId(lastAttempt.clientId())).thenReturn(rejection);
+        }
+        try (var db = new TradeDatabase(path)) {
+            assertEquals(lastAttempt, db.getExitAmendment(lastAttempt.lotId()));
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)),
+                    "No further PATCH may leave this process after restart at the bound");
+            assertEquals(lastAttempt, db.getExitAmendment(lastAttempt.lotId()));
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "duplicate", 2));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+        }
+        verify(broker, times(1)).amendExitLimitBefore(anyString(), anyString(), any(), any(Instant.class));
+        verify(broker, never()).cancelOrder(anyString());
+    }
+
+    @Test void unknownLegacyAttemptCountNeverAuthorizesNewPatchButCanReconcile() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, false);
+            f.old().remove("replaced_by");
+            f.old().put("status", "new").put("limit_price", "102");
+            f.stop().put("status", "new").put("stop_price", "99");
+            f.replacement().put("status", "rejected");
+            var orders = json.createArrayNode().add(f.old()).add(f.stop());
+            var previous = db.getExitAmendment(f.lot().id());
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
+            assertEquals(previous, db.getExitAmendment(f.lot().id()));
+            verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any(Instant.class));
+            verify(broker, never()).cancelOrder(anyString());
+            f.old().put("status", "expired");
+            f.stop().put("status", "expired");
+            assertTrue(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
         }
     }
 

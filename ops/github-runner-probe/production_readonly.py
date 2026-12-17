@@ -37,6 +37,15 @@ try:
         ).fetchone()[0] == 1
     except sqlite3.Error:
         result["db_broker_intents_clear"] = None
+    # A flat broker account does not establish that the local inventory is reconciled.
+    # CANCELLED is an existing terminal trade status; any other nonterminal or
+    # unrecognized status (including NULL) remains an explicit release blocker.
+    try:
+        result["db_open_trades_clear"] = connection.execute(
+            "SELECT NOT EXISTS (SELECT 1 FROM trades WHERE status IS NULL OR status NOT IN ('CLOSED', 'CANCELLED'))"
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_open_trades_clear"] = None
     # Separate flag: unresolved exits are never eligible for historical intent
     # archive handling. Missing schema/evidence is UNKNOWN, not clear.
     try:

@@ -17,6 +17,79 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
+
+    @Test void queuedFailureIsDurableBeforeFirstDrainWithoutAuthorizingRestartSell(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        String path = directory.resolve("before-drain.db").toString();
+        var failed = new RiskGate.UrgentExit("alpaca", "SPY", 2, "fresh urgent exit", System.currentTimeMillis());
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var gate = new RiskGate();
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            evaluator.queueUrgentExit(failed);
+            assertEquals(failed, gate.urgentExitQueue().get("alpaca:SPY"));
+            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream()
+                    .map(TradeDatabase.UrgentExitIncident::symbol).toList());
+            assertFalse(db.claimBrokerEntryIntent("alpaca", "QQQ", "new-buy", 1, 99, 101));
+            // Process loss now, before the in-memory queue has ever been drained.
+        }
+        try (var db = new TradeDatabase(path)) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var gate = new RiskGate();
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            evaluator.reportOutstandingUrgentExits("[MAIN]");
+            assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream()
+                    .map(TradeDatabase.UrgentExitIncident::symbol).toList());
+            assertTrue(gate.urgentExitQueue().isEmpty(), "A durable incident is visibility, not restart SELL authorization");
+        }
+        verifyNoInteractions(broker);
+    }
+
+    @Test void failedUrgentJournalWriteRetainsRetryAndBlocksEntriesEvenThoughReadsWork(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        String path = directory.resolve("cannot-journal.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            try (var other = java.sql.DriverManager.getConnection("jdbc:sqlite:" + path);
+                 var stmt = other.createStatement()) {
+                stmt.execute("""
+                        CREATE TRIGGER reject_urgent_journal BEFORE INSERT ON urgent_exit_incidents
+                        BEGIN SELECT RAISE(ABORT, 'simulated journal failure'); END
+                        """);
+            }
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var gate = new RiskGate();
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            var failed = new RiskGate.UrgentExit("alpaca", "SPY", 2, "failed urgent exit", System.currentTimeMillis());
+            assertThrows(IllegalStateException.class, () -> evaluator.queueUrgentExit(failed));
+            assertEquals(failed, gate.urgentExitQueue().get("alpaca:SPY"));
+            assertTrue(db.unresolvedUrgentExits("alpaca").isEmpty(), "Journal read succeeds despite rejected write");
+            assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+            assertEquals("URGENT_STATE_UNKNOWN", evaluator.urgentIncidentReason());
+        }
+        verifyNoInteractions(broker);
+    }
+
+    @Test void nonDurableMockQueueRemainsInMemory(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        try (var db = new TradeDatabase(directory.resolve("simulation-queue.db").toString())) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            var gate = new RiskGate();
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            var failed = new RiskGate.UrgentExit("alpaca", "SPY", 2, "failed urgent exit", System.currentTimeMillis());
+            evaluator.queueUrgentExit(failed);
+            assertEquals(failed, gate.urgentExitQueue().get("alpaca:SPY"));
+            assertTrue(db.unresolvedUrgentExits("alpaca").isEmpty());
+            assertFalse(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
+        }
+        verifyNoInteractions(broker);
+    }
     @Test void unknownOrExpiredUrgentDeadlineDoesNotSubmitOrClearQueue(@TempDir Path directory) throws Exception {
         var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         try (var db = new TradeDatabase(directory.resolve("deadline.db").toString())) {

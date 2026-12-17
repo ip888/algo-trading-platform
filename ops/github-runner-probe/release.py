@@ -91,6 +91,8 @@ def require_release_state(result):
     if result.get("db_broker_intents_clear") is not True:
         fail("Release requires verified empty SQLite broker intent journals")
     require_no_exit_obligations(result)
+    if result.get("db_open_trades_clear") is not True:
+        fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
 def require_prepare_state(result):
@@ -101,6 +103,24 @@ def require_prepare_state(result):
         fail("Release requires a fresh timezone-aware Alpaca clock sample")
     if result.get("admin_token_configured") is not True:
         fail("Release requires the existing protected dashboard admin credential")
+
+
+def owned_probe_source(source, ownership):
+    if not isinstance(ownership, str) or not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", ownership):
+        fail("Prepared maintenance ownership not verified")
+    marker = "expected_maintenance_id = None"
+    if source.count(marker) != 1:
+        fail("Unexpected maintenance probe format")
+    return source.replace(marker, f"expected_maintenance_id = {ownership!r}", 1)
+
+
+def require_maintenance_hold(checked):
+    if checked.get("maintenance_owner_verified") is not True:
+        fail("Persistent maintenance ownership lost")
+    if checked.get("entries_paused") is not True:
+        fail("Release requires entry pause immediately before deploy or maintenance completion")
+    if checked.get("maintenance_active") is not True:
+        fail("Persistent maintenance is not active")
 
 
 def maintenance_source(mode, deployment_id):
@@ -184,7 +204,9 @@ def prepare():
     if drained.get("admin_token_configured") is not True:
         fail("Release requires the existing protected dashboard admin credential")
     # Exposure and market status may change while completed cycles drain.
-    require_prepare_state(execute(token, machine, source))
+    checked = execute(token, machine, owned_probe_source(source, maintenance_id))
+    require_prepare_state(checked)
+    require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
 os.umask(0o077)
@@ -226,16 +248,10 @@ def predeploy():
     if machine["id"] != state["machine"] or volume != state["volume"]:
         fail("Machine or persistent volume changed unexpectedly")
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    ownership = state.get("deployment_id")
-    if not isinstance(ownership, str) or not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", ownership):
-        fail("Prepared maintenance ownership not verified")
-    source = source.replace("expected_maintenance_id = None", f"expected_maintenance_id = {ownership!r}", 1)
+    source = owned_probe_source(source, state.get("deployment_id"))
     checked = execute(token, machine, source)
     require_prepare_state(checked)
-    if checked.get("maintenance_owner_verified") is not True:
-        fail("Persistent maintenance ownership lost before deploy")
-    if checked.get("entries_paused") is not True:
-        fail("Release requires entry pause immediately before deploy")
+    require_maintenance_hold(checked)
 
 
 def verify():
@@ -246,7 +262,8 @@ def verify():
     digest = os.environ.get('EXPECTED_MACHINE_DIGEST','')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
         fail('Resolved linux/amd64 image digest missing')
-    source = Path(__file__).with_name("production_readonly.py").read_text()
+    source = owned_probe_source(Path(__file__).with_name("production_readonly.py").read_text(),
+                                state.get("deployment_id"))
     consecutive = 0
     last_gate='No stable production sample'
     verifying_since=time.monotonic()
@@ -265,8 +282,7 @@ def verify():
             sampled_after = time.monotonic()
             checked=execute(token,machine,source)
             require_prepare_state(checked)
-            if checked.get('maintenance_active') is not True:
-                fail('New process did not retain deployment maintenance')
+            require_maintenance_hold(checked)
             # Count each completed heartbeat at most once, even if a healthy
             # endpoint returns the same cycle throughout several polls.
             try:

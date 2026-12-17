@@ -52,19 +52,20 @@ final class FlatExitReconciliation {
             }
         }
         var legs = parent.path("legs");
-        if (!legs.isArray() || legs.size() != 2
-                || legs.get(0).path("id").equals(legs.get(1).path("id"))
-                || !legs.get(0).path("replaces").asText("").isBlank()
-                || !legs.get(1).path("replaces").asText("").isBlank()) return Optional.empty();
-        if (verifyLegacyEntry) {
-            var first = legs.get(0).path("type").asText();
-            var second = legs.get(1).path("type").asText();
-            if (!(first.equals("limit") && second.equals("stop")
-                    || first.equals("stop") && second.equals("limit"))) return Optional.empty();
-            if (legs.get(0).path("id").equals(parent.path("id"))
-                    || legs.get(1).path("id").equals(parent.path("id"))) return Optional.empty();
-        }
-        return reconcileTerminalPair(legs.get(0), legs.get(1), lot, now);
+        if (!legs.isArray() || legs.size() != 2) return Optional.empty();
+        var target = "limit".equals(legs.get(0).path("type").asText()) ? legs.get(0) : legs.get(1);
+        var stop = target == legs.get(0) ? legs.get(1) : legs.get(0);
+        // A native bracket must identify two distinct SELL legs belonging to the
+        // BUY parent. Never book a pair of same-role legs or a checkpoint bound
+        // to the stop, even if the aggregate filled quantity matches the lot.
+        if (!"limit".equals(target.path("type").asText())
+                || !("stop".equals(stop.path("type").asText())
+                     || (!verifyLegacyEntry && "stop_limit".equals(stop.path("type").asText())))
+                || target.path("id").equals(stop.path("id"))
+                || target.path("id").equals(parent.path("id"))
+                || stop.path("id").equals(parent.path("id"))
+                || !isOriginalLeg(target) || !isOriginalLeg(stop)) return Optional.empty();
+        return reconcileTerminalPair(target, stop, lot, now);
     }
 
     record PartialTakeProfit(String orderId, double quantity, double averagePrice, boolean stopConfirmed) {}
@@ -135,14 +136,8 @@ final class FlatExitReconciliation {
         var left = first.get();
         var right = second.get();
         if (lot.observedTargetId() != null) {
-            TerminalLeg observed;
-            if (lot.observedTargetId().equals(limit.path("id").textValue())) {
-                observed = left;
-            } else if (lot.observedTargetId().equals(stop.path("id").textValue())) {
-                observed = right;
-            } else {
-                return Optional.empty();
-            }
+            if (!lot.observedTargetId().equals(limit.path("id").textValue())) return Optional.empty();
+            TerminalLeg observed = left;
             var checkpointSize = BigDecimal.valueOf(lot.observedTargetQty());
             int volumeDelta = observed.quantity().compareTo(checkpointSize);
             int proceedsDelta = observed.proceeds().compareTo(

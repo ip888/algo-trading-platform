@@ -710,7 +710,7 @@ public class ProfileManager implements Runnable {
             String.format("%.2f", buyingPower), 
             String.format("%.2f", equity));
         
-        checkExistingPositionExits(profilePrefix);
+        checkExistingPositionExits(profilePrefix, Double.isFinite(currentVix) && currentVix > 0);
 
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
@@ -1171,6 +1171,10 @@ public class ProfileManager implements Runnable {
     }
 
     private void checkExistingPositionExits(String profilePrefix) {
+        checkExistingPositionExits(profilePrefix, false);
+    }
+
+    private void checkExistingPositionExits(String profilePrefix, boolean currentAnalysisAvailable) {
         // ========== CHECK ALL ALPACA POSITIONS FOR RISK EXITS ==========
         // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
         // even when the portfolio-level stop loss has been triggered
@@ -1182,7 +1186,22 @@ public class ProfileManager implements Runnable {
             // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
             // This ensures positions from previous regimes are still monitored for exits
             // Runs before portfolio halt to guarantee protective exits always execute
-            if (guardedRegularMarketOpen()) exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+            if (guardedRegularMarketOpen()) {
+                if (!client.hasDurableSellSafety()) {
+                    exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+                } else if (currentAnalysisAvailable) {
+                    var now = Instant.now();
+                    var calendar = calendarForEod(now);
+                    if (calendar != null && calendar.isPresent()) {
+                        var session = calendar.get();
+                        var cutoff = config.isEodExitEnabled() ? session.deadline() : session.close();
+                        if (!now.isBefore(session.open()) && now.isBefore(cutoff)
+                                && brokerConfirmsEodMarketOpen(session.close())) {
+                            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix, cutoff);
+                        }
+                    }
+                }
+            }
         } else {
             logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
         }

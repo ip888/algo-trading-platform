@@ -19,6 +19,72 @@ class DurableSellReconciliationTest {
     }
 
     @Test
+    void frozenAdmissionRejectsSellBeforeDurableClaim(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("frozen.db").toString());
+             var lease = AlpacaClient.MUTATIONS.tryFreeze(java.time.Duration.ZERO).orElseThrow()) {
+            recordOpenLot(db);
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            assertThrows(BrokerMutationBarrier.MutationFrozen.class,
+                    () -> client.placeOrder("SPY", 2, "sell", "market", "day", null));
+            assertThrows(BrokerMutationBarrier.MutationFrozen.class,
+                    () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            verifyNoInteractions(broker);
+        }
+    }
+
+    @Test
+    void freezeWaitsUntilAdmittedSellJournalIsAcknowledged(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("drain-ack.db").toString());
+             var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            recordOpenLot(db);
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            var freeze = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<
+                    java.util.Optional<BrokerMutationBarrier.Lease>>>();
+            when(broker.getPositions()).thenAnswer(invocation -> {
+                freeze.set(pool.submit(() -> AlpacaClient.MUTATIONS.tryFreeze(java.time.Duration.ofSeconds(5))));
+                BrokerMutationBarrierTest.awaitClosed(AlpacaClient.MUTATIONS);
+                return java.util.List.of(new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0));
+            });
+            doAnswer(invocation -> {
+                var intent = db.getBrokerExitIntent("alpaca", "SPY");
+                assertNotNull(intent);
+                assertEquals(intent.clientOrderId(), invocation.getArgument(6));
+                assertFalse(freeze.get().isDone(), "drain cannot finish before journal acknowledgement");
+                // Mock the actual Alpaca transport's nested permit; no HTTP or live broker.
+                try (var transport = AlpacaClient.MUTATIONS.enterMutation()) {
+                    assertFalse(freeze.get().isDone());
+                }
+                return null;
+            }).when(broker).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+            when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> {
+                assertFalse(freeze.get().isDone());
+                return JSON.readTree("""
+                    {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
+                    """);
+            });
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            try {
+                client.placeOrder("SPY", 2, "sell", "market", "day", null);
+                assertEquals("CONSUMED", db.getBrokerExitIntent("alpaca", "SPY").state());
+                verify(broker, times(1)).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+            } finally {
+                var awaiting = freeze.get();
+                if (awaiting != null) {
+                    try (var lease = awaiting.get(6, java.util.concurrent.TimeUnit.SECONDS).orElseThrow()) {
+                        assertThrows(BrokerMutationBarrier.MutationFrozen.class, AlpacaClient.MUTATIONS::enterMutation);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void missingOpenLotBlocksSellBeforeBrokerSubmission(@TempDir Path dir) throws Exception {
         try (var db = new TradeDatabase(dir.resolve("no-open-lot.db").toString())) {
             BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
@@ -222,3 +288,4 @@ class DurableSellReconciliationTest {
             anyString(), anyString(), isNull(), anyString());
     }
 }
+

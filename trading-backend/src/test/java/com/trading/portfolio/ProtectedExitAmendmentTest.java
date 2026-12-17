@@ -198,8 +198,8 @@ class ProtectedExitAmendmentTest {
     }
 
     @Test void localDeadlineAfterDurableClaimRemovesOnlyUnsubmittedAmendment() {
-        try (var db = new TradeDatabase(dir.resolve("test.db").toString());
-             var registry = new SimpleMeterRegistry()) {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var registry = new SimpleMeterRegistry();
             var orders = setup(db);
             db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "deadline");
             var delegate = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
@@ -222,8 +222,8 @@ class ProtectedExitAmendmentTest {
     }
 
     @Test void ambiguousTransportTimeoutAfterClaimDoesNotReleaseAmendment() {
-        try (var db = new TradeDatabase(dir.resolve("test.db").toString());
-             var registry = new SimpleMeterRegistry()) {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var registry = new SimpleMeterRegistry();
             var orders = setup(db);
             db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "deadline");
             var delegate = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));

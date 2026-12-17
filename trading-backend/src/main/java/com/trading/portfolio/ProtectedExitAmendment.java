@@ -44,7 +44,16 @@ final class ProtectedExitAmendment {
     static ProfitTargetOutcome request(ResilientBrokerClient client, TradeDatabase database, String broker,
                                         String symbol, double qty, JsonNode orders, Instant notAfter) {
         synchronized (mutationLock(broker, symbol)) {
-            return requestInternal(client, database, broker, symbol, qty, orders, notAfter, null);
+            return requestInternal(client, database, broker, symbol, qty, orders, notAfter, null, null);
+        }
+    }
+
+    /** Urgent retry may amend only the original fresh-trigger lot, not the current lot by symbol. */
+    static ProfitTargetOutcome requestOwnedUrgent(ResilientBrokerClient client, TradeDatabase database, String broker,
+            String symbol, double qty, JsonNode orders, Instant notAfter, TradeDatabase.UrgentRetryOwner owner) {
+        require(notAfter != null && owner != null && owner.quantity() == qty, "Urgent retry owner or deadline unavailable");
+        synchronized (mutationLock(broker, symbol)) {
+            return requestInternal(client, database, broker, symbol, qty, orders, notAfter, null, owner);
         }
     }
 
@@ -82,25 +91,29 @@ final class ProtectedExitAmendment {
         require(notAfter != null && minimumPrice != null && minimumPrice.signum() > 0,
                 "Profit exit requires market deadline and positive minimum price");
         synchronized (mutationLock(broker, symbol)) {
-            return requestInternal(client, database, broker, symbol, qty, orders, notAfter, minimumPrice);
+            return requestInternal(client, database, broker, symbol, qty, orders, notAfter, minimumPrice, null);
         }
     }
 
     private static ProfitTargetOutcome requestInternal(ResilientBrokerClient client, TradeDatabase database,
                                                         String broker, String symbol, double qty, JsonNode orders,
-                                                        Instant notAfter, BigDecimal minimumPrice) {
+                                                        Instant notAfter, BigDecimal minimumPrice,
+                                                        TradeDatabase.UrgentRetryOwner owner) {
         require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
         try (var scope = client.beginMutationScope()) {
-            return requestAdmitted(client, database, broker, symbol, qty, orders, notAfter, minimumPrice);
+            return requestAdmitted(client, database, broker, symbol, qty, orders, notAfter, minimumPrice, owner);
         }
     }
 
     private static ProfitTargetOutcome requestAdmitted(ResilientBrokerClient client, TradeDatabase database,
-            String broker, String symbol, double qty, JsonNode orders, Instant notAfter, BigDecimal minimumPrice) {
+            String broker, String symbol, double qty, JsonNode orders, Instant notAfter, BigDecimal minimumPrice,
+            TradeDatabase.UrgentRetryOwner owner) {
         require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
         var lots = database.openReconciliationLots(broker).stream().filter(l -> symbol.equals(l.symbol())).toList();
         require(lots.size() == 1, "No unique open lot");
         var lot = lots.getFirst();
+        require(owner == null || (owner.matches(lot) && database.hasOpenUrgentRetryOwner(broker, symbol, owner)),
+                "Urgent retry lot changed before amendment");
         require(lot.entryClientId() != null && !lot.entryClientId().isBlank() && lot.alreadySold() == 0
                 && lot.exitClientId() == null && qty > 0 && Double.isFinite(qty)
                 && qty == lot.quantity(), "Position or lot identity changed");
@@ -279,6 +292,11 @@ final class ProtectedExitAmendment {
      */
     static boolean recoverTerminalNoFill(ResilientBrokerClient client, TradeDatabase database,
                                          String broker, String symbol, double qty) {
+        return recoverTerminalNoFill(client, database, broker, symbol, qty, null);
+    }
+
+    static boolean recoverTerminalNoFill(ResilientBrokerClient client, TradeDatabase database,
+                                         String broker, String symbol, double qty, TradeDatabase.UrgentRetryOwner owner) {
         synchronized (mutationLock(broker, symbol)) {
             if (!Double.isFinite(qty) || qty <= 0) return false;
             try (var scope = client.beginMutationScope()) {
@@ -286,6 +304,7 @@ final class ProtectedExitAmendment {
                         .filter(l -> symbol.equals(l.symbol())).toList();
                 if (lots.size() != 1) return false;
                 var lot = lots.getFirst();
+                if (owner != null && (!owner.matches(lot) || !database.hasOpenUrgentRetryOwner(broker, symbol, owner))) return false;
                 if (lot.entryClientId() == null || lot.entryClientId().isBlank()
                         || lot.exitClientId() != null || lot.alreadySold() != 0
                         || lot.observedTargetId() != null || lot.observedTargetQty() != 0

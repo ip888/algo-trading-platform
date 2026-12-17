@@ -215,8 +215,8 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
         for (int process = 0; process < 2; process++) {
             try (var db = new TradeDatabase(path)) {
                 if (process == 0) {
-                    db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
-                            100, 2, 99, 102);
+                    db.recordTradeWithContext("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
+                            100, 2, 99, 102, "UNKNOWN", 10, 50, "fresh-urgent-entry");
                 }
                 var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
                 client.enableDurableSellSafety(db, "alpaca");
@@ -228,8 +228,10 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                     evaluator.reportOutstandingUrgentExits("[MAIN]");
                     assertTrue(gate.urgentExitQueue().isEmpty(), "Historical incident cannot authorize a new SELL");
                 }
-                gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
-                        "fresh urgent exit", System.currentTimeMillis()));
+                var owner = db.captureUrgentRetryOwner("alpaca", "SPY", 2);
+                assertNotNull(owner, "An explicitly fresh trigger must know the original lot");
+                evaluator.queueUrgentExit(new RiskGate.UrgentExit("alpaca", "SPY", 2,
+                        "fresh urgent exit", System.currentTimeMillis(), null, owner));
                 evaluator.drainUrgentExitQueue("[MAIN]", java.time.Instant.now().plusSeconds(60));
                 assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
                 if (process == 1) {

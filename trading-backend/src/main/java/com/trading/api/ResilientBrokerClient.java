@@ -140,6 +140,20 @@ public class ResilientBrokerClient {
         submitSafelyTrackedSell(symbol, qty, "market", "day", null, true, deadline);
     }
 
+    public record OwnedUrgentSellFill(String clientOrderId, double price, java.time.Instant filledAt) {}
+
+    /** Retry only the original immutable lot captured by the fresh in-process trigger. */
+    public OwnedUrgentSellFill placeOwnedUrgentSellBefore(String symbol, double qty, java.time.Instant deadline,
+            com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        java.util.Objects.requireNonNull(deadline);
+        java.util.Objects.requireNonNull(owner);
+        if (!hasDurableSellSafety() || owner.quantity() != qty) {
+            throw new IllegalStateException("Urgent retry ownership unavailable or quantity changed");
+        }
+        return java.util.Objects.requireNonNull(
+                submitSafelyTrackedSell(symbol, qty, "market", "day", null, true, deadline, owner));
+    }
+
     /**
      * Admission scope for one synchronous operation, from BEFORE any durable
      * claim through its last local acknowledgement. Callers making a journal
@@ -175,18 +189,26 @@ public class ResilientBrokerClient {
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker,
                                          java.time.Instant deadline) {
+        submitSafelyTrackedSell(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline, null);
+    }
+
+    private OwnedUrgentSellFill submitSafelyTrackedSell(String symbol, double qty, String type,
+                                         String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                         java.time.Instant deadline,
+                                         com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
         requireMutationBefore(deadline);
         // Freeze must see the durable claim, broker call and journal
         // acknowledgement as one admitted operation. The transport's inner
         // scope can be admitted on this thread while a drain is waiting.
         try (var scope = beginMutationScope()) {
-            submitSafelyTrackedSellAdmitted(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline);
+            return submitSafelyTrackedSellAdmitted(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline, owner);
         }
     }
 
-    private void submitSafelyTrackedSellAdmitted(String symbol, double qty, String type,
+    private OwnedUrgentSellFill submitSafelyTrackedSellAdmitted(String symbol, double qty, String type,
                                                  String tif, Double limitPrice, boolean bypassCircuitBreaker,
-                                                 java.time.Instant deadline) {
+                                                 java.time.Instant deadline,
+                                                 com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
         requireMutationBefore(deadline);
         var db = durableOrderDatabase;
         if (db == null) {
@@ -200,7 +222,7 @@ public class ResilientBrokerClient {
                     return null;
                 });
             }
-            return;
+            return null;
         }
         String broker = durableOrderBroker;
         // Discretionary exits release protective orders first. A resting LIMIT
@@ -239,9 +261,14 @@ public class ResilientBrokerClient {
             }
             requireMutationBefore(deadline);
             String id = "atp_sell_" + java.util.UUID.randomUUID().toString().replace("-", "");
-            if (db.claimBrokerExitIntent(broker, symbol, id, qty)) {
+            if (owner == null ? db.claimBrokerExitIntent(broker, symbol, id, qty)
+                    : db.claimBrokerExitIntent(broker, symbol, id, qty, owner)) {
                 intent = db.getBrokerExitIntent(broker, symbol);
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
+                if (owner != null && (!id.equals(intent.clientOrderId())
+                        || !db.matchesUrgentExitIntent(broker, symbol, id, owner))) {
+                    throw new IllegalStateException("Urgent retry lot changed after claim");
+                }
                 final String orderId = id;
                 // Track the delegate boundary, not the response. A transport failure
                 // after entering the delegate remains ambiguous.
@@ -279,11 +306,21 @@ public class ResilientBrokerClient {
             }
         }
         if (intent == null) throw new IllegalStateException("SELL order intent state is unknown");
+        if (owner != null && !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner)) {
+            throw new IllegalStateException("Existing SELL intent is not owned by the original urgent retry lot");
+        }
         if ("CONSUMED".equals(intent.state())) {
             throw new IllegalStateException("Previous SELL was already confirmed and processed; await portfolio reconciliation");
         }
         // Never issue a second POST while the previous order is unresolved.
         var order = getOrderByClientOrderId(intent.clientOrderId());
+        if (owner != null && (order == null || !order.path("id").isTextual() || order.path("id").textValue().isBlank()
+                || !intent.clientOrderId().equals(order.path("client_order_id").textValue())
+                || !symbol.equals(order.path("symbol").textValue()) || !"sell".equals(order.path("side").textValue())
+                || !exactOwnedQuantity(order.path("qty"), owner.quantity())
+                || !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner))) {
+            throw new IllegalStateException("Urgent retry SELL evidence or lot ownership changed");
+        }
         String status = order.path("status").asText("");
         double filled;
         try {
@@ -292,7 +329,8 @@ public class ResilientBrokerClient {
             throw new IllegalStateException("SELL fill quantity unavailable, keep intent locked", e);
         }
         if ("filled".equals(status) && Double.isFinite(filled) && filled > 0.0
-                && Math.abs(filled - intent.quantity()) <= 0.0000001) {
+                && (owner == null ? Math.abs(filled - intent.quantity()) <= 0.0000001
+                                  : exactOwnedQuantity(order.path("filled_qty"), owner.quantity()))) {
             double price;
             try {
                 price=Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
@@ -305,10 +343,23 @@ public class ResilientBrokerClient {
             // A broker fill may satisfy exactly ONE caller. Do not release the
             // lock until a later broker-flat reconciliation; otherwise another
             // exit path can accidentally reuse this historical execution.
-            if (!db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId())) {
-                throw new IllegalStateException("SELL execution has already been consumed");
+            java.time.Instant filledAt = null;
+            if (owner != null) {
+                try {
+                    if (!order.path("filled_at").isTextual()) throw new java.time.DateTimeException("Missing fill timestamp");
+                    filledAt = java.time.Instant.parse(order.path("filled_at").textValue());
+                } catch (java.time.DateTimeException invalid) {
+                    throw new IllegalStateException("Urgent retry SELL fill time unavailable", invalid);
+                }
+                if (filledAt.isBefore(owner.entryTime()) || filledAt.isAfter(mutationClock.instant())) {
+                    throw new IllegalStateException("Urgent retry SELL fill time does not belong to the original lot");
+                }
             }
-            return;
+            if (!(owner == null ? db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId())
+                    : db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId(), owner))) {
+                throw new IllegalStateException("SELL execution has already been consumed or owner changed");
+            }
+            return owner == null ? null : new OwnedUrgentSellFill(intent.clientOrderId(), price, filledAt);
         }
         if (("partially_filled".equals(status) || "canceled".equals(status) || "expired".equals(status))
                 && Double.isFinite(filled) && filled > 0 && filled < intent.quantity()) {
@@ -324,6 +375,15 @@ public class ResilientBrokerClient {
             + " status=" + status + " filled=" + filled + "; awaiting broker terminal fill");
     }
 
+
+    private static boolean exactOwnedQuantity(com.fasterxml.jackson.databind.JsonNode value, double quantity) {
+        if (value == null || (!value.isNumber() && !value.isTextual())) return false;
+        try {
+            return new java.math.BigDecimal(value.asText()).compareTo(java.math.BigDecimal.valueOf(quantity)) == 0;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
 
     public ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry) {
         this(delegate, meterRegistry, java.time.Clock.systemUTC());

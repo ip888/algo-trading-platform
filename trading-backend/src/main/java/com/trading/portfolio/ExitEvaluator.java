@@ -208,13 +208,23 @@ final class ExitEvaluator {
     }
 
     private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
+        return prepareLiveExit(prefix, symbol, strategyStop, urgentQuantity, close, null);
+    }
+
+    private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close,
+            TradeDatabase.UrgentRetryOwner owner) {
         synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
-            return prepareLiveExitLocked(prefix, symbol, strategyStop, urgentQuantity, close);
+            return prepareLiveExitLocked(prefix, symbol, strategyStop, urgentQuantity, close, owner);
         }
     }
 
-    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
+    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close,
+            TradeDatabase.UrgentRetryOwner owner) {
         requireBeforeClose(close);
+        if (owner != null && (urgentQuantity == null || owner.quantity() != urgentQuantity
+                || !database.hasOpenUrgentRetryOwner(brokerName, symbol, owner))) {
+            throw new IllegalStateException("Original urgent retry lot changed");
+        }
         if (urgentQuantity != null) {
             database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "urgent full exit requested");
         }
@@ -225,7 +235,7 @@ final class ExitEvaluator {
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
         if (pending && orders.isEmpty()) {
-            if (!ProtectedExitAmendment.recoverTerminalNoFill(client, database, brokerName, symbol, urgentQuantity)) {
+            if (!ProtectedExitAmendment.recoverTerminalNoFill(client, database, brokerName, symbol, urgentQuantity, owner)) {
                 throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
             }
             orders = client.getOpenOrders(symbol);
@@ -248,7 +258,9 @@ final class ExitEvaluator {
             }
             if (urgentQuantity != null) {
                 requireBeforeClose(close);
-                var outcome = ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
+                var outcome = owner == null
+                        ? ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close)
+                        : ProtectedExitAmendment.requestOwnedUrgent(client, database, brokerName, symbol, quantity, orders, close, owner);
                 TradingWebSocketHandler.broadcastActivity(prefix + " " + symbol
                         + " urgent protected exit " + outcome + "; awaiting authoritative broker fill", "WARN");
                 return false;
@@ -739,6 +751,7 @@ final class ExitEvaluator {
                                     currentPrice);
                                 logger.warn("{} {} 🗓️ PRE-EARNINGS EXIT — {}",
                                     profilePrefix, symbol, exitDecision.reason());
+                                var retryOwner = captureUrgentRetryOwner(symbol, qty);
                                 try {
                                     cancelExistingOrders(profilePrefix, symbol);
                                     client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
@@ -764,7 +777,7 @@ final class ExitEvaluator {
                                     logger.error("{} Failed pre-earnings exit for {}",
                                         profilePrefix, symbol, e);
                                     queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty,
-                                            "pre-earnings", System.currentTimeMillis()));
+                                            "pre-earnings", System.currentTimeMillis(), null, retryOwner));
                                 }
                             }
                         } catch (Exception e) {
@@ -919,6 +932,7 @@ final class ExitEvaluator {
 
                         Double stopThreshold = exitDecision.type() == ExitStrategyManager.ExitType.STOP_LOSS
                             ? position.stopLoss() : null;
+                        var retryOwner = captureUrgentRetryOwner(symbol, qtyToExit);
                         try {
                             if (!prepareReplacementExit(profilePrefix, symbol, stopThreshold)) {
                                 continue;
@@ -996,7 +1010,7 @@ final class ExitEvaluator {
                         } catch (Exception e) {
                             logger.error("{} Failed to place enhanced exit order for {}",
                                 profilePrefix, symbol, e);
-                            queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis(), stopThreshold));
+                            queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qtyToExit, exitDecision.reason(), System.currentTimeMillis(), stopThreshold, retryOwner));
                             TradingWebSocketHandler.broadcastActivity(
                                 String.format("[%s] ⚠️ EXIT FAILED, QUEUED FOR RETRY: %s (%s)",
                                     profile.name(), symbol, exitDecision.reason()),
@@ -1037,6 +1051,7 @@ final class ExitEvaluator {
                                 String.format("[%s] 📉 REGIME EXIT: %s (%.2f%%) — regime is %s",
                                     profile.name(), symbol, pnlPct, currentRegime.name()),
                                 "WARN");
+                            var retryOwner = captureUrgentRetryOwner(symbol, qty);
                             try {
                                 cancelExistingOrders(profilePrefix, symbol);
                                 client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
@@ -1050,7 +1065,7 @@ final class ExitEvaluator {
                                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
                             } catch (Exception e) {
                                 logger.error("{} Failed regime exit for {}: {}", profilePrefix, symbol, e.getMessage());
-                                queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty, "regime-bearish", System.currentTimeMillis()));
+                                queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty, "regime-bearish", System.currentTimeMillis(), null, retryOwner));
                             }
                             continue;
                         }
@@ -1159,6 +1174,7 @@ final class ExitEvaluator {
                     logger.warn("{} ⚠️ MAX LOSS EXIT (untracked): {} down {}% (limit: -{}%)",
                         profilePrefix, symbol, String.format("%.2f", Math.abs(lossPercent)), String.format("%.1f", config.getMaxLossPercent()));
 
+                    var retryOwner = captureUrgentRetryOwner(symbol, qty);
                     try {
                         requireUrgentExitReady(profilePrefix, symbol, qty, verifiedClose);
                         // Preserve the critical protective circuit-breaker bypass, not the deadline bypass.
@@ -1189,7 +1205,7 @@ final class ExitEvaluator {
                         logger.error("{} Failed to place max loss exit order for {}",
                             profilePrefix, symbol, e);
                         queueUrgentExit(new RiskGate.UrgentExit(brokerName, symbol, qty,
-                            String.format("max loss (%.1f%%)", Math.abs(lossPercent)), System.currentTimeMillis()));
+                            String.format("max loss (%.1f%%)", Math.abs(lossPercent)), System.currentTimeMillis(), null, retryOwner));
                         TradingWebSocketHandler.broadcastActivity(
                             String.format("[%s] ⚠️ MAX LOSS EXIT FAILED, QUEUED FOR RETRY: %s",
                                 profile.name(), symbol),
@@ -1527,6 +1543,19 @@ final class ExitEvaluator {
         }
     }
 
+    /** Capture ownership only at a fresh strategy attempt, before any broker mutation. */
+    private TradeDatabase.UrgentRetryOwner captureUrgentRetryOwner(String symbol, double qty) {
+        if (!client.hasDurableSellSafety()) return null;
+        try {
+            return database.captureUrgentRetryOwner(brokerName, symbol, qty);
+        } catch (RuntimeException unavailable) {
+            // Still allow normal risk logic to attempt its original guarded
+            // operation; a later retry without ownership is visibility-only.
+            logger.warn("Cannot identify original urgent retry lot; no automatic retry permitted", unavailable);
+            return null;
+        }
+    }
+
     /**
      * Record the failure before publishing its retry to the in-process queue.
      * A restart between this write and the first drain must not lose the incident.
@@ -1541,7 +1570,14 @@ final class ExitEvaluator {
         } finally {
             // Retain the running process's retry even if durable persistence failed;
             // propagate the failure and fail closed on an unjournaled queue entry.
-            riskGate.urgentExitQueue().put(RiskGate.urgentKey(exit.broker(), exit.symbol()), exit);
+            String key = RiskGate.urgentKey(exit.broker(), exit.symbol());
+            if (client.hasDurableSellSafety()) {
+                // Do not rebind an unresolved queued operation to a newer lot or
+                // upgrade a legacy unowned queue from its symbol alone.
+                riskGate.urgentExitQueue().putIfAbsent(key, exit);
+            } else {
+                riskGate.urgentExitQueue().put(key, exit);
+            }
         }
     }
 
@@ -1645,15 +1681,23 @@ final class ExitEvaluator {
             logger.warn("{} 🔄 URGENT EXIT RETRY: {} qty={} reason='{}' ({}m since first fail)",
                 profilePrefix, symbol, String.format("%.4f", exit.quantity()), exit.reason(), minsWaiting);
 
-            try {
+            try (var scope = client.hasDurableSellSafety()
+                    ? java.util.Objects.requireNonNull(client.beginMutationScope(), "Missing urgent retry mutation scope") : null) {
                 if (client.hasDurableSellSafety()) {
                     database.rememberUrgentExit(brokerName, symbol, exit.firstFailedAt(), exit.reason());
                 }
                 // Check if position still exists — native stop may have already filled it.
-                // Always use the LIVE qty from broker, not the stale internal qty, to avoid
-                // "insufficient qty available" errors when position was partially filled externally.
+                // For durable retries compare the live quantity with the original
+                // full-lot token; changes require reconciliation, not resizing.
+                // Only legacy non-durable simulation retains live-qty resizing.
                 var positions = client.getPositions();
-                var livePos = positions.stream().filter(p -> p.symbol().equals(symbol)).findFirst();
+                if (positions == null) throw new IllegalStateException("Urgent position inventory unavailable");
+                var matching = positions.stream().filter(p -> client.hasDurableSellSafety()
+                        ? p.symbol().equalsIgnoreCase(symbol) : p.symbol().equals(symbol)).toList();
+                if (client.hasDurableSellSafety() && matching.size() > 1) {
+                    throw new IllegalStateException("Urgent retry position identity unknown");
+                }
+                var livePos = matching.stream().findFirst();
                 if (livePos.isEmpty()) {
                     if (client.hasDurableSellSafety()) {
                         var orders = client.getOpenOrders(symbol);
@@ -1662,7 +1706,7 @@ final class ExitEvaluator {
                         }
                         // Entry gate also requires resolved durable SELL evidence before clearing the incident.
                     }
-                    riskGate.urgentExitQueue().remove(key);
+                    riskGate.urgentExitQueue().remove(key, exit);
                     logger.info("{} Urgent exit cleared: {} position no longer on broker", profilePrefix, symbol);
                     continue;
                 }
@@ -1670,28 +1714,42 @@ final class ExitEvaluator {
                     throw new IllegalStateException("Urgent SELL blocked: broker position is not long");
                 }
                 double liveQty = livePos.get().quantity();
-                if (Math.abs(liveQty - exit.quantity()) > 0.001) {
-                    logger.warn("{} Urgent exit qty mismatch for {}: internal={} broker={} — using broker qty",
-                        profilePrefix, symbol, String.format("%.4f", exit.quantity()), String.format("%.4f", liveQty));
-                }
-
+                double exitPrice;
+                double exitPnl;
                 if (client.hasDurableSellSafety()) {
-                    if (!prepareLiveExit(profilePrefix, symbol, exit.strategyStop(), liveQty, verifiedClose)) continue;
-                    client.placeUrgentSellBefore(symbol, liveQty, verifiedClose);
+                    var owner = exit.owner();
+                    if (owner == null || owner.quantity() != exit.quantity() || owner.quantity() != liveQty) {
+                        throw new IllegalStateException("Urgent retry has no proven original full-lot ownership");
+                    }
+                    synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+                        if (riskGate.urgentExitQueue().get(key) != exit) continue;
+                        if (!prepareLiveExit(profilePrefix, symbol, exit.strategyStop(), owner.quantity(), verifiedClose, owner)) continue;
+                        var fill = client.placeOwnedUrgentSellBefore(symbol, owner.quantity(), verifiedClose, owner);
+                        exitPrice = fill.price();
+                        exitPnl = (exitPrice - livePos.get().avgEntryPrice()) * owner.quantity();
+                        if (!database.closeOwnedUrgentExit(brokerName, symbol, fill.clientOrderId(), owner,
+                                fill.filledAt(), exitPrice)) {
+                            throw new IllegalStateException("Urgent retry fill awaits exact lot reconciliation");
+                        }
+                    }
                 } else {
+                    if (Math.abs(liveQty - exit.quantity()) > 0.001) {
+                        logger.warn("{} Urgent exit qty mismatch for {}: internal={} broker={} — using broker qty",
+                            profilePrefix, symbol, String.format("%.4f", exit.quantity()), String.format("%.4f", liveQty));
+                    }
                     if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) continue;
                     client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
+                    exitPrice = filledExitPrice(symbol,Math.abs(livePos.get().marketValue()/liveQty));
+                    exitPnl = (exitPrice-livePos.get().avgEntryPrice())*liveQty;
+                    database.closeTrade(symbol,Instant.now(),exitPrice,exitPnl,brokerName,"urgent_exit");
                 }
-                double exitPrice=filledExitPrice(symbol,Math.abs(livePos.get().marketValue()/liveQty));
-                double exitPnl=(exitPrice-livePos.get().avgEntryPrice())*liveQty;
-                database.closeTrade(symbol,Instant.now(),exitPrice,exitPnl,brokerName,"urgent_exit");
                 updateDailyPnLFn.accept(profilePrefix,exitPnl);
                 applyPostExitCooldown(symbol,exitPrice,exitPnl,profilePrefix,"URGENT_EXIT");
                 portfolio.setPosition(symbol,Optional.empty());
                 clearPositionTracking(symbol);
                 // The entry gate clears the journal only after flat, clean orders and intent evidence.
 
-                riskGate.urgentExitQueue().remove(key);
+                riskGate.urgentExitQueue().remove(key, exit);
                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
 
                 TradingWebSocketHandler.broadcastActivity(

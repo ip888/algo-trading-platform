@@ -348,6 +348,98 @@ class ProtectedExitAmendmentTest {
         }
     }
 
+    private record ReplacedStop(ArrayNode orders, ObjectNode predecessor, ObjectNode current) {}
+
+    private ReplacedStop replacedStop(TradeDatabase db) {
+        var orders = setup(db);
+        var older = leg("sl", "stop").put("stop_price", "98")
+                .put("status", "replaced").put("replaced_by", "raised-stop");
+        var raised = leg("raised-stop", "stop").put("stop_price", "99").put("replaces", "sl");
+        orders.set(1, raised);
+        when(broker.getOrderById("sl")).thenReturn(older);
+        when(broker.getOrderById("raised-stop")).thenReturn(raised);
+        return new ReplacedStop(orders, older, raised);
+    }
+
+    @Test void provenRaisedStopRemainsExactOwnerAcrossTpAmendmentAndPartialFill() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = replacedStop(db);
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class)))
+                    .thenAnswer(call -> leg("replacement", "limit").put("replaces", "tp")
+                            .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100.00"));
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2, f.orders(),
+                            Instant.now().plusSeconds(60), new BigDecimal("100")));
+            var lot = db.openReconciliationLots("alpaca").getFirst();
+            var amendment = db.getExitAmendment(lot.id());
+            assertEquals("raised-stop", amendment.stopId());
+            var original = leg("tp", "limit").put("status", "replaced").put("replaced_by", "replacement");
+            var target = leg("replacement", "limit").put("replaces", "tp")
+                    .put("client_order_id", amendment.clientId()).put("limit_price", "100.00")
+                    .put("status", "partially_filled").put("filled_qty", "1").put("filled_avg_price", "100.00");
+            when(broker.getOrderById("tp")).thenReturn(original);
+            when(broker.getOrderById("replacement")).thenReturn(target);
+            when(broker.getOrderByClientOrderId(amendment.clientId())).thenReturn(target);
+            f.current().put("qty", "1");
+            var partial = FlatExitReconciliation.amendedPartialTakeProfit(broker, lot, 1, amendment).orElseThrow();
+            assertTrue(partial.stopConfirmed());
+            assertEquals(1d, partial.quantity());
+            assertTrue(db.checkpointAmendedPartialTakeProfit("alpaca", lot, amendment,
+                    partial.orderId(), partial.quantity(), partial.averagePrice()));
+            verify(broker, never()).cancelOrder(anyString());
+
+            // A later stop mutation is never followed silently; the durable
+            // stop identity remains frozen even when the broker reports a successor.
+            f.current().put("status", "replaced").put("replaced_by", "another-stop");
+            final var checkpointed = db.openReconciliationLots("alpaca").getFirst();
+            assertThrows(IllegalStateException.class,
+                    () -> ProtectedExitAmendment.verifyAmendment(broker, checkpointed, amendment));
+            assertEquals("raised-stop", db.getExitAmendment(lot.id()).stopId());
+        }
+    }
+
+    @Test void unprovenRaisedStopCannotAuthorizeTp() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = replacedStop(db);
+            Instant deadline = Instant.now().plusSeconds(60);
+            f.predecessor().put("filled_qty", "1");
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, f.orders(), deadline));
+            f.predecessor().put("filled_qty", "0").put("replaced_by", "other");
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, f.orders(), deadline));
+            f.predecessor().put("replaced_by", "raised-stop").put("replaces", "raised-stop");
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, f.orders(), deadline));
+            f.predecessor().remove("replaces");
+            // A valid-looking standalone stop with no path to the parent is not protection evidence.
+            f.current().remove("replaces");
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, f.orders(), deadline));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any(Instant.class));
+        }
+    }
+
+    @Test void nestedCurrentStopStillRequiresProvenBackwardLineage() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = replacedStop(db);
+            var parent = (ObjectNode) broker.getOrderById("parent");
+            ((ArrayNode) parent.path("legs")).set(1, f.current());
+            when(broker.getOrderById("sl")).thenReturn(null);
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, f.orders(), Instant.now().plusSeconds(60)));
+            when(broker.getOrderById("sl")).thenReturn(f.predecessor());
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class)))
+                    .thenAnswer(call -> leg("replacement", "limit").put("replaces", "tp")
+                            .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100.00"));
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED,
+                    ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, f.orders(),
+                            Instant.now().plusSeconds(60)));
+            assertEquals("raised-stop", db.getExitAmendment(db.openReconciliationLots("alpaca").getFirst().id()).stopId());
+        }
+    }
+
     private record RecoveryFixture(TradeDatabase.ReconciliationLot lot, ObjectNode old,
                                    ObjectNode stop, ObjectNode replacement) {}
 
@@ -426,6 +518,75 @@ class ProtectedExitAmendmentTest {
             assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
             f.old().put("status", "expired");
             assertTrue(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+        }
+    }
+
+    @Test void provenRejectedAttemptCanRetrySameWorkingPredecessorOnlyWithUrgentIncident() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, false);
+            f.old().remove("replaced_by");
+            f.old().put("status", "new").put("limit_price", "102");
+            f.stop().put("status", "new").put("stop_price", "99");
+            f.replacement().put("status", "rejected");
+            var orders = json.createArrayNode().add(f.old()).add(f.stop());
+            when(broker.getOpenOrders("SPY")).thenReturn(orders);
+            var previous = db.getExitAmendment(f.lot().id());
+            when(broker.getOrderByClientOrderId("attempt")).thenReturn(null);
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.request(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
+            assertEquals(previous, db.getExitAmendment(f.lot().id()));
+            when(broker.getOrderByClientOrderId("attempt")).thenReturn(f.replacement());
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_PENDING,
+                    ProtectedExitAmendment.requestProfitTarget(broker, db, "alpaca", "SPY", 2,
+                            orders, Instant.now().plusSeconds(60), new BigDecimal("100")));
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), eq(new BigDecimal("100.00")), any(Instant.class)))
+                    .thenAnswer(call -> {
+                        var pending = db.getExitAmendment(f.lot().id());
+                        assertNotEquals(previous.clientId(), pending.clientId());
+                        assertEquals(previous.takeProfitId(), pending.takeProfitId());
+                        assertEquals(previous.stopId(), pending.stopId());
+                        assertNull(pending.replacementId());
+                        assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "parallel", 2));
+                        return leg("second", "limit").put("replaces", "tp")
+                                .put("client_order_id", call.<String>getArgument(1)).put("limit_price", "100.00");
+                    });
+            assertEquals(ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED,
+                    ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(60)));
+            var current = db.getExitAmendment(f.lot().id());
+            assertEquals("second", current.replacementId());
+            assertEquals("tp", current.rootTakeProfitId());
+            assertEquals("sl", current.stopId());
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            verify(broker, times(1)).amendExitLimitBefore(anyString(), anyString(), any(), any(Instant.class));
+            verify(broker, never()).cancelOrder(anyString());
+        }
+    }
+
+    @Test void knownPreDispatchAbortRestoresExactlyRejectedClaim() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var f = terminalFixture(db, false);
+            f.old().remove("replaced_by");
+            f.old().put("status", "new").put("limit_price", "102");
+            f.stop().put("status", "new").put("stop_price", "99");
+            f.replacement().put("status", "rejected");
+            var orders = json.createArrayNode().add(f.old()).add(f.stop());
+            var previous = db.getExitAmendment(f.lot().id());
+            var delegate = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            Instant deadline = Instant.now().plusSeconds(60);
+            var gateway = new ResilientBrokerClient(delegate, new SimpleMeterRegistry(),
+                    Clock.fixed(deadline.plusMillis(1), ZoneOffset.UTC)) {};
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), any(), any(Instant.class))).thenAnswer(call -> {
+                assertNotEquals(previous.clientId(), db.getExitAmendment(f.lot().id()).clientId());
+                assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "parallel", 2));
+                return gateway.amendExitLimitBefore(call.getArgument(0), call.getArgument(1),
+                        call.getArgument(2), call.getArgument(3));
+            });
+            assertThrows(ResilientBrokerClient.MutationDeadlineElapsed.class,
+                    () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, deadline));
+            assertEquals(previous, db.getExitAmendment(f.lot().id()));
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "parallel", 2));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            verify(delegate, never()).amendExitLimit(anyString(), anyString(), any());
         }
     }
 

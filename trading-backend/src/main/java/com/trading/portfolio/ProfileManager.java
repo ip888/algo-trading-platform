@@ -509,17 +509,7 @@ public class ProfileManager implements Runnable {
         
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
-                buys = sells = attempts = 0;
-                reasons.clear();
-                cycleOutcome = "SCANNED";
-                evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
-                boolean completed = false;
-                try {
-                    runTradingCycle();
-                    completed = true;
-                } finally {
-                    recordCycle(completed);
-                }
+                runObservedCycleWithMutationScope(this::runTradingCycle);
                 // Send heartbeat to safety system
                 com.trading.bot.TradingBot.beat("Profile-" + profile.name());
                 Thread.sleep(sleepDuration);
@@ -541,6 +531,34 @@ public class ProfileManager implements Runnable {
         logger.info("[{}] Profile thread stopped", profile.name());
     }
     
+    @FunctionalInterface
+    interface ObservedCycle {
+        void run() throws Exception;
+    }
+
+    /**
+     * The profile thread owns a synchronous logical cycle, not just HTTP calls.
+     * Reconciliation, fill accounting, cooldowns, EOD commits and telemetry must
+     * complete before this scope drains. The nested entry/exit/transport scopes
+     * remain admitted on the same thread. No production freeze activation; these
+     * scopes do not prove quiescence of other services or background DB writers.
+     */
+    void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
+        try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
+            buys = sells = attempts = 0;
+            reasons.clear();
+            cycleOutcome = "SCANNED";
+            evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
+            boolean completed = false;
+            try {
+                cycle.run();
+                completed = true;
+            } finally {
+                recordCycle(completed);
+            }
+        }
+    }
+
     private void runTradingCycle() throws Exception {
         String profilePrefix = "[" + profile.name() + "]";
 
@@ -2842,3 +2860,4 @@ public class ProfileManager implements Runnable {
     }
 
 }
+

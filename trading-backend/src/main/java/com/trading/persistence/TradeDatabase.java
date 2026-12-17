@@ -1878,16 +1878,35 @@ public class TradeDatabase implements AutoCloseable {
         return changeExitAmendment(previous, next, lot, broker, symbol);
     }
 
-    /** Only the typed local pre-submission deadline failure may restore the preceding acknowledged claim. */
+    /**
+     * Advance a proven terminal rejected zero-fill amendment while its predecessor
+     * is still the exact working limit. The caller must prove broker identity,
+     * rejection and zero-fill; absence of a lookup is not proof. Ownership is
+     * never removed, and the separate urgent incident must still exist.
+     */
+    public boolean advanceRejectedExitAmendment(ExitAmendment previous, ExitAmendment next,
+                                                ReconciliationLot lot, String broker, String symbol) {
+        if (previous == null || next == null || previous.replacementId() != null
+                || next.replacementId() != null || !previous.takeProfitId().equals(next.takeProfitId())) return false;
+        return changeExitAmendment(previous, next, lot, broker, symbol, true);
+    }
+
+    /** Only the typed local pre-submission deadline failure may restore the preceding claim. */
     public boolean restoreKnownUnsubmittedAmendment(ExitAmendment failed, ExitAmendment previous,
                                                       ReconciliationLot lot, String broker, String symbol) {
-        if (failed == null || previous == null || failed.replacementId() != null || previous.replacementId() == null
-                || !previous.replacementId().equals(failed.takeProfitId())) return false;
+        if (failed == null || previous == null || failed.replacementId() != null) return false;
+        String expectedPredecessor = previous.replacementId() != null ? previous.replacementId() : previous.takeProfitId();
+        if (!expectedPredecessor.equals(failed.takeProfitId())) return false;
         return changeExitAmendment(failed, previous, lot, broker, symbol);
     }
 
     private boolean changeExitAmendment(ExitAmendment expected, ExitAmendment next, ReconciliationLot lot,
                                         String broker, String symbol) {
+        return changeExitAmendment(expected, next, lot, broker, symbol, false);
+    }
+
+    private boolean changeExitAmendment(ExitAmendment expected, ExitAmendment next, ReconciliationLot lot,
+                                        String broker, String symbol, boolean requireUrgentIncident) {
         if (lot == null || expected.lotId() != next.lotId() || expected.lotId() != lot.id()
                 || !symbol.equals(lot.symbol()) || lot.entryClientId() == null || lot.exitClientId() != null
                 || !expected.parentId().equals(next.parentId()) || !expected.stopId().equals(next.stopId())
@@ -1907,6 +1926,7 @@ public class TradeDatabase implements AutoCloseable {
                     AND coalesce(t.observed_take_profit_qty,0)=0)
                   AND (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')=1
                   AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? AND x.symbol=?)
+                  AND (?=0 OR EXISTS(SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=? AND u.symbol=?))
                 """)) {
             q.setString(1, next.takeProfitId()); q.setString(2, next.clientId());
             q.setString(3, next.replacementId()); q.setString(4, next.targetPrice());
@@ -1918,6 +1938,7 @@ public class TradeDatabase implements AutoCloseable {
             q.setString(14, broker); q.setString(15, symbol); q.setString(16, lot.entryClientId());
             q.setDouble(17, lot.quantity()); q.setString(18, broker); q.setString(19, symbol);
             q.setString(20, broker); q.setString(21, symbol);
+            q.setInt(22, requireUrgentIncident ? 1 : 0); q.setString(23, broker); q.setString(24, symbol);
             return q.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot advance exit amendment journal", e);
@@ -2651,7 +2672,10 @@ public class TradeDatabase implements AutoCloseable {
                 .log("[TRADE_CLOSE] Trade closed");
         } catch (SQLException e) {
             logger.error("closeTrade(reason) failed for {}", symbol, e);
-            closeTrade(symbol, exitTime, exitPrice, pnl, broker); // fallback
+            // StampedLock is not reentrant. Calling the other closeTrade
+            // overload here can deadlock and falsely stall reconciliation.
+            // Keep durable obligations for a later authoritative retry.
+            throw new IllegalStateException("Database write failed while closing trade", e);
         } finally {
             lock.unlockWrite(stamp);
         }

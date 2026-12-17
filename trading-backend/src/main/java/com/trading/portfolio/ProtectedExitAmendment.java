@@ -103,6 +103,7 @@ final class ProtectedExitAmendment {
         JsonNode target = null, stop = null;
         String parentId;
         String rootId;
+        boolean rejectedRetry = false;
         if (previous == null) {
             var parent = FlatExitReconciliation.filledBracketParent(client, lot, lot.entryClientId());
             require(parent != null, "Unknown parent bracket");
@@ -110,24 +111,48 @@ final class ProtectedExitAmendment {
             var legs = parent.path("legs");
             require(legs.isArray() && legs.size() == 2, "Expected exactly two original bracket legs");
             for (var leg : legs) {
-                require(working(leg, symbol, qty) && original(leg), "Expected an immutable zero-fill bracket leg");
-                if ("limit".equals(leg.path("type").textValue())) target = leg;
-                if ("stop".equals(leg.path("type").textValue())) stop = leg;
+                if ("limit".equals(leg.path("type").textValue())) {
+                    require(target == null && working(leg, symbol, qty) && original(leg),
+                            "Expected an immutable zero-fill bracket target");
+                    target = leg;
+                } else if (!"stop".equals(leg.path("type").textValue())) {
+                    throw new IllegalStateException("Unexpected parent bracket leg");
+                }
             }
-            require(target != null && stop != null, "Expected a limit and stop-market leg");
+            require(target != null, "Expected an original limit target");
             rootId = id(target);
+            var anchor = parentStop(parent, symbol);
+            var observed = workingOpenStop(orders, symbol, qty);
+            // An unmodified parent leg can be matched directly against the
+            // complete open book. Any replaced or differing identity requires
+            // a direct order lookup and proof back to the parent member.
+            if (id(anchor).equals(id(observed))
+                    && stopLink(anchor, "replaces").isBlank() && stopLink(anchor, "replaced_by").isBlank()
+                    && stopLink(observed, "replaces").isBlank() && stopLink(observed, "replaced_by").isBlank()) {
+                require(working(anchor, symbol, qty), "Original protective stop not working");
+                stop = anchor;
+            } else {
+                stop = client.getOrderById(id(observed));
+                require(exactLeg(stop, id(observed), symbol, "stop", qty),
+                        "Current protective stop unavailable");
+                verifyStopLineage(client, parentId, id(anchor), stop, symbol, qty, rootId);
+            }
         } else {
             // Ordinary profit targets are one-shot. Only an urgent exit may
-            // supersede a proven acknowledged, zero-fill, linked working limit.
+            // supersede a proven zero-fill, linked working limit. A terminal,
+            // exactly identified rejected attempt has not replaced its predecessor.
             if (minimumPrice != null) return ProfitTargetOutcome.AMENDMENT_PENDING;
             var verified = verifyAmendment(client, lot, previous);
-            require(verified.accepted() && verified.lineageSize() < MAX_REPLACEMENTS,
-                    "Prior exit amendment not proven or chain bound reached");
+            require(verified.lineageSize() < MAX_REPLACEMENTS
+                    && working(verified.target(), symbol, qty)
+                    && working(verified.stop(), symbol, qty),
+                    "Prior exit amendment not working or chain bound reached");
+            rejectedRetry = !verified.accepted();
             target = verified.target();
             stop = verified.stop();
             parentId = previous.parentId();
             rootId = previous.rootTakeProfitId();
-            if (previous.replacementId() == null) {
+            if (verified.accepted() && previous.replacementId() == null) {
                 // Recover lost acknowledgement only from the exact linked successor.
                 database.acknowledgeExitAmendment(lot.id(), previous.clientId(), id(target));
                 previous = database.getExitAmendment(lot.id());
@@ -176,7 +201,9 @@ final class ProtectedExitAmendment {
         require(Instant.now().isBefore(dispatchDeadline), "Exit quote expired before claim");
         require(previous == null
                 ? database.claimProtectedExitForLot(intent, lot, broker, minimumPrice != null)
-                : database.advanceExitAmendment(previous, intent, lot, broker, symbol),
+                : rejectedRetry
+                    ? database.advanceRejectedExitAmendment(previous, intent, lot, broker, symbol)
+                    : database.advanceExitAmendment(previous, intent, lot, broker, symbol),
                 "Another exit owns the lot or urgent exit has precedence");
         JsonNode replacement;
         try {
@@ -258,7 +285,8 @@ final class ProtectedExitAmendment {
      * Fetch and validate the durable root -> predecessor -> exact current attempt.
      * Every superseded limit must have zero fills; partial quantities are never
      * added across replaced orders. One active child is allowed, and the original
-     * stop must still belong to the original parent bracket.
+     * stop must still belong to the original parent bracket. Its exact current
+     * identity is frozen at claim; earlier zero-fill stop replacements are proved.
      */
     static VerifiedAmendment verifyAmendment(ResilientBrokerClient client,
                                              TradeDatabase.ReconciliationLot lot,
@@ -274,15 +302,17 @@ final class ProtectedExitAmendment {
         var parent = FlatExitReconciliation.filledBracketParent(client, lot, lot.entryClientId());
         require(parent != null && amendment.parentId().equals(id(parent)), "Unknown parent bracket");
         var stop = client.getOrderById(amendment.stopId());
-        require(exactLegIdentity(stop, amendment.stopId(), symbol, "stop") && original(stop)
-                && !id(parent).equals(id(stop)), "Original protective stop not reconciled");
+        require(exactLegIdentity(stop, amendment.stopId(), symbol, "stop"),
+                "Persisted protective stop not reconciled");
+        var stopLineage = verifyStopLineage(client, id(parent), id(parentStop(parent, symbol)), stop,
+                symbol, qty, amendment.rootTakeProfitId());
 
         var lineage = new HashSet<String>();
         String nodeId = amendment.rootTakeProfitId();
         String predecessor = null;
         JsonNode node;
         while (true) {
-            require(lineage.size() < MAX_REPLACEMENTS && !nodeId.equals(amendment.stopId())
+            require(lineage.size() < MAX_REPLACEMENTS && !stopLineage.contains(nodeId)
                     && !nodeId.equals(amendment.parentId()) && lineage.add(nodeId), "Invalid or cyclic replacement chain");
             node = client.getOrderById(nodeId);
             require(exactLeg(node, nodeId, symbol, "limit", qty)
@@ -301,7 +331,7 @@ final class ProtectedExitAmendment {
         JsonNode current;
         if (accepted) {
             String successor = node.path("replaced_by").textValue();
-            require(successor != null && !successor.equals(amendment.parentId()) && !successor.equals(amendment.stopId())
+            require(successor != null && !successor.equals(amendment.parentId()) && !stopLineage.contains(successor)
                     && lineage.add(successor) && value(node, "filled_qty").signum() == 0
                     && (amendment.replacementId() == null || amendment.replacementId().equals(successor)),
                     "Current amendment predecessor is not zero-fill");
@@ -324,7 +354,7 @@ final class ProtectedExitAmendment {
             var rejection = client.getOrderByClientOrderId(amendment.clientId());
             String rejectionId = id(rejection);
             require(!lineage.contains(rejectionId) && !rejectionId.equals(amendment.parentId())
-                    && !rejectionId.equals(amendment.stopId())
+                    && !stopLineage.contains(rejectionId)
                     && amendment.clientId().equals(rejection.path("client_order_id").textValue()),
                     "Unknown rejected amendment");
             rejection = client.getOrderById(rejectionId);
@@ -337,14 +367,12 @@ final class ProtectedExitAmendment {
         }
         var legs = parent.path("legs");
         require(legs.isArray() && legs.size() == 2, "Parent bracket legs unavailable");
-        boolean linkedLimit = false, linkedStop = false;
+        boolean linkedLimit = false;
         for (var leg : legs) {
             if ("limit".equals(leg.path("type").textValue()) && symbol.equals(leg.path("symbol").textValue())
                     && "sell".equals(leg.path("side").textValue()) && lineage.contains(id(leg))) linkedLimit = true;
-            if ("stop".equals(leg.path("type").textValue()) && symbol.equals(leg.path("symbol").textValue())
-                    && "sell".equals(leg.path("side").textValue()) && amendment.stopId().equals(id(leg))) linkedStop = true;
         }
-        require(linkedLimit && linkedStop, "Parent bracket linkage changed");
+        require(linkedLimit, "Parent bracket linkage changed");
         return new VerifiedAmendment(current, stop, accepted, lineage.size());
     }
 
@@ -358,9 +386,88 @@ final class ProtectedExitAmendment {
                     && order.path("replaces").asText("").equals(target.path("replaces").asText(""))
                     && order.path("replaced_by").asText("").isBlank()) foundTarget = true;
             if (id(stop).equals(id(order)) && "stop".equals(order.path("type").textValue())
-                    && value(order, "stop_price").compareTo(value(stop, "stop_price")) == 0 && original(order)) foundStop = true;
+                    && value(order, "stop_price").compareTo(value(stop, "stop_price")) == 0
+                    && stopLink(order, "replaces").equals(stopLink(stop, "replaces"))
+                    && stopLink(order, "replaced_by").isBlank()) foundStop = true;
         }
         return foundTarget && foundStop;
+    }
+
+    private static JsonNode parentStop(JsonNode parent, String symbol) {
+        var legs = parent.path("legs");
+        require(legs.isArray() && legs.size() == 2, "Parent bracket legs unavailable");
+        JsonNode found = null;
+        for (var leg : legs) {
+            if ("stop".equals(leg.path("type").textValue())) {
+                require(found == null && exactLegIdentity(leg, id(leg), symbol, "stop"),
+                        "Duplicate or unrelated parent stop");
+                found = leg;
+            }
+        }
+        require(found != null, "Parent protective stop missing");
+        return found;
+    }
+
+    private static JsonNode workingOpenStop(JsonNode orders, String symbol, double qty) {
+        require(orders != null && orders.isArray() && orders.size() == 2,
+                "Incomplete open-order inventory");
+        JsonNode found = null;
+        for (var order : orders) {
+            if ("stop".equals(order.path("type").textValue())) {
+                require(found == null && working(order, symbol, qty), "Working stop not unique");
+                found = order;
+            }
+        }
+        require(found != null, "Working stop unavailable");
+        return found;
+    }
+
+    /**
+     * The nested BUY bracket names a member of the stop chain, and the exact
+     * broker stop used by the journal must belong to that chain. Walk backward
+     * only from the current ID, never auto-follow a successor after journaling.
+     * Every superseded stop accounted for exactly zero fills. A current stop
+     * may be partial/terminal for reconciliation; its final qty/fills are
+     * checked by the caller's exact execution logic.
+     */
+    private static java.util.Set<String> verifyStopLineage(ResilientBrokerClient client, String parentId, String anchorId,
+                                          JsonNode current, String symbol, double qty, String limitRootId) {
+        var seen = new HashSet<String>();
+        var node = current;
+        require(stopLink(node, "replaced_by").isBlank()
+                        && !"replaced".equals(node.path("status").textValue()),
+                "Persisted protective stop has a successor");
+        while (true) {
+            var nodeId = id(node);
+            require(seen.size() < MAX_REPLACEMENTS && seen.add(nodeId)
+                            && !nodeId.equals(parentId) && !nodeId.equals(limitRootId)
+                            && exactLegIdentity(node, nodeId, symbol, "stop"),
+                    "Invalid or cyclic stop replacement chain");
+            String predecessorId = stopLink(node, "replaces");
+            if (predecessorId.isBlank()) break;
+            require(!seen.contains(predecessorId) && seen.size() < MAX_REPLACEMENTS
+                            && !predecessorId.equals(parentId) && !predecessorId.equals(limitRootId),
+                    "Invalid stop predecessor");
+            var prior = client.getOrderById(predecessorId);
+            require(exactLeg(prior, predecessorId, symbol, "stop", qty)
+                            && "replaced".equals(prior.path("status").textValue())
+                            && value(prior, "filled_qty").signum() == 0
+                            && nodeId.equals(stopLink(prior, "replaced_by")),
+                    "Stop predecessor not proven exact zero-fill replacement");
+            node = prior;
+        }
+        require(seen.contains(anchorId), "Current stop not linked to parent bracket");
+        return seen;
+    }
+
+    private static String stopLink(JsonNode order, String field) {
+        require(order != null, "Stop order unavailable");
+        var value = order.get(field);
+        if (value == null || value.isNull()) return "";
+        require(value.isTextual(), "Invalid stop lineage link");
+        String link = value.textValue();
+        require(link.isBlank() || link.matches("[A-Za-z0-9-]{1,64}"), "Invalid stop lineage id");
+        return link;
     }
 
     private static boolean original(JsonNode order) {

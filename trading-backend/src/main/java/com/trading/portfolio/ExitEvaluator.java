@@ -232,9 +232,12 @@ final class ExitEvaluator {
             if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
         }
         var positions = client.getPositions();
-        double quantity = positions == null ? Double.NaN : positions.stream()
-                .filter(p -> symbol.equalsIgnoreCase(p.symbol()) && p.isConfirmedLong())
-                .mapToDouble(p -> p.quantity()).findFirst().orElse(Double.NaN);
+        if (positions == null) throw new IllegalStateException("Broker position inventory unavailable");
+        var matching = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol())).toList();
+        // Duplicate/contradictory rows are unknown, never permission to select the
+        // first long and mutate its orders. Exactly one authoritative long is required.
+        double quantity = matching.size() == 1 && matching.getFirst().isConfirmedLong()
+                ? matching.getFirst().quantity() : Double.NaN;
         if (!Double.isFinite(quantity) || quantity <= 0 || (urgentQuantity != null && quantity != urgentQuantity)) {
             throw new IllegalStateException("Broker long quantity unavailable or changed");
         }
@@ -1849,14 +1852,14 @@ final class ExitEvaluator {
                     else client.placeOrder(symbol, qty, "sell", "market", "day", null);
                     currentPrice = filledExitPrice(symbol, currentPrice);
                     pnl = (currentPrice-entryPrice)*qty;
+                    // Use the same verified execution price for accounting and reporting.
+                    // Persist first: a second network lookup or a failed SQLite write must
+                    // not clear local state or publish a successful close before reconciliation.
+                    database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "eod_cleanup");
                     TradingWebSocketHandler.broadcastOrderUpdate(
                         profile.name(), symbol, qty, "sell", "market", "filled", currentPrice);
                     portfolio.setPosition(symbol, Optional.empty());
                     clearPositionTracking(symbol);
-                    // Close DB record immediately so hasOpenTrade() returns false on the next
-                    // cycle. Without this, orphan cleanup runs 1-2 cycles later, leaving a window
-                    // where isGoodEntryTime() is true + hasOpenTrade() is false → re-entry.
-                    database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "eod_cleanup");
 
                     TradingWebSocketHandler.broadcastActivity(
                         String.format("[%s] EOD EXIT: %s - Closed %.3f shares | P&L: $%.2f (%.2f%%)",

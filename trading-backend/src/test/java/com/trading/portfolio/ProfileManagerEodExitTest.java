@@ -364,6 +364,67 @@ class ProfileManagerEodExitTest {
     }
 
     @Test
+    void regularEodDurableFillPriceIsReadOnceAndPersistedBeforeCompletion() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(aaplPosition()), List.of(aaplPosition()), List.of());
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(emptyOrders());
+        when(mockClient.getOpenOrders(isNull())).thenReturn(emptyOrders());
+        when(mockClient.getConfirmedSellFillPrice("AAPL")).thenReturn(301.0)
+                .thenThrow(new IllegalStateException("second lookup unavailable"));
+        when(mockDatabase.unresolvedUrgentExits("alpaca")).thenReturn(List.of());
+
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", LocalDate.now(), java.time.Instant.now().plusSeconds(120));
+
+        assertEquals("EOD_COMPLETE", outcome);
+        verify(mockClient).getConfirmedSellFillPrice("AAPL");
+        verify(mockDatabase).closeTrade(eq("AAPL"), any(), eq(301.0), eq(2.0),
+                eq("alpaca"), eq("eod_cleanup"));
+    }
+
+    @Test
+    void regularEodAccountingFailureRetainsLocalPositionForReconciliation() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(aaplPosition()), List.of(aaplPosition()), List.of());
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(emptyOrders());
+        when(mockClient.getOpenOrders(isNull())).thenReturn(emptyOrders());
+        when(mockClient.getConfirmedSellFillPrice("AAPL")).thenReturn(301.0);
+        when(mockDatabase.unresolvedUrgentExits("alpaca")).thenReturn(List.of());
+        when(mockDatabase.hasUnresolvedBrokerIntents("alpaca")).thenReturn(true);
+        doThrow(new IllegalStateException("SQLite write unavailable")).when(mockDatabase)
+                .closeTrade(eq("AAPL"), any(), anyDouble(), anyDouble(), eq("alpaca"), eq("eod_cleanup"));
+        var tracked = new com.trading.risk.TradePosition("AAPL", 300.0, 2.0, 290.0, 310.0,
+                java.time.Instant.now().minusSeconds(100), 300.0, 0);
+        portfolio.setPosition("AAPL", Optional.of(tracked));
+
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", LocalDate.now(), java.time.Instant.now().plusSeconds(120));
+
+        assertEquals("EOD_UNRESOLVED", outcome);
+        assertEquals(Optional.of(tracked), portfolio.getPosition("AAPL"));
+        verify(mockClient).getConfirmedSellFillPrice("AAPL");
+    }
+
+    @Test
+    void regularEodRejectsAmbiguousDuplicateMatchingPositions() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(aaplPosition(), aaplPosition()));
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(emptyOrders());
+
+        var outcome = invokeOnExitEvaluator("checkAndExecuteEodExit",
+                new Class[]{String.class, LocalDate.class, java.time.Instant.class},
+                "[MAIN]", LocalDate.now(), java.time.Instant.now().plusSeconds(120));
+
+        assertEquals("EOD_UNRESOLVED", outcome);
+        verify(mockClient, never()).placeEodSellBefore(anyString(), anyDouble(), any());
+        verify(mockClient, never()).getConfirmedSellFillPrice(anyString());
+        verify(mockDatabase, never()).closeTrade(anyString(), any(), anyDouble(), anyDouble(),
+                anyString(), anyString());
+    }
+
+    @Test
     void regularEodBrokerFlatButUnresolvedJournalIsNotCompletion() throws Exception {
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
         when(mockClient.getPositions()).thenReturn(List.of());

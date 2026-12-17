@@ -22,6 +22,19 @@ try:
         ).fetchone()[0] == 1
     except sqlite3.Error:
         result["db_broker_intents_clear"] = None
+    # Separate flag: unresolved exits are never eligible for historical intent
+    # archive handling. Missing schema/evidence is UNKNOWN, not clear.
+    try:
+        result["db_exit_obligations_clear"] = connection.execute(
+            """SELECT NOT EXISTS (SELECT 1 FROM urgent_exit_incidents)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM protected_exit_amendments a
+                          LEFT JOIN trades t ON t.id = a.lot_id
+                          WHERE t.id IS NULL OR t.status IS NULL OR t.status <> 'CLOSED'
+                      )"""
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_exit_obligations_clear"] = None
     connection.close()
 except Exception:
     result["db_readonly_opened"] = False

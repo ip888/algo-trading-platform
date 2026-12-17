@@ -3,15 +3,19 @@ package com.trading.portfolio;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.trading.api.BrokerClient;
 import com.trading.api.ResilientBrokerClient;
 import com.trading.api.model.Position;
 import com.trading.persistence.TradeDatabase;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -193,6 +197,92 @@ class ProtectedExitAmendmentTest {
         }
     }
 
+    @Test void localDeadlineAfterDurableClaimRemovesOnlyUnsubmittedAmendment() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString());
+             var registry = new SimpleMeterRegistry()) {
+            var orders = setup(db);
+            db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "deadline");
+            var delegate = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            Instant deadline = Instant.now().plusSeconds(60);
+            // Deterministic deadline lapse at the real mutation gateway; no sleeping
+            // or direct broker call. The request's earlier time check still passes.
+            var gateway = new ResilientBrokerClient(delegate, registry,
+                    Clock.fixed(deadline.plusMillis(1), ZoneOffset.UTC)) {};
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), any(), eq(deadline))).thenAnswer(call -> {
+                assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+                return gateway.amendExitLimitBefore(call.getArgument(0), call.getArgument(1),
+                        call.getArgument(2), deadline);
+            });
+            assertThrows(ResilientBrokerClient.MutationDeadlineElapsed.class,
+                    () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, deadline));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            verify(delegate, never()).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void ambiguousTransportTimeoutAfterClaimDoesNotReleaseAmendment() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString());
+             var registry = new SimpleMeterRegistry()) {
+            var orders = setup(db);
+            db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "deadline");
+            var delegate = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            Instant deadline = Instant.now().plusSeconds(60);
+            var gateway = new ResilientBrokerClient(delegate, registry,
+                    Clock.fixed(deadline.minusSeconds(1), ZoneOffset.UTC)) {};
+            when(delegate.amendExitLimit(anyString(), anyString(), any()))
+                    .thenThrow(new IllegalStateException("transport timeout"));
+            when(broker.amendExitLimitBefore(eq("tp"), anyString(), any(), eq(deadline))).thenAnswer(call ->
+                    gateway.amendExitLimitBefore(call.getArgument(0), call.getArgument(1),
+                            call.getArgument(2), deadline));
+            var error = assertThrows(IllegalStateException.class,
+                    () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, deadline));
+            assertFalse(error instanceof ResilientBrokerClient.MutationDeadlineElapsed);
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
+            assertFalse(db.claimBrokerExitIntent("alpaca", "SPY", "duplicate", 2));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            verify(delegate, times(1)).amendExitLimit(anyString(), anyString(), any());
+        }
+    }
+
+    @Test void localUnsubmittedSellReleaseRequiresExactIdSubmittingAndNoFill() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            setup(db);
+            db.rememberUrgentExit("alpaca", "SPY", System.currentTimeMillis(), "deadline");
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "first", 2));
+            assertFalse(db.releaseLocallyUnsubmittedBrokerExitIntent("alpaca", "SPY", "other"));
+            assertTrue(db.releaseLocallyUnsubmittedBrokerExitIntent("alpaca", "SPY", "first"));
+            assertFalse(db.releaseLocallyUnsubmittedBrokerExitIntent("alpaca", "SPY", "first"));
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "second", 2));
+            db.checkpointPartialSell("alpaca", "SPY", "second", 1, 100);
+            assertFalse(db.releaseLocallyUnsubmittedBrokerExitIntent("alpaca", "SPY", "second"));
+            assertTrue(db.consumeBrokerExitFill("alpaca", "SPY", "second"));
+            assertFalse(db.releaseLocallyUnsubmittedBrokerExitIntent("alpaca", "SPY", "second"));
+            assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+        }
+    }
+
+    @Test void latestScanDetailUsesSessionBoundsPrimaryProfileAndNewestTie() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            Instant from = Instant.parse("2026-12-16T14:30:00Z");
+            Instant same = from.plusSeconds(60);
+            Instant until = from.plusSeconds(120);
+            for (var entry : List.of(
+                    new TradeDatabase.ScanDetail(from.minusSeconds(1), 0, 0, 0, "TOO_OLD", "{}"),
+                    new TradeDatabase.ScanDetail(from, 0, 0, 0, "FIRST", "{}"),
+                    new TradeDatabase.ScanDetail(same, 0, 0, 0, "TIE_OLD", "{}"),
+                    new TradeDatabase.ScanDetail(same, 0, 0, 0, "TIE_NEW", "{}"),
+                    new TradeDatabase.ScanDetail(until, 0, 0, 0, "TOO_NEW", "{}"))) {
+                db.recordEvaluationCycle("Alpaca", "ALPACA", entry.end(), true, 0, 0, 0, 0, 0, entry);
+            }
+            var other = new TradeDatabase.ScanDetail(until.minusSeconds(1), 0, 0, 0, "OTHER", "{}");
+            db.recordEvaluationCycle("alpaca", "experimental", other.end(), true, 0, 0, 0, 0, 0, other);
+            db.recordEvaluationCycle("other", "other", other.end(), true, 0, 0, 0, 0, 0, other);
+            assertEquals("TIE_NEW", db.latestScanDetail("alpaca", from, until).orElseThrow().outcome());
+            assertTrue(db.latestScanDetail("alpaca", until.plusSeconds(1), until.plusSeconds(2)).isEmpty());
+        }
+    }
+
     @Test void eodRequiresAcknowledgedEntryToBeLinkedToClosedLot() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             assertFalse(db.hasUnresolvedBrokerIntents("alpaca"));
@@ -210,4 +300,5 @@ class ProtectedExitAmendmentTest {
         }
     }
 }
+
 

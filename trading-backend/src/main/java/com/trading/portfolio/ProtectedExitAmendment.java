@@ -65,13 +65,28 @@ final class ProtectedExitAmendment {
         var limit = targetPrice(quote.path("quote"), value(stop,"stop_price"), value(target,"limit_price"), Instant.now());
         String clientId = "atp_am_" + UUID.randomUUID().toString().replace("-", "");
         String tpId = id(target);
-        var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null);
+        var intent = new TradeDatabase.ExitAmendment(lot.id(), parentId, tpId, id(stop), clientId, null,
+                limit.toPlainString());
         require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed before claim");
-        require(database.claimExitAmendment(intent, broker, symbol, lot.entryClientId(), limit.toPlainString()),
+        require(database.claimExitAmendment(intent, broker, symbol, lot.entryClientId(), intent.targetPrice()),
                 "Another exit owns the lot");
-        require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed after claim");
-        var replacement = notAfter == null ? client.amendExitLimit(tpId, clientId, limit)
-                : client.amendExitLimitBefore(tpId, clientId, limit, notAfter);
+        JsonNode replacement;
+        try {
+            replacement = notAfter == null ? client.amendExitLimit(tpId, clientId, limit)
+                    : client.amendExitLimitBefore(tpId, clientId, limit, notAfter);
+        } catch (ResilientBrokerClient.MutationDeadlineElapsed notSubmitted) {
+            // Only the adapter's typed pre-delegate deadline exception proves no
+            // PATCH left this process. A timeout or any other error is ambiguous.
+            // Do not delete any changed row or remove the urgent-exit incident.
+            try {
+                if (!database.releaseKnownUnsubmittedAmendment(intent, lot, broker, symbol)) {
+                    notSubmitted.addSuppressed(new IllegalStateException("Unsubmitted amendment ownership changed"));
+                }
+            } catch (RuntimeException cleanupFailure) {
+                notSubmitted.addSuppressed(cleanupFailure);
+            }
+            throw notSubmitted;
+        }
         String replacementId = id(replacement);
         require(!replacementId.equals(tpId) && tpId.equals(replacement.path("replaces").textValue())
                 && clientId.equals(replacement.path("client_order_id").textValue())
@@ -243,4 +258,5 @@ final class ProtectedExitAmendment {
         if (!condition) throw new IllegalStateException(reason);
     }
 }
+
 

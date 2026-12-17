@@ -73,7 +73,7 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_exposure_or_unavailable_broker_blocks_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear"), True)
         for field in ("account_flat", "alpaca_live_read_access", "orders_response_complete"):
             with self.subTest(field=field), patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={**healthy, field: False}) as execute, \
@@ -122,11 +122,64 @@ class ReleaseGatesTest(unittest.TestCase):
                 self.assertIs(result["db_broker_intents_clear"], expected)
                 self.assertIs(result["db_integrity_ok"], True)
 
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
+    def test_exit_obligation_gate_blocks_maintenance_and_archive_even_if_flat(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for broker_intents_clear in (True, False):
+            for exit_state in (False, None, 1, "true", "missing"):
+                result = {**healthy, "alpaca_market_open": False,
+                          "db_broker_intents_clear": broker_intents_clear}
+                if exit_state != "missing":
+                    result["db_exit_obligations_clear"] = exit_state
+                with self.subTest(broker_intents_clear=broker_intents_clear, exit_state=exit_state), \
+                        patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                        patch.object(release, "execute", return_value=result) as execute, \
+                        patch.object(release, "maintenance_source") as maintenance, \
+                        patch.object(release, "check_archive") as archive:
+                    with self.assertRaisesRegex(RuntimeError, "reconciled urgent exits and protected amendments"):
+                        release.prepare()
+                    execute.assert_called_once()
+                    maintenance.assert_not_called()
+                    archive.assert_not_called()
+
+    def test_readonly_probe_exit_obligations_fail_closed(self):
+        script = Path(release.__file__).with_name("production_readonly.py")
+        for case, expected in (("empty", True), ("closed", True), ("urgent", False),
+                               ("open", False), ("orphan", False), ("null", False),
+                               ("cancelled", False), ("missing-urgent", None),
+                               ("missing-amendments", None), ("missing-status", None)):
+            with self.subTest(case=case):
+                db = sqlite3.connect(":memory:")
+                db.execute("CREATE TABLE trades (id INTEGER" + ("" if case == "missing-status" else ", status TEXT") + ")")
+                db.execute("CREATE TABLE broker_entry_intents (id INTEGER)")
+                db.execute("CREATE TABLE broker_exit_intents (id INTEGER)")
+                if case != "missing-urgent":
+                    db.execute("CREATE TABLE urgent_exit_incidents (id INTEGER)")
+                if case != "missing-amendments":
+                    db.execute("CREATE TABLE protected_exit_amendments (lot_id INTEGER)")
+                if case == "urgent":
+                    db.execute("INSERT INTO urgent_exit_incidents VALUES (1)")
+                if case in ("closed", "open", "null", "cancelled"):
+                    db.execute("INSERT INTO trades VALUES (?, ?)", (1, None if case == "null" else case.upper()))
+                if case in ("closed", "open", "orphan", "null", "cancelled"):
+                    db.execute("INSERT INTO protected_exit_amendments VALUES (1)")
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertIs(result["db_exit_obligations_clear"], expected)
+                self.assertIs(result["db_broker_intents_clear"], True)
+
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
     def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear"), True)
         for market_open in (True, None, "false", 0):
             with self.subTest(market_open=market_open), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
@@ -141,13 +194,15 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_unsafe_state_after_drain_blocks_backup(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear"), True)
         healthy["alpaca_market_open"] = False
         drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
         for after_drain, error in (
                 ({"account_flat": False}, "Release health gate failed"),
                 ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
                 ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals"),
+                ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
+                ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
                 ({"alpaca_market_open": True}, "regular stock session is closed"),
                 ({"alpaca_market_open": None}, "regular stock session is closed")):
             with self.subTest(after_drain=after_drain), \
@@ -195,7 +250,7 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
-                                 "db_broker_intents_clear", "entries_paused", "maintenance_owner_verified"), True)
+                                 "db_broker_intents_clear", "db_exit_obligations_clear", "entries_paused", "maintenance_owner_verified"), True)
         healthy["alpaca_market_open"] = False
         state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume",
                  "deployment_id": "a" * 40 + "-" + "b" * 16}
@@ -211,6 +266,8 @@ class ReleaseGatesTest(unittest.TestCase):
                     ({"alpaca_market_open": None}, "regular stock session is closed"),
                     ({"account_flat": False}, "Release health gate failed"),
                     ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                    ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
+                    ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
                     ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
                     ({"entries_paused": False}, "entry pause immediately before deploy")):
                 with self.subTest(override=override):
@@ -236,7 +293,15 @@ class ReleaseGatesTest(unittest.TestCase):
             with self.subTest(journal_state=journal_state):
                 self.check_verify_cycle_gate(intent_failure={"db_broker_intents_clear": journal_state})
 
-    def check_verify_cycle_gate(self, intent_failure=None):
+    def test_unresolved_exit_obligations_during_verify_keep_maintenance_active(self):
+        for journal_state in (False, None):
+            with self.subTest(journal_state=journal_state):
+                self.check_verify_cycle_gate(
+                    intent_failure={"db_exit_obligations_clear": journal_state},
+                    error="reconciled urgent exits and protected amendments")
+
+    def check_verify_cycle_gate(self, intent_failure=None,
+                                error="verified empty SQLite broker intent journals"):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -246,7 +311,7 @@ class ReleaseGatesTest(unittest.TestCase):
                  "deployment_id": sha + "-" + "0" * 16}
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear",
                                  "admin_token_configured", "maintenance_active"), True)
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
@@ -279,7 +344,7 @@ class ReleaseGatesTest(unittest.TestCase):
                 release.verify()
                 unlock.assert_called_once_with("complete", state["deployment_id"])
             else:
-                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                with self.assertRaisesRegex(RuntimeError, error):
                     release.verify()
                 self.assertEqual(12, len(sampled))
                 unlock.assert_not_called()

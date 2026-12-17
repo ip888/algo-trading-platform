@@ -1857,6 +1857,23 @@ public class TradeDatabase implements AutoCloseable {
      */
     public boolean releaseTerminalNoFillAmendment(ExitAmendment amendment, ReconciliationLot lot,
                                                   String broker, String symbol) {
+        return compareAndReleaseExitAmendment(amendment, lot, broker, symbol);
+    }
+
+    /**
+     * Only the originating process may use this path, immediately after its
+     * adapter proves a pre-delegate deadline abort. A timeout, absent order
+     * lookup or lost acknowledgement is NOT such proof. Match the unacknowledged
+     * claim exactly and keep the urgent-exit incident intact.
+     */
+    public boolean releaseKnownUnsubmittedAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                     String broker, String symbol) {
+        if (amendment == null || amendment.replacementId() != null) return false;
+        return compareAndReleaseExitAmendment(amendment, lot, broker, symbol);
+    }
+
+    private boolean compareAndReleaseExitAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                    String broker, String symbol) {
         if (amendment == null || lot == null || amendment.lotId() != lot.id()
                 || !symbol.equals(lot.symbol()) || lot.entryClientId() == null
                 || lot.exitClientId() != null || lot.alreadySold() != 0
@@ -2152,6 +2169,28 @@ public class TradeDatabase implements AutoCloseable {
         releaseBrokerExitIntent(broker, symbol, id, true);
     }
 
+    /**
+     * The caller must own this exact newly claimed intent and have definitive
+     * local proof the deadline prevented submission before the delegate call.
+     * No release on unknown broker/transport outcomes.
+     */
+    public boolean releaseLocallyUnsubmittedBrokerExitIntent(String broker, String symbol, String clientId) {
+        long stamp = lock.writeLock();
+        try (var ps = connection.prepareStatement("""
+            DELETE FROM broker_exit_intents WHERE broker=? AND symbol=? AND client_order_id=?
+              AND state='SUBMITTING' AND observed_fill_qty=0 AND observed_fill_avg_price IS NULL
+            """)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            ps.setString(3, clientId);
+            return ps.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot release locally unsubmitted SELL intent", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     private void releaseBrokerExitIntent(String broker, String symbol, String id, boolean requireUnfilled) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
@@ -2186,6 +2225,30 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.readLock();
         try {
             return new SessionSnapshot(readBucketsLocked(from, until), readScanDetailsLocked(broker, from, until));
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    /** Bounded read of the newest primary-profile detail in the requested session. */
+    public java.util.Optional<ScanDetail> latestScanDetail(String broker, Instant from, Instant until) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("""
+                SELECT ended_ms,buys,sells,attempts,outcome,reasons FROM scan_details
+                WHERE ended_ms>=? AND ended_ms<? AND lower(broker)=lower(?) AND lower(profile)=lower(?)
+                ORDER BY ended_ms DESC,rowid DESC LIMIT 1
+                """)) {
+            q.setLong(1, from.toEpochMilli());
+            q.setLong(2, until.toEpochMilli());
+            q.setString(3, broker);
+            q.setString(4, broker);
+            try (var r = q.executeQuery()) {
+                if (!r.next()) return java.util.Optional.empty();
+                return java.util.Optional.of(new ScanDetail(Instant.ofEpochMilli(r.getLong(1)),
+                        r.getInt(2), r.getInt(3), r.getInt(4), r.getString(5), r.getString(6)));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read latest scan detail", e);
         } finally {
             lock.unlockRead(stamp);
         }
@@ -2789,4 +2852,5 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 }
+
 

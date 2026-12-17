@@ -1326,6 +1326,22 @@ final class ExitEvaluator {
                     logger.info("{} Attempting to place SELL order for {} qty={}", profilePrefix, symbol, qty);
 
                     try {
+                        // A native bracket is already the broker-side exit. Do not invoke
+                        // cancellation/replacement SELL against held shares. Diagnose target
+                        // mismatch explicitly; a TP acknowledgement is never a confirmed fill.
+                        if (client.hasDurableSellSafety()) {
+                            var orders = client.getOpenOrders(symbol);
+                            if (orders == null || !orders.isArray()) {
+                                throw new IllegalStateException("Unknown TP order inventory");
+                            }
+                            if (!orders.isEmpty()) {
+                                var floor = java.math.BigDecimal.valueOf(entryPrice).multiply(
+                                        java.math.BigDecimal.ONE.add(java.math.BigDecimal.valueOf(takeProfitPercent).movePointLeft(2)));
+                                var state = ProtectedExitAmendment.observeProfitTarget(orders, symbol, qty, floor);
+                                logger.info("{} {} TP broker order state: {}", profilePrefix, symbol, state);
+                                continue;
+                            }
+                        }
                         // CRITICAL: Cancel any existing orders for this symbol first
                         // to free up held shares
                         logger.info("{} Canceling any existing orders for {} to free up shares", profilePrefix, symbol);

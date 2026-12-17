@@ -66,6 +66,35 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertTrue(invokeReconcile());
     }
 
+    @Test void heldAmendmentNeverFallsBackToOriginalBracketOrUnlinkedHistory() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        var amendment = new TradeDatabase.ExitAmendment(1, "parent", "target", "stop",
+                "amend", "successor", "105", "target");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("AAPL", 2, 200, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockDatabase.getExitAmendment(1L)).thenReturn(amendment);
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, never()).checkpointPartialTakeProfit(anyString(), any(), anyString(), anyDouble(), anyDouble());
+        verify(mockClient, never()).cancelOrder(anyString());
+
+        // A smaller held lot with an unverifiable successor also stays unresolved.
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("AAPL", 1, 100, 100, 0)));
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, never()).checkpointAmendedPartialTakeProfit(
+                anyString(), any(), any(), anyString(), anyDouble(), anyDouble());
+
+        // Flat inventory alone is not proof of the exit chain.
+        when(mockClient.getPositions()).thenReturn(List.of());
+        when(mockClient.getOpenOrders("AAPL")).thenReturn(MAPPER.createArrayNode());
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockDatabase, never()).closeReconciledAmendedLot(anyString(), any(), any(), any(), anyDouble());
+        verify(mockClient, never()).getOrderHistory(anyString(), anyInt());
+    }
+
     @Test void durableFlatWithEmptyOrdersRequiresLinkedEvidenceAndNeverCancels() throws Exception {
         setUpOrphan("AAPL", 100, 1);
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 1, 0, null, null);

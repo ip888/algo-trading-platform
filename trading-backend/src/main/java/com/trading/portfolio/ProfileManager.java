@@ -2112,6 +2112,12 @@ public class ProfileManager implements Runnable {
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
                         if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
                             unresolved.add(lot.symbol());
+                        } else if (!FlatExitReconciliation.observedTargetConsistentWithRemaining(
+                                lot, held.getFirst().quantity())) {
+                            // A cumulative native fill cannot be reversed by an
+                            // apparently larger holding. Do not treat a new lot,
+                            // contradictory inventory or malformed checkpoint as safe.
+                            unresolved.add(lot.symbol());
                         } else if (amendment != null) {
                             // A durable replacement is not a fill. Until the exact amended
                             // chain is reconciled, hold new entries and never fall back to

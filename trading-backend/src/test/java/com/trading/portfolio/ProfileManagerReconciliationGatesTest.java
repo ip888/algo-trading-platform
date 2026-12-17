@@ -63,7 +63,40 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         verify(mockClient, never()).cancelOrder(anyString());
 
         ((com.fasterxml.jackson.databind.node.ObjectNode) bracket.path("legs").get(1)).put("status", "new");
+        // A nested parent reports a working stop, but stale/missing open book
+        // is not evidence of current protection. The fill must still be saved.
+        doThrow(new IllegalStateException("open book unavailable")).when(mockClient).getOpenOrders("AAPL");
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, times(2)).checkpointPartialTakeProfit("alpaca", lot, "target", 1, 105);
+        doReturn(MAPPER.createArrayNode()).when(mockClient).getOpenOrders("AAPL");
+        assertFalse(invokeReconcile());
+
+        var openBook = (com.fasterxml.jackson.databind.node.ArrayNode) bracket.path("legs").deepCopy();
+        var stopInOpenBook = (com.fasterxml.jackson.databind.node.ObjectNode) openBook.get(1);
+        stopInOpenBook.put("qty", "2");
+        doReturn(openBook).when(mockClient).getOpenOrders("AAPL");
+        assertFalse(invokeReconcile());
+
+        stopInOpenBook.put("qty", "1");
         assertTrue(invokeReconcile());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void observedPartialFillCannotDisappearOrPermitImpossibleLargerHolding() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 4, 0,
+                "entry", null, "target", 2, 105);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        // A cumulative fill of two shares rules out a remaining quantity >2.
+        // In particular, returning all four shares must not skip the gate.
+        for (double impossible : new double[]{3, 4, 5}) {
+            when(mockClient.getPositions()).thenReturn(List.of(
+                    new com.trading.api.model.Position("AAPL", impossible, impossible * 100, 100, 0)));
+            assertFalse(invokeReconcile());
+        }
+        verify(mockClient, never()).getOrderByClientOrderId("entry");
+        verify(mockDatabase, never()).checkpointPartialTakeProfit(anyString(), any(), anyString(), anyDouble(), anyDouble());
+        verify(mockClient, never()).cancelOrder(anyString());
     }
 
     @Test void protectedProfitTargetRequiresDeadlineAndNeverSupersedesPendingAmendment() throws Exception {

@@ -70,6 +70,24 @@ final class FlatExitReconciliation {
 
     record PartialTakeProfit(String orderId, double quantity, double averagePrice, boolean stopConfirmed) {}
 
+    /** A recorded cumulative broker fill cannot disappear on a later inventory read. */
+    static boolean observedTargetConsistentWithRemaining(ReconciliationLot lot, double remainingQuantity) {
+        if (lot.observedTargetId() == null && lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0) {
+            return true; // no native partial checkpoint
+        }
+        if (lot.observedTargetId() == null || lot.observedTargetId().isBlank()
+                || lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
+                || !Double.isFinite(lot.quantity()) || !Double.isFinite(remainingQuantity)
+                || remainingQuantity <= 0 || remainingQuantity >= lot.quantity()
+                || !Double.isFinite(lot.observedTargetQty()) || lot.observedTargetQty() <= 0
+                || lot.observedTargetQty() >= lot.quantity()
+                || !Double.isFinite(lot.observedTargetPrice()) || lot.observedTargetPrice() <= 0) {
+            return false;
+        }
+        return BigDecimal.valueOf(lot.quantity()).subtract(BigDecimal.valueOf(remainingQuantity))
+                .compareTo(BigDecimal.valueOf(lot.observedTargetQty())) >= 0;
+    }
+
     static Optional<PartialTakeProfit> partialTakeProfit(ResilientBrokerClient broker, ReconciliationLot lot,
                                                          double remainingQuantity) {
         if (lot.entryClientId() == null || lot.exitClientId() != null || lot.alreadySold() != 0
@@ -99,9 +117,55 @@ final class FlatExitReconciliation {
             if (filled.compareTo(positionDelta) != 0 || !Double.isFinite(average) || average <= 0) {
                 return Optional.empty();
             }
+            // The nested parent proves lineage, not current open-order coverage.
+            // Preserve the fill checkpoint even when the latest open book is
+            // unavailable or has changed, but never report protection confirmed.
+            stopConfirmed = stopConfirmed && confirmsOpenPartialPair(broker, lot, limit, stop, remainingQuantity);
             return Optional.of(new PartialTakeProfit(limitId, filled.doubleValue(), average, stopConfirmed));
         } catch (NumberFormatException invalid) {
             return Optional.empty();
+        }
+    }
+
+    private static boolean confirmsOpenPartialPair(ResilientBrokerClient broker, ReconciliationLot lot,
+                                                   JsonNode target, JsonNode stop, double remainingQuantity) {
+        final JsonNode orders;
+        try {
+            orders = broker.getOpenOrders(lot.symbol());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+        if (orders == null || !orders.isArray() || orders.size() != 2) return false;
+        String targetId = target.path("id").textValue();
+        String stopId = stop.path("id").textValue();
+        if (targetId == null || stopId == null) return false;
+        boolean foundTarget = false, foundStop = false;
+        for (var order : orders) {
+            if (expectedLeg(order, lot, targetId, "limit") && isOriginalLeg(order)
+                    && "partially_filled".equals(order.path("status").asText())
+                    && quantityMatches(order, "qty", lot.quantity())
+                    && sameDecimal(order, target, "filled_qty")
+                    && sameDecimal(order, target, "filled_avg_price")) {
+                if (foundTarget) return false;
+                foundTarget = true;
+            } else if (expectedLeg(order, lot, stopId, "stop") && isOriginalLeg(order)
+                    && "new".equals(order.path("status").asText())
+                    && quantityMatches(order, "qty", remainingQuantity)
+                    && quantityMatches(order, "filled_qty", 0)
+                    && sameDecimal(order, stop, "stop_price")) {
+                if (foundStop) return false;
+                foundStop = true;
+            } else return false;
+        }
+        return foundTarget && foundStop;
+    }
+
+    private static boolean sameDecimal(JsonNode left, JsonNode right, String field) {
+        try {
+            return new BigDecimal(left.path(field).asText()).compareTo(
+                    new BigDecimal(right.path(field).asText())) == 0;
+        } catch (NumberFormatException invalid) {
+            return false;
         }
     }
 

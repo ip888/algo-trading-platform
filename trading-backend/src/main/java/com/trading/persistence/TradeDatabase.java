@@ -1822,18 +1822,20 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.readLock();
         try (var q = connection.prepareStatement("""
                 SELECT EXISTS(SELECT 1 FROM trades t
-                              WHERE t.broker=? AND t.status='OPEN')
-                    OR EXISTS(SELECT 1 FROM urgent_exit_incidents i WHERE i.broker=?)
+                              WHERE (t.broker=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                                AND (t.status IS NULL OR t.status NOT IN ('CLOSED','CANCELLED')))
+                    OR EXISTS(SELECT 1 FROM urgent_exit_incidents i WHERE i.broker=? COLLATE NOCASE)
                     OR EXISTS(SELECT 1 FROM protected_exit_amendments a LEFT JOIN trades t ON t.id=a.lot_id
-                              WHERE t.id IS NULL OR (t.broker=? AND t.status<>'CLOSED'))
-                    OR EXISTS(SELECT 1 FROM broker_entry_intents e WHERE e.broker=?
-                              AND (e.state<>'ACKNOWLEDGED' OR e.intended_qty IS NULL OR e.intended_qty<=0
+                              WHERE t.id IS NULL OR ((t.broker=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                                                     AND t.status IS NOT 'CLOSED'))
+                    OR EXISTS(SELECT 1 FROM broker_entry_intents e WHERE e.broker=? COLLATE NOCASE
+                              AND (e.state IS NOT 'ACKNOWLEDGED' OR e.intended_qty IS NULL OR e.intended_qty<=0
                                 OR (SELECT COUNT(*) FROM trades t
                                     WHERE t.broker=e.broker AND t.symbol=e.symbol
                                       AND t.entry_client_order_id=e.client_order_id
                                       AND t.status='CLOSED' AND t.quantity=e.intended_qty)<>1))
-                    OR EXISTS(SELECT 1 FROM broker_exit_intents x WHERE x.broker=?
-                              AND (x.state<>'CONSUMED'
+                    OR EXISTS(SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE
+                              AND (x.state IS NOT 'CONSUMED'
                                 OR NOT EXISTS(SELECT 1 FROM trades t
                                   WHERE t.id=x.trade_id AND t.broker=x.broker AND t.symbol=x.symbol
                                     AND t.status='CLOSED')))

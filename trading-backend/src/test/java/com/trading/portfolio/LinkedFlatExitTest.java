@@ -152,6 +152,9 @@ class LinkedFlatExitTest {
         legs.add(target).add(stop);
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
+        // Parent nesting establishes lineage, while an independent symbol
+        // open-order response establishes current remaining protection.
+        when(broker.getOpenOrders("SPY")).thenReturn(legs.deepCopy());
         var lot = lot("entry", null);
         assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105, true),
                 FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());

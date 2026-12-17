@@ -566,7 +566,12 @@ public class ProfileManager implements Runnable {
         // causing a cancel-and-replace loop every 20s from market close until open.
         if (!riskGate.urgentExitQueue().isEmpty()) {
             if (guardedRegularMarketOpen()) {
-                exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                if (client.hasDurableSellSafety()) {
+                    var cutoff = verifiedUrgentClose();
+                    if (cutoff != null) exitEvaluator.drainUrgentExitQueue(profilePrefix, cutoff);
+                } else {
+                    exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                }
             } else {
                 logger.debug("{} Urgent exit queue has {} symbol(s) — holding until market open",
                     profilePrefix, riskGate.urgentExitQueue().size());
@@ -1057,6 +1062,19 @@ public class ProfileManager implements Runnable {
                 && brokerConfirmsEodMarketOpen(session.close());
     }
 
+    /** Urgent protective exits use the broker's freshly verified regular-session
+     * close; if a calendar is available, it must agree. Unknown/expired clocks
+     * do not authorize new requests. Clock-only fallback is for risk, not entries.
+     */
+    private Instant verifiedUrgentClose() {
+        var calendar = calendarForEod(Instant.now());
+        if (calendar != null && calendar.isEmpty()) return null;
+        var expectedClose = calendar == null ? null : calendar.get().close();
+        if (!brokerConfirmsEodMarketOpen(expectedClose)) return null;
+        var verifiedClose = eodClockClose;
+        return verifiedClose != null && Instant.now().isBefore(verifiedClose) ? verifiedClose : null;
+    }
+
     enum EodPhase { BEFORE_OPEN, BEFORE_DEADLINE, LIQUIDATE, AFTER_CLOSE }
 
     static EodPhase eodPhase(EodSession session, Instant now) {
@@ -1081,7 +1099,12 @@ public class ProfileManager implements Runnable {
             // exits remain reachable only if the actual market clock confirms open.
             cycleOutcome = "EOD_CALENDAR_UNKNOWN";
             if (brokerConfirmsEodMarketOpen(null)) {
-                exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                if (client.hasDurableSellSafety()) {
+                    var cutoff = verifiedUrgentClose();
+                    if (cutoff != null) exitEvaluator.drainUrgentExitQueue(profilePrefix, cutoff);
+                } else {
+                    exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                }
                 checkExistingPositionExits(profilePrefix);
             }
             return true;
@@ -1180,7 +1203,11 @@ public class ProfileManager implements Runnable {
         // even when the portfolio-level stop loss has been triggered
         // Only run during market hours — orders with extended_hours=false can't fill pre-market
         if (guardedRegularMarketOpen()) {
-            exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
+            if (client.hasDurableSellSafety()) {
+                exitEvaluator.checkAllPositionsForRiskExits(profilePrefix, verifiedUrgentClose());
+            } else {
+                exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
+            }
 
             // ========== CHECK ALL POSITIONS FOR PROFIT TARGETS ==========
             // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
@@ -1333,9 +1360,14 @@ public class ProfileManager implements Runnable {
                     profilePrefix, symbol, String.format("%.2f", lossPercent), String.format("%.1f", config.getMaxLossPercent()));
 
                 try {
-                    exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
-                    if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
-                    client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                    if (client.hasDurableSellSafety()) {
+                        var cutoff = verifiedUrgentClose();
+                        exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty, cutoff);
+                        client.placeEodSellBefore(symbol, qty, cutoff);
+                    } else {
+                        exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
+                        client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                    }
                     var filled = client.getOrderHistory(symbol, 50);
                     logger.info("{} Max-loss SELL confirmed at broker for {} (order history entries {})",
                         profilePrefix, symbol, filled == null ? 0 : filled.size());

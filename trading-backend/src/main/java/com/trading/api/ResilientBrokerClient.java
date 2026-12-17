@@ -133,6 +133,13 @@ public class ResilientBrokerClient {
         submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
     }
 
+    /** Preserve the urgent circuit-breaker bypass, but never bypass the regular-session deadline. */
+    public void placeUrgentSellBefore(String symbol, double qty, java.time.Instant deadline) {
+        java.util.Objects.requireNonNull(deadline);
+        if (!hasDurableSellSafety()) throw new IllegalStateException("Durable SELL safety unavailable");
+        submitSafelyTrackedSell(symbol, qty, "market", "day", null, true, deadline);
+    }
+
     /**
      * Admission scope for one synchronous operation, from BEFORE any durable
      * claim through its last local acknowledgement. Callers making a journal

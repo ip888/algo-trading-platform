@@ -185,7 +185,10 @@ final class ExitEvaluator {
         requireUrgentExitReady(prefix, symbol, quantity, null);
     }
 
-    private void requireUrgentExitReady(String prefix, String symbol, double quantity, Instant close) {
+    void requireUrgentExitReady(String prefix, String symbol, double quantity, Instant close) {
+        if (client.hasDurableSellSafety() && close == null) {
+            throw new IllegalStateException("Verified regular-session deadline unavailable");
+        }
         requireBeforeClose(close);
         if (!client.hasDurableSellSafety()) {
             cancelExistingOrders(prefix, symbol);
@@ -644,6 +647,10 @@ final class ExitEvaluator {
      * Only the MAIN profile should execute exits to avoid duplicate orders.
      */
     void checkAllPositionsForRiskExits(String profilePrefix) {
+        checkAllPositionsForRiskExits(profilePrefix, null);
+    }
+
+    void checkAllPositionsForRiskExits(String profilePrefix, Instant verifiedClose) {
         if (!config.isMaxLossExitEnabled()) {
             return; // Feature disabled
         }
@@ -1152,9 +1159,10 @@ final class ExitEvaluator {
                         profilePrefix, symbol, String.format("%.2f", Math.abs(lossPercent)), String.format("%.1f", config.getMaxLossPercent()));
 
                     try {
-                        requireUrgentExitReady(profilePrefix, symbol, qty);
-                        // Use direct order for max-loss exit (bypass circuit breaker - critical protective exit)
-                        client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                        requireUrgentExitReady(profilePrefix, symbol, qty, verifiedClose);
+                        // Preserve the critical protective circuit-breaker bypass, not the deadline bypass.
+                        if (client.hasDurableSellSafety()) client.placeUrgentSellBefore(symbol, qty, verifiedClose);
+                        else client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
                             currentPrice = filledExitPrice(symbol, currentPrice);
                         double maxLossPnl = (currentPrice - entryPrice) * qty;
                         portfolio.setPosition(symbol, Optional.empty());
@@ -1588,6 +1596,12 @@ final class ExitEvaluator {
      * Only MAIN profile drains the queue to avoid duplicate orders.
      */
     void drainUrgentExitQueue(String profilePrefix) {
+        drainUrgentExitQueue(profilePrefix, null);
+    }
+
+    void drainUrgentExitQueue(String profilePrefix, Instant verifiedClose) {
+        if (client.hasDurableSellSafety()
+                && (verifiedClose == null || !Instant.now().isBefore(verifiedClose))) return;
         // Only MAIN profile drains — prevents both profiles from placing duplicate exit orders
         // for the same symbol when both dequeue the same UrgentExit entry concurrently.
         if (!profile.isMainProfile()) return;
@@ -1635,11 +1649,12 @@ final class ExitEvaluator {
                 }
 
                 if (client.hasDurableSellSafety()) {
-                    if (!prepareLiveExit(profilePrefix, symbol, exit.strategyStop(), liveQty)) continue;
-                } else if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) {
-                    continue;
+                    if (!prepareLiveExit(profilePrefix, symbol, exit.strategyStop(), liveQty, verifiedClose)) continue;
+                    client.placeUrgentSellBefore(symbol, liveQty, verifiedClose);
+                } else {
+                    if (!prepareReplacementExit(profilePrefix, symbol, exit.strategyStop())) continue;
+                    client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
                 }
-                client.placeOrderDirect(symbol, liveQty, "sell", "market", "day", null);
                 double exitPrice=filledExitPrice(symbol,Math.abs(livePos.get().marketValue()/liveQty));
                 double exitPnl=(exitPrice-livePos.get().avgEntryPrice())*liveQty;
                 database.closeTrade(symbol,Instant.now(),exitPrice,exitPnl,brokerName,"urgent_exit");

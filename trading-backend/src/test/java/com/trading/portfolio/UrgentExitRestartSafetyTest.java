@@ -17,6 +17,24 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
+    @Test void unknownOrExpiredUrgentDeadlineDoesNotSubmitOrClearQueue(@TempDir Path directory) throws Exception {
+        var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        try (var db = new TradeDatabase(directory.resolve("deadline.db").toString())) {
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            var gate = new RiskGate();
+            gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
+                    "urgent full exit", System.currentTimeMillis()));
+            var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
+                    null, null, null, null, null, null, null, 1000, null, null, null, null);
+            evaluator.drainUrgentExitQueue("[MAIN]", null);
+            evaluator.drainUrgentExitQueue("[MAIN]", java.time.Instant.now().minusSeconds(1));
+            assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            verifyNoInteractions(broker);
+        }
+    }
+
     @Test void urgentRetryMustNotStrandLongAcrossRestart(@TempDir Path directory) throws Exception {
         var broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         var stopWorking = new AtomicBoolean(true);
@@ -48,7 +66,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                         "urgent full exit", System.currentTimeMillis()));
                 var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, gate,
                         null, null, null, null, null, null, null, 1000, null, null, null, null);
-                evaluator.drainUrgentExitQueue("[MAIN]");
+                evaluator.drainUrgentExitQueue("[MAIN]", java.time.Instant.now().plusSeconds(60));
                 assertEquals(List.of("SPY"), db.unresolvedUrgentExits("alpaca").stream().map(TradeDatabase.UrgentExitIncident::symbol).toList());
                 assertNotNull(gate.urgentExitQueue().get("alpaca:SPY"));
                 assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
@@ -92,7 +110,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                 }
                 gate.urgentExitQueue().put("alpaca:SPY", new RiskGate.UrgentExit("alpaca", "SPY", 2,
                         "fresh urgent exit", System.currentTimeMillis()));
-                evaluator.drainUrgentExitQueue("[MAIN]");
+                evaluator.drainUrgentExitQueue("[MAIN]", java.time.Instant.now().plusSeconds(60));
                 assertNotNull(db.getBrokerExitIntent("alpaca", "SPY"));
                 if (process == 1) {
                     when(broker.getPositions()).thenReturn(List.of());
@@ -124,7 +142,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
             client.enableDurableSellSafety(db, "alpaca");
             var evaluator = new ExitEvaluator(mainProfile(), "alpaca", null, db, client, null, new RiskGate(),
                     null, null, null, null, null, null, null, 1000, null, null, null, null);
-            assertThrows(IllegalStateException.class, () -> evaluator.requireUrgentExitReady("[MAIN]", "SPY", 2));
+            assertThrows(IllegalStateException.class, () -> evaluator.requireUrgentExitReady("[MAIN]", "SPY", 2, java.time.Instant.now().plusSeconds(60)));
             verify(broker, never()).cancelOrder(anyString());
         }
 

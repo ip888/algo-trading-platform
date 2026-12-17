@@ -2028,11 +2028,28 @@ public class ProfileManager implements Runnable {
                 var lots = database.openReconciliationLots(brokerName);
                 var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
+                    var amendment = database.getExitAmendment(lot.id());
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
                         if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
                             unresolved.add(lot.symbol());
+                        } else if (amendment != null) {
+                            // A durable replacement is not a fill. Until the exact amended
+                            // chain is reconciled, hold new entries and never fall back to
+                            // the original bracket or an unlinked history match.
+                            unresolved.add(lot.symbol());
+                            if (held.getFirst().quantity() < lot.quantity()) {
+                                var partial = FlatExitReconciliation.amendedPartialTakeProfit(
+                                        client, lot, held.getFirst().quantity(), amendment);
+                                if (partial.isPresent()) {
+                                    var evidence = partial.get();
+                                    // Preserve cumulative fill evidence even if the residual
+                                    // stop remains unverified; the unresolved flag stays set.
+                                    database.checkpointAmendedPartialTakeProfit(brokerName, lot, amendment,
+                                            evidence.orderId(), evidence.quantity(), evidence.averagePrice());
+                                }
+                            }
                         } else if (lot.entryClientId() != null && lot.exitClientId() == null && lot.alreadySold() == 0
                                 && held.getFirst().quantity() < lot.quantity()) {
                             var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
@@ -2047,7 +2064,6 @@ public class ProfileManager implements Runnable {
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
-                    var amendment = database.getExitAmendment(lot.id());
                     var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
                             ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
                     // Only genuinely unlinked, broker-flat lots may use history. Rejected
@@ -2058,15 +2074,16 @@ public class ProfileManager implements Runnable {
                         legacyHistoryCandidates.add(lot.id());
                     }
                     var fill = amendment != null
-                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
-                                    amendment.stopId(), amendment.clientId(), amendment.replacementId())
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment)
                             : legacyIntent != null
                                 ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
                                 : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
-                    boolean closed = legacyIntent == null
-                            ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
+                    boolean closed = amendment != null
+                            ? database.closeReconciledAmendedLot(brokerName, lot, amendment, execution.time(), execution.price())
+                            : legacyIntent == null
+                                ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
                             : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
                                     legacyIntent.clientOrderId());
                     if (!closed) continue;

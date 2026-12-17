@@ -205,17 +205,29 @@ final class ExitEvaluator {
     }
 
     private boolean prepareLiveExit(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            return prepareLiveExitLocked(prefix, symbol, strategyStop, urgentQuantity, close);
+        }
+    }
+
+    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close) {
         requireBeforeClose(close);
         if (urgentQuantity != null) {
             database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(), "urgent full exit requested");
         }
-        if (database.hasPendingExitAmendment(brokerName, symbol)
-                && (urgentQuantity == null || !ProtectedExitAmendment.recoverTerminalNoFill(
-                    client, database, brokerName, symbol, urgentQuantity))) {
+        boolean pending = database.hasPendingExitAmendment(brokerName, symbol);
+        if (pending && urgentQuantity == null) {
             throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
         }
         var orders = client.getOpenOrders(symbol);
         if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
+        if (pending && orders.isEmpty()) {
+            if (!ProtectedExitAmendment.recoverTerminalNoFill(client, database, brokerName, symbol, urgentQuantity)) {
+                throw new IllegalStateException("Prior protected exit awaits fill reconciliation for " + symbol);
+            }
+            orders = client.getOpenOrders(symbol);
+            if (orders == null || !orders.isArray()) throw new IllegalStateException("Unknown broker order state");
+        }
         var positions = client.getPositions();
         double quantity = positions == null ? Double.NaN : positions.stream()
                 .filter(p -> symbol.equalsIgnoreCase(p.symbol()) && p.isConfirmedLong())
@@ -230,9 +242,9 @@ final class ExitEvaluator {
             }
             if (urgentQuantity != null) {
                 requireBeforeClose(close);
-                ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
+                var outcome = ProtectedExitAmendment.request(client, database, brokerName, symbol, quantity, orders, close);
                 TradingWebSocketHandler.broadcastActivity(prefix + " " + symbol
-                        + " urgent limit amendment acknowledged; awaiting broker fill", "WARN");
+                        + " urgent protected exit " + outcome + "; awaiting authoritative broker fill", "WARN");
                 return false;
             }
             throw new IllegalStateException("Working broker orders retained; exit requires reconciliation for " + symbol);
@@ -290,6 +302,15 @@ final class ExitEvaluator {
 
     /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
     void raiseBrokerStop(String symbol, double stopPrice, double trackedQty) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            if (client.hasDurableSellSafety() && database.hasPendingExitAmendment(brokerName, symbol)) {
+                throw new IllegalStateException("Protected exit amendment pending; preserve linked stop identity");
+            }
+            raiseBrokerStopLocked(symbol, stopPrice, trackedQty);
+        }
+    }
+
+    private void raiseBrokerStopLocked(String symbol, double stopPrice, double trackedQty) {
         if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
         double positionQty = sellableQuantity(symbol, trackedQty);
         var orders=client.getOpenOrders(symbol);

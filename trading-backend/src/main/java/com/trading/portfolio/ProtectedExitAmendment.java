@@ -24,6 +24,16 @@ final class ProtectedExitAmendment {
     static void request(ResilientBrokerClient client, TradeDatabase database, String broker,
                         String symbol, double qty, JsonNode orders, Instant notAfter) {
         require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
+        // Acquire BEFORE any journal claim so freeze cannot split the durable
+        // amendment from its PATCH and acknowledgement.
+        try (var scope = client.beginMutationScope()) {
+            requestAdmitted(client, database, broker, symbol, qty, orders, notAfter);
+        }
+    }
+
+    private static void requestAdmitted(ResilientBrokerClient client, TradeDatabase database, String broker,
+                                        String symbol, double qty, JsonNode orders, Instant notAfter) {
+        require(notAfter == null || Instant.now().isBefore(notAfter), "Exit deadline elapsed");
         var lots = database.openReconciliationLots(broker).stream().filter(l -> symbol.equals(l.symbol())).toList();
         require(lots.size() == 1, "No unique open lot");
         var lot = lots.getFirst();
@@ -110,7 +120,9 @@ final class ProtectedExitAmendment {
     static boolean recoverTerminalNoFill(ResilientBrokerClient client, TradeDatabase database,
                                          String broker, String symbol, double qty) {
         if (!Double.isFinite(qty) || qty <= 0) return false;
-        try {
+        // Recovery can release a durable journal row even though it does not
+        // send a broker mutation. Keep its read/compare/release admission scoped.
+        try (var scope = client.beginMutationScope()) {
             var lots = database.openReconciliationLots(broker).stream()
                     .filter(l -> symbol.equals(l.symbol())).toList();
             if (lots.size() != 1) return false;

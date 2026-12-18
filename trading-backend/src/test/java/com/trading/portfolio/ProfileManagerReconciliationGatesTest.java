@@ -88,6 +88,48 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         verify(mockClient, never()).cancelOrder(anyString());
     }
 
+    @Test void failedDurableRecoveryCannotReportReconciliationReady() throws Exception {
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("ABC", 2, 200, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of());
+        when(mockDatabase.hasOpenTrade("ABC", "alpaca")).thenReturn(false);
+        doThrow(new IllegalStateException("fixture recovery failure")).when(mockDatabase).recordTrade(
+                eq("ABC"), eq("recovered"), anyString(), eq("alpaca"), any(Instant.class),
+                anyDouble(), anyDouble(), anyDouble(), anyDouble());
+
+        assertFalse(invokeReconcile());
+        verify(mockDatabase).recordTrade(eq("ABC"), eq("recovered"), anyString(),
+                eq("alpaca"), any(Instant.class), anyDouble(), anyDouble(), anyDouble(), anyDouble());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void validatedHeldLotCannotBeRecoveredAgainAfterFalseExistenceRead() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "ABC", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("ABC", 2, 200, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+
+        assertTrue(invokeReconcile());
+        verify(mockDatabase, never()).hasOpenTrade("ABC", "alpaca");
+        verify(mockDatabase, never()).recordTrade(anyString(), anyString(), anyString(), anyString(),
+                any(Instant.class), anyDouble(), anyDouble(), anyDouble(), anyDouble());
+    }
+
+    @Test void brokerHoldingLargerThanLocalLotCannotReportReconciled() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "ABC", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("ABC", 3, 300, 100, 0)));
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+
+        assertFalse(invokeReconcile());
+        verify(mockDatabase, never()).recordTrade(anyString(), anyString(), anyString(), anyString(),
+                any(Instant.class), anyDouble(), anyDouble(), anyDouble(), anyDouble());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void checkpointsPartialTargetWhileResidualStopIsUnverified() throws Exception {
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
         when(mockClient.hasDurableSellSafety()).thenReturn(true);

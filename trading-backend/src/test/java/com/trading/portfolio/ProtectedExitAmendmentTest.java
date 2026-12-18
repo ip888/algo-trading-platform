@@ -117,6 +117,36 @@ class ProtectedExitAmendmentTest {
         }
     }
 
+    @Test void caseVariantDuplicatePositionBlocksBothProfitAndUrgentAmendments() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            when(broker.getPositions()).thenReturn(List.of(
+                    new Position("SPY", 2, 200, 100, 0),
+                    new Position("spy", 1, 100, 100, 0)));
+            Instant deadline = Instant.now().plusSeconds(60);
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.requestProfitTarget(
+                    broker, db, "alpaca", "SPY", 2, orders, deadline, new BigDecimal("100")));
+            assertThrows(IllegalStateException.class,
+                    () -> ProtectedExitAmendment.request(broker, db, "alpaca", "SPY", 2, orders, deadline));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+            verify(broker, never()).cancelOrder(anyString());
+        }
+    }
+
+    @Test void differentlyCasedUrgentIncidentAtomicallyBlocksProfitClaim() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            var orders = setup(db);
+            db.rememberUrgentExit("ALPACA", "spy", System.currentTimeMillis(), "urgent");
+            assertTrue(db.hasUrgentExitIncidentForSymbol("alpaca", "SPY"));
+            assertFalse(db.hasUrgentExitIncidentForSymbol("alpaca", "QQQ"));
+            assertThrows(IllegalStateException.class, () -> ProtectedExitAmendment.requestProfitTarget(
+                    broker, db, "alpaca", "SPY", 2, orders, Instant.now().plusSeconds(30), new BigDecimal("100")));
+            assertFalse(db.hasPendingExitAmendment("alpaca", "SPY"));
+            verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any());
+        }
+    }
+
     @Test void softwareTargetNeverCrossesMinimumOrDuplicatesNativeLimit() {
         try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
             var orders = setup(db);
@@ -499,6 +529,15 @@ class ProtectedExitAmendmentTest {
             assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "tracked-sell", 2));
             assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
             verify(broker, never()).amendExitLimitBefore(anyString(), anyString(), any(), any(Instant.class));
+        }
+    }
+
+    @Test void caseMismatchCannotReleaseTerminalNoFillAmendment() {
+        try (var db = new TradeDatabase(dir.resolve("test.db").toString())) {
+            terminalFixture(db, true);
+            when(broker.getPositions()).thenReturn(List.of(new Position("spy", 2, 200, 100, 0)));
+            assertFalse(ProtectedExitAmendment.recoverTerminalNoFill(broker, db, "alpaca", "SPY", 2));
+            assertTrue(db.hasPendingExitAmendment("alpaca", "SPY"));
         }
     }
 

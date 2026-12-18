@@ -1737,6 +1737,22 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /** Case-folded presence is a negative gate only, never authority to resolve another incident. */
+    public boolean hasUrgentExitIncidentForSymbol(String broker, String symbol) {
+        long stamp = lock.readLock();
+        try (var ps = connection.prepareStatement("""
+                SELECT 1 FROM urgent_exit_incidents WHERE broker=? COLLATE NOCASE AND symbol=? COLLATE NOCASE
+                """)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            try (var rows = ps.executeQuery()) { return rows.next(); }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify urgent exit journal presence", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
     /**
      * A repeated journal write invalidates any older broker snapshot, including after delete/reinsert.
      * Broker flatness does not prove the corresponding local lot was reconciled. Check the
@@ -1807,7 +1823,7 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.readLock();
         try (var q = connection.prepareStatement("""
                 SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
-                WHERE t.status='OPEN' AND t.broker=? AND t.symbol=?
+                WHERE t.status='OPEN' AND t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE
                 """)) {
             q.setString(1, broker);
             q.setString(2, symbol);
@@ -1879,8 +1895,10 @@ public class TradeDatabase implements AutoCloseable {
                   AND COALESCE(observed_take_profit_avg_price,0)=0
                   AND (SELECT COUNT(*) FROM trades l WHERE l.broker=t.broker COLLATE NOCASE
                         AND l.symbol=t.symbol COLLATE NOCASE AND l.status='OPEN')=1
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=t.broker AND x.symbol=t.symbol)
-                  AND (?=0 OR NOT EXISTS (SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=t.broker AND u.symbol=t.symbol))
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=t.broker COLLATE NOCASE
+                        AND x.symbol=t.symbol COLLATE NOCASE)
+                  AND (?=0 OR NOT EXISTS (SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=t.broker COLLATE NOCASE
+                        AND u.symbol=t.symbol COLLATE NOCASE))
                   AND (? IS NULL OR t.quantity=?)
                   AND (? IS NULL OR t.entry_time=?)
                 ON CONFLICT(lot_id) DO NOTHING
@@ -1955,7 +1973,7 @@ public class TradeDatabase implements AutoCloseable {
                     AND t.partial_qty_sold IS 0.0 AND t.observed_take_profit_id IS NULL
                     AND t.observed_take_profit_qty IS 0.0 AND COALESCE(t.observed_take_profit_avg_price,0)=0)
                   AND (SELECT COUNT(*) FROM trades t WHERE t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE AND t.status='OPEN')=1
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? AND x.symbol=?)
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE AND x.symbol=? COLLATE NOCASE)
                   AND (?=0 OR EXISTS(SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=? AND u.symbol=?))
                 """)) {
             q.setString(1, next.takeProfitId()); q.setString(2, next.clientId());
@@ -2032,7 +2050,7 @@ public class TradeDatabase implements AutoCloseable {
                     AND t.observed_take_profit_qty IS 0.0 AND COALESCE(t.observed_take_profit_avg_price,0)=0)
                   AND (SELECT COUNT(*) FROM trades t
                     WHERE t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE AND t.status='OPEN')=1
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? AND x.symbol=?)
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE AND x.symbol=? COLLATE NOCASE)
                 """)) {
             q.setLong(1, amendment.lotId());
             q.setString(2, amendment.parentId()); q.setString(3, amendment.takeProfitId());
@@ -2059,22 +2077,40 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    private static final class AmbiguousReconciliationIdentity extends IllegalStateException {
+        AmbiguousReconciliationIdentity() {
+            super("Ambiguous broker or SELL intent identity on open reconciliation lot");
+        }
+    }
+
     public java.util.List<ReconciliationLot> openReconciliationLots(String broker) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
                 SELECT t.id,t.symbol,t.entry_time,t.entry_price,t.quantity,coalesce(t.partial_qty_sold,0),
                        t.entry_client_order_id,x.client_order_id,t.observed_take_profit_id,
-                       t.observed_take_profit_qty,t.observed_take_profit_avg_price FROM trades t
+                       t.observed_take_profit_qty,t.observed_take_profit_avg_price,t.broker,
+                       EXISTS (SELECT 1 FROM broker_exit_intents alias
+                           WHERE alias.broker=t.broker COLLATE NOCASE AND alias.symbol=t.symbol COLLATE NOCASE
+                             AND (alias.broker<>t.broker COLLATE BINARY OR alias.symbol<>t.symbol COLLATE BINARY))
+                FROM trades t
                 LEFT JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
-                WHERE t.broker=? AND t.status='OPEN'
+                WHERE (trim(t.broker)=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                  AND t.status='OPEN'
                 """)) {
             stmt.setString(1, broker);
             var result = new java.util.ArrayList<ReconciliationLot>();
             try (var rows = stmt.executeQuery()) {
-                while (rows.next()) result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
-                        Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
-                        rows.getDouble(6), rows.getString(7), rows.getString(8),
-                        rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
+                while (rows.next()) {
+                    // Never hide an ambiguous broker identity from the reconciliation
+                    // scan. Exact identity is required before recovery, claim or booking.
+                    if (!broker.equals(rows.getString(12)) || rows.getBoolean(13)) {
+                        throw new AmbiguousReconciliationIdentity();
+                    }
+                    result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
+                            Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
+                            rows.getDouble(6), rows.getString(7), rows.getString(8),
+                            rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
+                }
             }
             return result;
         } catch (SQLException e) {
@@ -2317,7 +2353,13 @@ public class TradeDatabase implements AutoCloseable {
     /** Capture once before the original attempted full exit, never at retry/restart. */
     public UrgentRetryOwner captureUrgentRetryOwner(String broker, String symbol, double quantity) {
         if (!Double.isFinite(quantity) || quantity <= 0) return null;
-        var lots = openReconciliationLots(broker).stream().filter(l -> symbol.equalsIgnoreCase(l.symbol())).toList();
+        final java.util.List<ReconciliationLot> lots;
+        try {
+            lots = openReconciliationLots(broker).stream().filter(l -> symbol.equalsIgnoreCase(l.symbol())).toList();
+        } catch (AmbiguousReconciliationIdentity ambiguous) {
+            // Preserve the owner-capture contract: ambiguity grants no token.
+            return null;
+        }
         if (lots.size() != 1) return null;
         var lot = lots.getFirst();
         if (!symbol.equals(lot.symbol()) || lot.entryClientId() == null || lot.entryClientId().isBlank()

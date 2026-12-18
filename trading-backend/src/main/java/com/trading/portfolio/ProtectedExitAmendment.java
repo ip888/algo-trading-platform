@@ -190,9 +190,11 @@ final class ProtectedExitAmendment {
         require(exactOpenPair(orders, target, stop, symbol, qty),
                 "Open-order book no longer matches the linked bracket");
         var positions = client.getPositions();
-        require(positions != null && positions.stream().filter(p -> symbol.equals(p.symbol())).count() == 1
-                && positions.stream().anyMatch(p -> symbol.equals(p.symbol()) && p.isConfirmedLong() && p.quantity() == qty),
-                "Broker position changed");
+        require(positions != null, "Broker position inventory unavailable");
+        var matching = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol())).toList();
+        require(matching.size() == 1 && symbol.equals(matching.getFirst().symbol())
+                && matching.getFirst().isConfirmedLong() && matching.getFirst().quantity() == qty,
+                "Broker position changed or identity ambiguous");
         var quote = client.latestExitQuote(symbol);
         require(symbol.equals(quote.path("symbol").textValue()), "Wrong quote symbol");
         var oldLimit = value(target, "limit_price");
@@ -526,8 +528,8 @@ final class ProtectedExitAmendment {
         var positions = client.getPositions();
         if (positions == null) return false;
         var matching = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol())).toList();
-        return matching.size() == 1 && matching.getFirst().isConfirmedLong()
-                && matching.getFirst().quantity() == qty;
+        return matching.size() == 1 && symbol.equals(matching.getFirst().symbol())
+                && matching.getFirst().isConfirmedLong() && matching.getFirst().quantity() == qty;
     }
 
     private static boolean noOpenOrders(ResilientBrokerClient client, String symbol) {

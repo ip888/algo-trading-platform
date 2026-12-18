@@ -2154,7 +2154,11 @@ public class ProfileManager implements Runnable {
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
-                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
+                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()
+                                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
+                                || held.getFirst().quantity() > lot.quantity()) {
+                            // A larger holding is not the original lot, even if the
+                            // symbol is identical; never report a reconciled identity.
                             unresolved.add(lot.symbol());
                         } else if (!FlatExitReconciliation.observedTargetConsistentWithRemaining(
                                 lot, held.getFirst().quantity())) {
@@ -2402,6 +2406,10 @@ public class ProfileManager implements Runnable {
             if (profile.isMainProfile()) for (var pos : brokerPositions) {
                 if (!pos.isConfirmedLong()) continue;
                 String symbol = pos.symbol();
+                // A held lot in this cycle's validated durable snapshot was not
+                // closed in the loop above. A later failed hasOpenTrade read
+                // must not manufacture a second recovery lot for it.
+                if (durable && lots.stream().anyMatch(lot -> symbol.equals(lot.symbol()))) continue;
                 if (!database.hasOpenTrade(symbol, brokerName)) {
                     try {
                         var intent = database.getBrokerEntryIntent(brokerName, symbol);
@@ -2431,6 +2439,7 @@ public class ProfileManager implements Runnable {
                             String.format("%.4f", pos.quantity()),
                             String.format("%.2f", pos.avgEntryPrice()));
                     } catch (Exception e) {
+                        if (durable) unresolved.add(symbol);
                         logger.warn("{} DB recovery failed for {}: {}", profilePrefix, symbol, e.getMessage());
                     }
                 }

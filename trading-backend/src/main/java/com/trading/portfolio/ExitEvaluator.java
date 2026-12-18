@@ -1287,10 +1287,7 @@ final class ExitEvaluator {
 
                 // Urgent and pending durable amendments take precedence. Preserve
                 // the exact linked stop rather than replacing it ahead of a TP attempt.
-                if (durable && (riskGate.urgentExitQueue().containsKey(brokerName + ":" + symbol)
-                        || database.hasPendingExitAmendment(brokerName, symbol)
-                        || database.unresolvedUrgentExits(brokerName).stream()
-                            .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol())))) continue;
+                if (durable && urgentOrProtectedExitOwnsSymbol(symbol)) continue;
                 if (!durable) checkBreakevenStop(profilePrefix, symbol, entryPrice, pnlPercent, qty);
 
                 // ========== PHASE 2 EXIT STRATEGIES ==========
@@ -1473,15 +1470,21 @@ final class ExitEvaluator {
                 .setScale(2, java.math.RoundingMode.CEILING);
     }
 
+    /** Negative gates include case aliases; exact ownership remains required for mutations. */
+    private boolean urgentOrProtectedExitOwnsSymbol(String symbol) {
+        return riskGate.urgentExitQueue().values().stream()
+                    .anyMatch(exit -> brokerName.equalsIgnoreCase(exit.broker())
+                            && symbol.equalsIgnoreCase(exit.symbol()))
+                || database.hasPendingExitAmendment(brokerName, symbol)
+                || database.hasUrgentExitIncidentForSymbol(brokerName, symbol);
+    }
+
     /** True means the native path owns the exit, or the evidence forbids a discretionary SELL. */
     boolean handleProtectedProfitTarget(String prefix, String symbol, double qty, double entryPrice,
             double targetPercent, Instant deadline) {
         synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
             if (deadline == null || !Instant.now().isBefore(deadline)
-                    || riskGate.urgentExitQueue().containsKey(brokerName + ":" + symbol)
-                    || database.hasPendingExitAmendment(brokerName, symbol)
-                    || database.unresolvedUrgentExits(brokerName).stream()
-                        .anyMatch(incident -> symbol.equalsIgnoreCase(incident.symbol()))) return true;
+                    || urgentOrProtectedExitOwnsSymbol(symbol)) return true;
             var orders = client.getOpenOrders(symbol);
             if (orders == null || !orders.isArray()) return true;
             if (orders.isEmpty()) {

@@ -145,10 +145,6 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
     }
 
     private void prepareBuyCandidate(ObjectNode funds) throws Exception {
-        setFieldOnPreparedSizer(funds);
-    }
-
-    private void setFieldOnPreparedSizer(ObjectNode funds) throws Exception {
         var sizer = sizer();
         setField("positionSizer", sizer);
         setField("sessionRiskAccountId", "fixture-account");

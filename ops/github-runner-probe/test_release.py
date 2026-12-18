@@ -38,18 +38,15 @@ class ReleaseGatesTest(unittest.TestCase):
         self.check_verify_cycle_gate(recovery=True, intent_failure={"db_open_trades_clear": False},
                                      error="open lots")
 
-    def test_legacy_exception_is_exact_read_only_and_disjoint(self):
-        import hashlib
+    def test_retired_history_is_read_only_and_disjoint(self):
         source = Path(release.__file__).with_name("production_readonly.py").read_text()
-        row = dict(id=7, broker="tradier", symbol="OLD", status="OPEN", entry_client_order_id=None, quantity=None)
-        digest = hashlib.sha256(json.dumps([row], sort_keys=True).encode()).hexdigest()
-        import re
-        source, count = re.subn('digest="[0-9a-f]{64}"', 'digest="' + digest + '"', source)
-        self.assertEqual(count, 1)
-        for edit in ("", "UPDATE trades SET broker='alpaca'", "UPDATE trades SET id=8",
+        allowed = ("", "UPDATE trades SET id=8",
+                   "INSERT INTO trades VALUES(8,' Tradier ','NEW','OPEN',NULL,NULL)")
+        for edit in (*allowed, "UPDATE trades SET broker='alpaca'", "UPDATE trades SET broker=NULL",
+                     "UPDATE trades SET broker='other'", "UPDATE trades SET broker=''",
                      "INSERT INTO trades VALUES(8,'alpaca','NEW','OPEN',NULL,NULL)",
                      "INSERT INTO trades VALUES(8,'alpaca','NEW',NULL,NULL,NULL)",
-                     "INSERT INTO broker_entry_intents(symbol) VALUES('old')",
+                     "UPDATE trades SET entry_client_order_id='match'; INSERT INTO broker_entry_intents(client_order_id) VALUES('match')",
                      "INSERT INTO broker_exit_intents(trade_id) VALUES(7)",
                      "INSERT INTO protected_exit_amendments VALUES(7)"):
             with self.subTest(edit=edit):
@@ -69,10 +66,10 @@ class ReleaseGatesTest(unittest.TestCase):
                     exec(source, {})
                 data = json.loads(output.getvalue())
                 self.assertIs(data["db_open_trades_clear"], False)
-                self.assertIs(data["db_only_reviewed_legacy"], not edit)
+                self.assertIs(data["db_only_retired_open_rows"], edit in allowed)
                 sample = self.wait_sample(**{k:v for k,v in data.items() if k.startswith("db_")})
                 with patch.object(release, "intraday_hotfix", return_value=True):
-                    if edit:
+                    if edit not in allowed:
                         with self.assertRaises(release.ReleaseGateError):
                             release.require_prepare_state(sample)
                     else:

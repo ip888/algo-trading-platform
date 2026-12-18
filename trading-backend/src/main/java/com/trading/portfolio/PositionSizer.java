@@ -55,6 +55,14 @@ final class PositionSizer {
     /** Skip this entry. {@code reason} is for diagnostics only — already logged by the sizer. */
     record Halt(String reason) implements Result {}
 
+    /** Convert a dollar budget to shares before applying it to a share quantity. */
+    static double capQuantityToNotional(double requestedShares, double budgetDollars, double price) {
+        if (!Double.isFinite(requestedShares) || requestedShares <= 0.0
+                || !Double.isFinite(budgetDollars) || budgetDollars <= 0.0
+                || !Double.isFinite(price) || price <= 0.0) return 0.0;
+        return Math.min(requestedShares, budgetDollars / price);
+    }
+
     private final Config config;
     private final TradeDatabase database;
     private final ResilientBrokerClient client;
@@ -112,6 +120,10 @@ final class PositionSizer {
                      double currentVix, MarketRegime regime, Double[] scalpOverrides,
                      String profilePrefix) {
 
+        if (!Double.isFinite(equity) || equity <= 0 || !Double.isFinite(currentPrice)
+                || currentPrice <= 0 || !Double.isFinite(buyingPower) || buyingPower <= 0) {
+            return new Halt("invalid or unavailable sizing funds");
+        }
         double availableCapital = equity;
 
         // ========== POSITION SIZING ==========
@@ -161,8 +173,8 @@ final class PositionSizer {
                 double maxCorrelation = maxCorrelationFn.applyAsDouble(symbol);
                 adaptiveSize = adaptivePositionSizer.adjustForCorrelation(adaptiveSize, maxCorrelation);
 
-                // Use adaptive size instead of basic size
-                positionSize = Math.min(positionSize, adaptiveSize);
+                // Adaptive sizing returns dollars; the risk manager returns shares.
+                positionSize = capQuantityToNotional(positionSize, adaptiveSize, currentPrice);
 
                 logger.info("{} {}: 📊 PHASE 3 - Adaptive sizing: ${} (ML:{} VIX:{} Corr:{})",
                     profilePrefix, symbol, String.format("%.2f", positionSize), String.format("%.1f", mlScore), String.format("%.1f", currentVix), String.format("%.2f", maxCorrelation));
@@ -180,12 +192,13 @@ final class PositionSizer {
             }
         }
 
-        // Hard cap: never commit more cash than available buying power to avoid broker rejection
-        if (positionSize > buyingPower * 0.95) {
-            logger.debug("{} {}: Position size ${} capped to buying power ${}",
-                profilePrefix, symbol, String.format("%.2f", positionSize), String.format("%.2f", buyingPower * 0.95));
-            positionSize = buyingPower * 0.95;
+        // Buying power is a dollar budget, not a share quantity. Preserve the existing 5% buffer.
+        double cappedByBuyingPower = capQuantityToNotional(positionSize, buyingPower * 0.95, currentPrice);
+        if (cappedByBuyingPower < positionSize) {
+            logger.debug("{} {}: Position size {} shares capped to {} shares by buying power",
+                profilePrefix, symbol, positionSize, cappedByBuyingPower);
         }
+        positionSize = cappedByBuyingPower;
 
         logger.info("{} {}: 💰 Position sizing: Equity=${}, Calculated={} shares",
             profilePrefix, symbol,
@@ -394,7 +407,7 @@ final class PositionSizer {
                 atrSizer.setAdaptiveManager(adaptiveManager);
                 double volTargetedSize = atrSizer.calculateAtrPositionSize(
                     symbol, availableCapital, currentPrice, stopLoss);
-                if (volTargetedSize > 0) {
+                if (Double.isFinite(volTargetedSize) && volTargetedSize > 0) {
                     double prev = positionSize;
                     positionSize = Math.min(positionSize, volTargetedSize);
                     logger.info("{} {}: ATR vol-targeted sizing: {} → {} shares (risk={}%)",
@@ -402,9 +415,12 @@ final class PositionSizer {
                         String.format("%.3f", prev),
                         String.format("%.3f", positionSize),
                         String.format("%.2f", config.getAtrSizingRiskPercent() * 100.0));
+                } else {
+                    return new Halt("ATR risk budget cannot support entry");
                 }
             } catch (Exception e) {
                 logger.debug("{} ATR sizing failed for {}: {}", profilePrefix, symbol, e.getMessage());
+                return new Halt("ATR sizing unavailable");
             }
         }
 
@@ -417,7 +433,7 @@ final class PositionSizer {
                 AdvancedPositionSizer riskSizer = new AdvancedPositionSizer(config, database);
                 riskSizer.setAdaptiveManager(adaptiveManager);
                 double riskParitySize = riskSizer.calculateAtrPositionSize(symbol, availableCapital, currentPrice, stopLoss);
-                if (riskParitySize > 0) {
+                if (Double.isFinite(riskParitySize) && riskParitySize > 0) {
                     double prev = positionSize;
                     positionSize = Math.min(positionSize, riskParitySize);
                     logger.info("{} {}: risk-parity sizing: {} -> {} shares (risk={}%, stop={}%)",
@@ -425,9 +441,12 @@ final class PositionSizer {
                         String.format("%.3f", prev), String.format("%.3f", positionSize),
                         String.format("%.2f", config.getAtrSizingRiskPercent() * 100.0),
                         String.format("%.2f", (currentPrice - stopLoss) / currentPrice * 100.0));
+                } else {
+                    return new Halt("risk-parity budget cannot support entry");
                 }
             } catch (Exception e) {
                 logger.debug("{} Risk-parity sizing failed for {}: {}", profilePrefix, symbol, e.getMessage());
+                return new Halt("risk-parity sizing unavailable");
             }
         }
 
@@ -468,6 +487,12 @@ final class PositionSizer {
             }
         }
 
+        // The final cap is authoritative after every sizing adjustment.
+        positionSize = capQuantityToNotional(positionSize, buyingPower * 0.95, currentPrice);
+        if (positionSize <= 0 || !Double.isFinite(stopLoss) || stopLoss <= 0 || stopLoss >= currentPrice
+                || !Double.isFinite(takeProfit) || takeProfit <= currentPrice) {
+            return new Halt("invalid final quantity or bracket levels");
+        }
         return new Sized(positionSize, stopLoss, takeProfit);
     }
 }

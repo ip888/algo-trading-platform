@@ -9,7 +9,7 @@ import static org.mockito.Mockito.*;
 
 class AdaptiveSizingBoundariesTest {
     private Config config(boolean enabled, double maximum) {
-        Config config = mock(Config.class);
+        Config config = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(config.isPositionSizingAutoTuningEnabled()).thenReturn(enabled);
         when(config.getPositionSizingKellyFraction()).thenReturn(maximum);
         when(config.getPositionSizingMaxPercent()).thenReturn(maximum);
@@ -18,7 +18,7 @@ class AdaptiveSizingBoundariesTest {
 
     @Test
     void highWinRateCannotRaiseConfiguredCeilings() {
-        TradeDatabase db = mock(TradeDatabase.class);
+        TradeDatabase db = mock(TradeDatabase.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(db.getTradeStatistics()).thenReturn(new TradeDatabase.TradeStatistics(40, .70, 1.0));
         AdaptiveParameterManager manager = new AdaptiveParameterManager(config(true, .07), db);
         manager.forceEvaluation();
@@ -28,7 +28,7 @@ class AdaptiveSizingBoundariesTest {
 
     @Test
     void minimumTuningFloorCannotIncreaseSmallConfiguredCeilingsOnPoorPerformance() {
-        TradeDatabase db = mock(TradeDatabase.class);
+        TradeDatabase db = mock(TradeDatabase.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(db.getTradeStatistics()).thenReturn(new TradeDatabase.TradeStatistics(40, .30, -1.0));
         AdaptiveParameterManager manager = new AdaptiveParameterManager(config(true, .04), db);
         manager.forceEvaluation();
@@ -38,7 +38,7 @@ class AdaptiveSizingBoundariesTest {
 
     @Test
     void explicitOptOutKeepsConfiguredSizeEvenWithPoorPerformance() {
-        TradeDatabase db = mock(TradeDatabase.class);
+        TradeDatabase db = mock(TradeDatabase.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(db.getTradeStatistics()).thenReturn(new TradeDatabase.TradeStatistics(40, .30, -1.0));
         AdaptiveParameterManager manager = new AdaptiveParameterManager(config(false, .25), db);
         manager.forceEvaluation();

@@ -17,9 +17,10 @@ class AdvancedPositionSizerLimitsTest {
 
     @BeforeEach
     void setUp() {
-        config = mock(Config.class);
-        database = mock(TradeDatabase.class);
-        adaptive = mock(AdaptiveParameterManager.class);
+        config = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        database = mock(TradeDatabase.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        adaptive = mock(AdaptiveParameterManager.class,
+            withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(config.getPositionSizingMethod()).thenReturn("FIXED");
         when(config.getSmartCapitalReservePercent()).thenReturn(.01);
         when(config.getPositionSizingFixedPercent()).thenReturn(.25);

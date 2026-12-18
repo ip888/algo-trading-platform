@@ -40,8 +40,11 @@ class ReleaseGatesTest(unittest.TestCase):
                 ("UPDATE broker_exit_intents SET trade_id=2", True, False),
                 ("UPDATE broker_entry_intents SET intended_qty=2", True, False),
                 ("INSERT INTO trades SELECT * FROM trades", True, False),
-                ("UPDATE broker_entry_intents SET state='SUBMITTING'", False, False),
-                ("UPDATE broker_exit_intents SET state='SUBMITTING'", False, False),
+                ("UPDATE broker_entry_intents SET state='SUBMITTING'", True, False),
+                ("UPDATE broker_exit_intents SET state='SUBMITTING'", True, False),
+                ("UPDATE broker_entry_intents SET state=NULL", True, False),
+                ("UPDATE broker_exit_intents SET state='UNKNOWN'", True, False),
+                ("UPDATE broker_exit_intents SET client_order_id=''", False, False),
                 ("UPDATE trades SET status=NULL", False, False),
                 ("DROP TABLE broker_entry_intents", None, None)):
             with self.subTest(edit=edit):

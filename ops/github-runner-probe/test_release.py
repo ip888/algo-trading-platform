@@ -12,6 +12,47 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_hotfix_is_bound_to_exact_main_push_and_only_relaxes_session(self):
+        sha = "a" * 40
+        ref = "refs/heads/main"
+        event = dict(ref=ref, after=sha, head_commit=dict(id=sha, message="[intraday-hotfix] restore"))
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {
+                "GITHUB_JOB": "production-deploy", "GITHUB_EVENT_NAME": "push",
+                "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_PATH": root + "/event"}):
+            path = Path(root) / "event"
+            self.assertFalse(release.intraday_hotfix())
+            for bad in ({}, {"after": "b"*40}, {"ref": "refs/heads/dev"},
+                        {"head_commit": dict(id=sha, message="normal")}):
+                path.write_text(json.dumps({**event, **bad} if bad else {}))
+                self.assertFalse(release.intraday_hotfix())
+            path.write_text(json.dumps(event))
+            good = self.wait_sample(alpaca_market_open=True)
+            release.require_prepare_state(good)
+            for key in good:
+                for value in (None, 1, "true", False):
+                    if key == "alpaca_market_open" and value is False:
+                        continue
+                    with self.subTest(key=key, value=value), self.assertRaises(release.ReleaseGateError):
+                        release.require_prepare_state({**good, key: value})
+            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "pull_request"}):
+                self.assertFalse(release.intraday_hotfix())
+
+    @patch("release.intraday_hotfix", return_value=True)
+    @patch("release.time.sleep")
+    def test_hotfix_waits_only_for_known_transient_journal(self, sleep, mode):
+        good = self.wait_sample(alpaca_market_open=True)
+        pending = {**good, "db_broker_intents_clear": False}
+        with patch.object(release, "credentials", return_value=("t", [self.machine()])), patch.object(
+                release, "execute", side_effect=[pending, good]) as run:
+            release.await_preflight("t", [self.machine()], "readonly")
+            self.assertEqual(run.call_count, 2)
+        for value, count, label in ((None, 1, "unknown"), (False, 5, "nonempty")):
+            with patch.object(release, "credentials", return_value=("t", [self.machine()])), patch.object(
+                    release, "execute", return_value={**good, "db_broker_intents_clear": value}) as run:
+                with self.assertRaisesRegex(release.ReleaseGateError, label):
+                    release.await_preflight("t", [self.machine()], "readonly")
+                self.assertEqual(run.call_count, count)
+
     @patch("release.time.sleep")
     def test_stopped_machine_is_never_started_by_preflight(self, sleep):
         machine = dict(self.machine(), state="stopped")
@@ -613,5 +654,6 @@ class ReleaseGatesTest(unittest.TestCase):
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):
             with self.subTest(reply=reply), patch.object(probe, "http", return_value=(200, reply)), self.assertRaises(RuntimeError):
                 release.execute("dummy-token", self.machine(), "print('test')")
+
 
 

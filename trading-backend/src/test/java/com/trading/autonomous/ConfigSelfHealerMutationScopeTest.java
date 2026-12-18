@@ -33,7 +33,7 @@ class ConfigSelfHealerMutationScopeTest {
     private final Config config = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
     private final ErrorDetector detector = mock(ErrorDetector.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
     private final TradeDatabase db = mock(TradeDatabase.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
-    private final SandboxTester sandbox = mock(SandboxTester.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+    private final OfflineSandboxTestCapability sandbox = mock(OfflineSandboxTestCapability.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
 
     private ConfigSelfHealer create(ExecutorService worker) throws Exception {
         Files.writeString(temp.resolve("test.properties"), ORIGINAL);
@@ -68,11 +68,38 @@ class ConfigSelfHealerMutationScopeTest {
                 assertNull(result.appliedAdjustments());
                 assertEquals(ORIGINAL, Files.readString(temp.resolve("test.properties")));
                 assertEquals(PRIOR_BACKUP, Files.readString(temp.resolve("backup.properties")));
-                assertEquals(0, healer.getStatistics().get("totalHeals"));
                 verifyNoInteractions(db, detector, sandbox, config);
+                assertEquals(0, healer.getStatistics().get("totalHeals"));
             }
         } finally {
             releaseBlocker.countDown();
+            healer.shutdown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test void unverifiedRealSandboxDefersBeforeAnyFileOrDatabaseMutation() throws Exception {
+        var worker = Executors.newSingleThreadExecutor();
+        var realSandbox = new SandboxTester(temp.resolve("never-launch.jar"));
+        Files.writeString(temp.resolve("test.properties"), ORIGINAL);
+        Files.writeString(temp.resolve("backup.properties"), PRIOR_BACKUP);
+        var healer = new ConfigSelfHealer(config, detector, db, temp.resolve("test.properties"),
+                temp.resolve("backup.properties"), realSandbox, worker, () -> null);
+        try {
+            var result = healer.heal(ANALYSIS).get(5, TimeUnit.SECONDS);
+            assertFalse(result.success());
+            assertEquals(SandboxTester.OFFLINE_SANDBOX_UNVERIFIED, result.message());
+            assertNull(result.appliedAdjustments());
+            assertEquals(ORIGINAL, Files.readString(temp.resolve("test.properties")));
+            assertEquals(PRIOR_BACKUP, Files.readString(temp.resolve("backup.properties")));
+            assertEquals(0, healer.getStatistics().get("totalHeals"));
+            assertEquals(false, healer.getStatistics().get("offlineSandboxVerified"));
+            assertEquals(false, healer.getStatistics().get("canHeal"));
+            verifyNoInteractions(db, detector, config);
+            try (var lease = MutationAdmissionFixture.freeze()) {
+                assertNotNull(lease);
+            }
+        } finally {
             healer.shutdown();
             worker.shutdownNow();
         }
@@ -82,6 +109,8 @@ class ConfigSelfHealerMutationScopeTest {
         var worker = Executors.newSingleThreadExecutor();
         var healer = create(worker);
         try {
+            // Test-only fake capability; the real implementation never authorizes this path.
+            when(sandbox.isOfflineExecutionVerified()).thenReturn(true);
             when(sandbox.testConfigChange(anyMap(), eq("SYNTHETIC"))).thenAnswer(call -> {
                 MutationAdmissionFixture.assertCurrentThreadAdmitted();
                 assertTrue(Files.readString(temp.resolve("test.properties")).contains("synthetic.feature=false"));
@@ -115,6 +144,8 @@ class ConfigSelfHealerMutationScopeTest {
         var worker = Executors.newSingleThreadExecutor();
         var healer = create(worker);
         try {
+            // Test-only fake capability; the real implementation never authorizes this path.
+            when(sandbox.isOfflineExecutionVerified()).thenReturn(true);
             when(sandbox.testConfigChange(anyMap(), eq("SYNTHETIC"))).thenAnswer(call -> {
                 MutationAdmissionFixture.assertCurrentThreadAdmitted();
                 return java.util.concurrent.CompletableFuture.completedFuture(

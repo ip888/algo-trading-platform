@@ -20,14 +20,16 @@ import java.util.function.Supplier;
 
 /**
  * Autonomous configuration-based self-healing system.
- * Detects errors, applies fixes, tests in sandbox, then promotes to production.
+ * Automatic configuration healing requires a verified offline sandbox.
+ * The real sandbox implementation currently refuses execution until isolation
+ * is proven; detection remains available, but no live configuration is edited.
  */
 public class ConfigSelfHealer {
     private static final Logger logger = LoggerFactory.getLogger(ConfigSelfHealer.class);
 
     private final Config config;
     private final ErrorDetector errorDetector;
-    private final SandboxTester sandboxTester;
+    private final OfflineSandboxTestCapability sandboxTester;
     private final TradeDatabase database;
     private final Path configPath;
     private final Path backupPath;
@@ -52,7 +54,7 @@ public class ConfigSelfHealer {
     // Package-private dependency seam for isolated tests: no production files,
     // sandbox process, or notification requests are needed to test admission.
     ConfigSelfHealer(Config config, ErrorDetector errorDetector, TradeDatabase database,
-                     Path configPath, Path backupPath, SandboxTester sandboxTester,
+                     Path configPath, Path backupPath, OfflineSandboxTestCapability sandboxTester,
                      ExecutorService sandboxExecutor, Supplier<String> ntfyTopic) {
         this.config = config;
         this.errorDetector = errorDetector;
@@ -65,7 +67,7 @@ public class ConfigSelfHealer {
 
         logger.info("🔧 ConfigSelfHealer initialized (Max heals: {}/hour, {}/total)",
             MAX_HEALS_PER_HOUR, MAX_TOTAL_HEALS);
-        logger.info("🧪 Full sandbox testing enabled");
+        logger.info("Self-healing requires verified offline sandbox isolation");
     }
     
     /**
@@ -95,6 +97,13 @@ public class ConfigSelfHealer {
                 return new HealResult(false, ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED, null);
             }
             try (var scope = admitted.orElseThrow()) {
+                // A denied offline capability is not a failed heal attempt.
+                // Return before backup, live config writes, rollback, audit,
+                // attempt counters, or notification of applied configuration.
+                if (!sandboxTester.isOfflineExecutionVerified()) {
+                    logger.warn("Self-healing deferred: offline sandbox isolation not verified");
+                    return new HealResult(false, SandboxTester.OFFLINE_SANDBOX_UNVERIFIED, null);
+                }
                 return healAdmitted(analysis);
             }
         }, sandboxExecutor);
@@ -230,10 +239,10 @@ public class ConfigSelfHealer {
      * Returns true if test passes, false otherwise.
      */
     private boolean testInSandbox(ErrorDetector.ErrorAnalysis analysis) {
-        logger.info("🧪 Testing fix in FULL SANDBOX (isolated bot instance for 60s)...");
+        logger.info("Testing fix using verified offline sandbox capability");
         
         try {
-            // Use full sandbox tester
+            // Test through the admitted offline capability
             CompletableFuture<SandboxTester.TestResult> testFuture = 
                 sandboxTester.testConfigChange(
                     analysis.pattern().configAdjustments(),
@@ -362,7 +371,9 @@ public class ConfigSelfHealer {
         stats.put("totalHeals", totalHeals);
         stats.put("maxHeals", MAX_TOTAL_HEALS);
         stats.put("recentHeals", healHistory.size());
-        stats.put("canHeal", canHeal());
+        boolean offlineVerified = sandboxTester.isOfflineExecutionVerified();
+        stats.put("offlineSandboxVerified", offlineVerified);
+        stats.put("canHeal", offlineVerified && canHeal());
         return stats;
     }
     

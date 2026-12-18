@@ -2377,7 +2377,8 @@ public class ProfileManager implements Runnable {
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var history = client.getOrderHistory(lot.symbol(), 50);
-                    if (history == null || !history.isArray() || !Double.isFinite(lot.quantity())
+                    if (history == null || !history.isArray() || history.size() >= 50
+                            || !Double.isFinite(lot.quantity())
                             || lot.quantity() <= 0 || lot.entryTime() == null) continue;
                     // History is only a migration fallback. Never trust the request's symbol
                     // filter or pick the first of multiple possible executions.
@@ -2386,14 +2387,22 @@ public class ProfileManager implements Runnable {
                     boolean ambiguous = false;
                     Instant sampledAt = Instant.now();
                     for (var order : history) {
-                        if (!"sell".equals(order.path("side").textValue())
-                                || !"filled".equals(order.path("status").textValue())) continue;
+                        if ("buy".equals(order.path("side").textValue())) continue;
                         try {
+                            // Canceled orders can still include executions. Ignore only proven
+                            // zero-fill terminal sells or executions strictly before entry.
+                            String status = order.path("status").asText("");
+                            if (!"sell".equals(order.path("side").textValue())) {
+                                ambiguous = true;
+                                break;
+                            }
+                            if (("canceled".equals(status) || "expired".equals(status) || "rejected".equals(status))
+                                    && new BigDecimal(order.path("filled_qty").asText()).signum() == 0) continue;
                             Instant time = Instant.parse(order.path("filled_at").asText());
                             if (time.isBefore(lot.entryTime())) continue;
                             var expected = BigDecimal.valueOf(lot.quantity());
                             double price = new BigDecimal(order.path("filled_avg_price").asText()).doubleValue();
-                            if (fillTime != null || time.isAfter(sampledAt)
+                            if (!"filled".equals(status) || fillTime != null || time.isAfter(sampledAt)
                                     || !lot.symbol().equals(order.path("symbol").textValue())
                                     || !Double.isFinite(price) || price <= 0
                                     || expected.compareTo(new BigDecimal(order.path("filled_qty").asText())) != 0

@@ -398,7 +398,8 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "foreign", "missing", "almost", "nan", "duplicate", "requested", "invalidPrice", "future"})
+            "foreign", "missing", "almost", "nan", "duplicate", "requested", "invalidPrice", "future",
+            "canceledPartial", "fullPage"})
     void unsafeLegacyHistoryCannotCloseLotOrClearUrgentIncident(String kind) throws Exception {
         setUpOrphan("ORCL", 107.66, 2.0);
         var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);
@@ -414,6 +415,11 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
             case "almost" -> sell.put("filled_qty","1.9999999");
             case "nan" -> sell.put("filled_qty","NaN");
             case "duplicate" -> history.add(sell.deepCopy().put("id","another"));
+            case "canceledPartial" -> history.add(sell.deepCopy().put("status","canceled")
+                    .put("filled_qty","1").put("filled_at","2026-01-01T14:59:00Z"));
+            case "fullPage" -> {
+                for (int i = 1; i < 50; i++) history.addObject().put("symbol","ORCL").put("side","buy");
+            }
             case "requested" -> sell.put("qty","3");
             case "invalidPrice" -> sell.put("filled_avg_price","NaN");
             case "future" -> sell.put("filled_at",Instant.now().plusSeconds(3600).toString());

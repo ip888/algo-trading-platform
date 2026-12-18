@@ -1,0 +1,33 @@
+{
+  "source": "synthetic",
+  "provenance": "Invented demonstration (not Alpaca data; no financial account information)",
+  "policy": {
+    "initial_capital": 10000,
+    "configured_max": 0.25,
+    "baseline_effective_max": 0.12,
+    "min_position": 0.005,
+    "per_trade_risk": 0.0125,
+    "aggregate_risk": 0.025,
+    "gross_limit": 0.8,
+    "reserve": 0.1,
+    "spread_slippage_bps": 5,
+    "fee_bps": 2,
+    "qty_step": 0.001,
+    "max_positions": 4
+  },
+  "timeline": [
+    {"at":"2026-01-05T15:00:00Z", "marks":{"A":100,"B":100,"C":50,"D":100}, "pending_notional":100,"pending_stop_risk":10,
+      "candidates":[
+        {"id":"a","symbol":"A","approved":true,"stop":98,"requested_equity_fraction":0.3},
+        {"id":"b","symbol":"B","approved":true,"stop":90,"requested_equity_fraction":0.3},
+        {"id":"c","symbol":"C","approved":false,"stop":49,"requested_equity_fraction":0.3},
+        {"id":"d","symbol":"D","approved":true,"stop":99,"requested_equity_fraction":0.3}]},
+    {"at":"2026-01-05T16:00:00Z", "marks":{"A":102,"B":96,"D":100}, "pending_notional":100,"pending_stop_risk":10,
+      "exits":[{"id":"a","fraction":0.5},{"id":"b","fraction":1}]},
+    {"at":"2026-01-05T17:00:00Z", "marks":{"A":103,"D":99, "E":50}, "pending_notional":100,"pending_stop_risk":10,
+      "exits":[{"id":"d","fraction":1}],
+      "candidates":[{"id":"e","symbol":"E","approved":true,"stop":49,"requested_equity_fraction":0.3}]},
+    {"at":"2026-01-05T19:00:00Z", "marks":{"A":100,"E":49}, "pending_notional":0,"pending_stop_risk":0,
+      "exits":[{"id":"a","fraction":1},{"id":"e","fraction":1}]}
+  ]
+}

@@ -13,6 +13,17 @@ import static org.mockito.Mockito.*;
 class DurableSellReconciliationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    /** Mock a full broker order identity; no live transport calls are made. */
+    private static com.fasterxml.jackson.databind.node.ObjectNode trackedOrder(String clientOrderId, String fields)
+            throws Exception {
+        return ((com.fasterxml.jackson.databind.node.ObjectNode) JSON.readTree(fields))
+                .put("id", "broker-" + clientOrderId)
+                .put("client_order_id", clientOrderId)
+                .put("symbol", "SPY")
+                .put("side", "sell")
+                .put("qty", "2");
+    }
+
     private static void recordOpenLot(TradeDatabase db) {
         db.recordTrade("SPY", "buy", "MAIN", "alpaca", java.time.Instant.parse("2026-12-04T16:00:00Z"),
                 490, 2, 485, 500);
@@ -62,7 +73,7 @@ class DurableSellReconciliationTest {
                     anyString(), anyString(), any(), anyString());
             when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> {
                 assertFalse(freeze.get().isDone());
-                return JSON.readTree("""
+                return trackedOrder(invocation.getArgument(0), """
                     {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
                     """);
             });
@@ -109,7 +120,7 @@ class DurableSellReconciliationTest {
             BrokerClient broker = mock(BrokerClient.class,
                 withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
             when(broker.getOrderByClientOrderId("atp_sell_excess"))
-                .thenReturn(JSON.readTree("""
+                .thenReturn(trackedOrder("atp_sell_excess", """
                     {"status":"filled","filled_qty":"3","filled_avg_price":"490.00"}
                     """));
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
@@ -120,6 +131,8 @@ class DurableSellReconciliationTest {
                 assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
                 assertNotEquals("CONSUMED", db.getBrokerExitIntent("alpaca", "SPY").state());
             }
+            assertTrue(db.consumeBrokerExitFill("alpaca", "SPY", "atp_sell_excess"));
+            assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
             verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
                 anyString(), anyString(), any(), anyString());
         }
@@ -148,13 +161,13 @@ class DurableSellReconciliationTest {
         try (var db = new TradeDatabase(dbPath)) {
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
             client.enableDurableSellSafety(db, "alpaca");
-            when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+            when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> trackedOrder(invocation.getArgument(0), """
                 {"status":"new","filled_qty":"0"}
                 """));
             assertThrows(IllegalStateException.class,
                 () -> client.placeOrder("SPY", 2.0, "sell", "market", "day", null));
 
-            when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+            when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> trackedOrder(invocation.getArgument(0), """
                 {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
                 """));
             assertDoesNotThrow(() ->
@@ -168,6 +181,101 @@ class DurableSellReconciliationTest {
         }
         verify(broker, times(1)).placeOrderTracked(eq("SPY"), eq(2.0), eq("sell"),
             eq("market"), eq("day"), isNull(), anyString());
+    }
+
+    @Test
+    void singleCaseVariantPositionDoesNotPermitNewSell(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("case-position.db").toString())) {
+            recordOpenLot(db);
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getPositions()).thenReturn(java.util.List.of(
+                    new com.trading.api.model.Position("spy", 2, 980, 490, 0)));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            assertThrows(IllegalStateException.class,
+                    () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertNull(db.getBrokerExitIntent("alpaca", "SPY"));
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "symbol,SPY-other", "symbol,spy", "client_order_id,other", "side,buy", "qty,3", "id,''"
+    })
+    void wrongOrMissingSellIdentityCannotConsumeOrSupplyFillPrice(String field, String value, @TempDir Path dir)
+            throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("mismatched-order.db").toString())) {
+            recordOpenLot(db);
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "tracked", 2));
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            var response = trackedOrder("tracked", """
+                    {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
+                    """).put(field, value);
+            when(broker.getOrderByClientOrderId("tracked")).thenReturn(response);
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            assertThrows(IllegalStateException.class,
+                    () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertEquals("SUBMITTING", db.getBrokerExitIntent("alpaca", "SPY").state());
+            // Simulate a previously consumed journal to exercise the price
+            // helper's independent broker identity check.
+            assertTrue(db.consumeBrokerExitFill("alpaca", "SPY", "tracked"));
+            assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"canceled,0", "partially_filled,1"})
+    void mismatchedTerminalOrPartialEvidenceCannotModifyIntent(String status, String filled, @TempDir Path dir)
+            throws Exception {
+        Path file = dir.resolve("wrong-execution.db");
+        try (var db = new TradeDatabase(file.toString())) {
+            recordOpenLot(db);
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "tracked", 2));
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getOrderByClientOrderId("tracked")).thenReturn(trackedOrder("wrong", """
+                    {"status":"%s","filled_qty":"%s","filled_avg_price":"490.00"}
+                    """.formatted(status, filled)));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            assertThrows(IllegalStateException.class,
+                    () -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertEquals("tracked", db.getBrokerExitIntent("alpaca", "SPY").clientOrderId());
+            try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + file);
+                 var stmt = conn.prepareStatement("SELECT observed_fill_qty FROM broker_exit_intents WHERE client_order_id='tracked'");
+                 var rows = stmt.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(0.0, rows.getDouble(1));
+            }
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+        }
+    }
+
+    @Test
+    void residualCallerCannotConsumeDifferentHistoricalFullFill(@TempDir Path dir) throws Exception {
+        try (var db = new TradeDatabase(dir.resolve("historical-fill.db").toString())) {
+            recordOpenLot(db);
+            assertTrue(db.claimBrokerExitIntent("alpaca", "SPY", "tracked", 2));
+            BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+            when(broker.getOrderByClientOrderId("tracked")).thenReturn(trackedOrder("tracked", """
+                    {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
+                    """));
+            var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
+            client.enableDurableSellSafety(db, "alpaca");
+            assertThrows(IllegalStateException.class,
+                    () -> client.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
+            assertEquals("SUBMITTING", db.getBrokerExitIntent("alpaca", "SPY").state());
+            assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
+            assertDoesNotThrow(() -> client.placeOrderDirect("SPY", 2, "sell", "market", "day", null));
+            assertEquals(490.0, client.getConfirmedSellFillPrice("SPY"));
+            verify(broker, never()).placeOrderTracked(anyString(), anyDouble(), anyString(),
+                    anyString(), anyString(), any(), anyString());
+        }
     }
 
     @Test
@@ -194,7 +302,7 @@ class DurableSellReconciliationTest {
             BrokerClient broker = mock(BrokerClient.class,
                 withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
             when(broker.getOrderByClientOrderId("atp_sell_no_price"))
-                .thenReturn(JSON.readTree("""
+                .thenReturn(trackedOrder("atp_sell_no_price", """
                     {"status":"filled","filled_qty":"2","filled_avg_price":null}
                     """));
             var client = new ResilientBrokerClient(broker, new SimpleMeterRegistry());
@@ -203,6 +311,8 @@ class DurableSellReconciliationTest {
             assertThrows(IllegalStateException.class, () ->
                 client.placeOrder("SPY",2.0,"sell","market","day",null));
             assertNotEquals("CONSUMED",db.getBrokerExitIntent("alpaca","SPY").state());
+            assertTrue(db.consumeBrokerExitFill("alpaca", "SPY", "atp_sell_no_price"));
+            assertThrows(IllegalStateException.class, () -> client.getConfirmedSellFillPrice("SPY"));
         }
     }
 
@@ -213,7 +323,7 @@ class DurableSellReconciliationTest {
             BrokerClient broker=mock(BrokerClient.class,withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
             when(broker.getPositions()).thenReturn(java.util.List.of(
                 new com.trading.api.model.Position("SPY",2.0,980.0,490.0,0.0)));
-            when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+            when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> trackedOrder(invocation.getArgument(0), """
                 {"status":"filled","filled_qty":"2","filled_avg_price":"490.00"}
                 """));
             var client=new ResilientBrokerClient(broker,new SimpleMeterRegistry());
@@ -231,7 +341,7 @@ class DurableSellReconciliationTest {
         BrokerClient broker = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         when(broker.getPositions()).thenReturn(java.util.List.of(
             new com.trading.api.model.Position("SPY", 2.0, 980.0, 490.0, 0.0)));
-        when(broker.getOrderByClientOrderId(anyString())).thenReturn(JSON.readTree("""
+        when(broker.getOrderByClientOrderId(anyString())).thenAnswer(invocation -> trackedOrder(invocation.getArgument(0), """
             {"status":"partially_filled","filled_qty":"1","filled_avg_price":%s}
             """.formatted(priceAvailable ? "489.50" : "null")));
         String clientOrderId;
@@ -252,13 +362,13 @@ class DurableSellReconciliationTest {
             assertThrows(IllegalStateException.class,
                 () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
             if (priceRecovered) {
-                when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(JSON.readTree("""
+                when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(trackedOrder(clientOrderId, """
                     {"status":"partially_filled","filled_qty":"1","filled_avg_price":"489.50"}
                     """));
                 assertThrows(IllegalStateException.class,
                     () -> restarted.placeOrderDirect("SPY", 1, "sell", "market", "day", null));
             }
-            when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(JSON.readTree("""
+            when(broker.getOrderByClientOrderId(clientOrderId)).thenReturn(trackedOrder(clientOrderId, """
                 {"status":"canceled","filled_qty":"0"}
                 """));
             assertThrows(IllegalStateException.class,

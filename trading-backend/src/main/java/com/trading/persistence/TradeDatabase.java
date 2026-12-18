@@ -2472,6 +2472,47 @@ public class TradeDatabase implements AutoCloseable {
 
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
 
+    // Negative-only gate: never use a case/space alias or an unknown broker to
+    // grant SELL authority. Canonical rows still require all exact claim checks.
+    private static final String UNAMBIGUOUS_BROKER_EXIT_IDENTITY = """
+            NOT EXISTS (SELECT 1 FROM (SELECT ? AS broker, ? AS symbol) requested
+              WHERE requested.broker IS NULL OR requested.symbol IS NULL
+                 OR requested.broker='' OR requested.symbol=''
+                 OR trim(requested.broker, ' ' || char(9,10,11,12,13)) IS NOT requested.broker COLLATE BINARY
+                 OR trim(requested.symbol, ' ' || char(9,10,11,12,13)) IS NOT requested.symbol COLLATE BINARY
+                 OR EXISTS (SELECT 1 FROM broker_exit_intents variant
+                      WHERE trim(variant.broker)=requested.broker COLLATE NOCASE
+                        AND trim(variant.symbol)=requested.symbol COLLATE NOCASE
+                        AND (variant.broker IS NOT requested.broker COLLATE BINARY
+                             OR variant.symbol IS NOT requested.symbol COLLATE BINARY))
+                 OR EXISTS (SELECT 1 FROM trades variant
+                      WHERE variant.status='OPEN' AND trim(variant.symbol)=requested.symbol COLLATE NOCASE
+                        AND (trim(variant.broker)=requested.broker COLLATE NOCASE
+                             OR variant.broker IS NULL OR trim(variant.broker)='')
+                        AND (variant.broker IS NOT requested.broker COLLATE BINARY
+                             OR variant.symbol IS NOT requested.symbol COLLATE BINARY))
+                 OR EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
+                      WHERE t.status='OPEN' AND trim(t.symbol)=requested.symbol COLLATE NOCASE
+                        AND (trim(t.broker)=requested.broker COLLATE NOCASE
+                             OR t.broker IS NULL OR trim(t.broker)='')))
+            """;
+
+    /** Deny-only check before generic durable SELL processing; never provides ownership. */
+    public boolean hasAmbiguousBrokerExitIntentIdentity(String broker, String symbol) {
+        long stamp = lock.readLock();
+        try (var ps = connection.prepareStatement("SELECT NOT " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            try (var rows = ps.executeQuery()) {
+                return !rows.next() || rows.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify durable SELL identity", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
     /**
      * Claim an exit only when the direct-close path can account for the whole lot.
      * A broker-native partial exit must be reconciled before submitting a direct residual SELL.
@@ -2487,15 +2528,14 @@ public class TradeDatabase implements AutoCloseable {
             INSERT OR IGNORE INTO broker_exit_intents(broker,symbol,client_order_id,quantity,state,trade_id)
             SELECT ?,?,?,?, 'SUBMITTING', (SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM trades
                     WHERE broker=? AND symbol=? AND status='OPEN')
-            WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
-                              WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
-              AND NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
+            WHERE NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
                     HAVING COUNT(*)=0
                         OR SUM(CASE WHEN t.observed_take_profit_id IS NOT NULL
                                      OR t.observed_take_profit_qty IS NOT 0.0
                                      OR COALESCE(t.observed_take_profit_avg_price,0)<>0 THEN 1 ELSE 0 END)>0
                         OR ABS(SUM(t.quantity-COALESCE(t.partial_qty_sold,0))-?)>0.0000001)
-            """ + (owner == null ? "" : " AND " + OWNED_OPEN_URGENT_LOT))) {
+            """ + " AND " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY
+                    + (owner == null ? "" : " AND " + OWNED_OPEN_URGENT_LOT))) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
@@ -2504,9 +2544,9 @@ public class TradeDatabase implements AutoCloseable {
             ps.setString(6, symbol);
             ps.setString(7, broker);
             ps.setString(8, symbol);
-            ps.setString(9, broker);
-            ps.setString(10, symbol);
-            ps.setDouble(11, quantity);
+            ps.setDouble(9, quantity);
+            ps.setString(10, broker);
+            ps.setString(11, symbol);
             if (owner != null) bindUrgentRetryOwner(ps, 12, broker, symbol, owner);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
@@ -2579,11 +2619,15 @@ public class TradeDatabase implements AutoCloseable {
             UPDATE broker_exit_intents SET state = 'CONSUMED'
             WHERE broker = ? AND symbol = ? AND client_order_id = ?
               AND state <> 'CONSUMED'
-            """ + (owner == null ? "" : " AND trade_id=? AND quantity=? AND " + OWNED_OPEN_URGENT_LOT))) {
+            """ + (owner == null ? " AND " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY
+                    : " AND trade_id=? AND quantity=? AND " + OWNED_OPEN_URGENT_LOT))) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
-            if (owner != null) {
+            if (owner == null) {
+                ps.setString(4, broker);
+                ps.setString(5, symbol);
+            } else {
                 ps.setLong(4, owner.lotId());
                 ps.setDouble(5, owner.quantity());
                 bindUrgentRetryOwner(ps, 6, broker, symbol, owner);

@@ -68,10 +68,14 @@ public class ResilientBrokerClient {
     public double getConfirmedSellFillPrice(String symbol) {
         var db = durableOrderDatabase;
         if (db == null) throw new IllegalStateException("Durable SELL accounting not configured");
+        requireUnambiguousSellIdentity(db, durableOrderBroker, symbol);
         var intent = db.getBrokerExitIntent(durableOrderBroker, symbol);
-        if (intent == null) throw new IllegalStateException("No tracked SELL intent for " + symbol);
+        if (intent == null || !"CONSUMED".equals(intent.state())) {
+            throw new IllegalStateException("No consumed SELL intent for " + symbol);
+        }
         var order = getOrderByClientOrderId(intent.clientOrderId());
-        if (order == null || !"filled".equals(order.path("status").asText(""))) {
+        if (!matchesTrackedSell(order, symbol, intent.clientOrderId(), intent.quantity(), false)
+                || !"filled".equals(order.path("status").asText(""))) {
             throw new IllegalStateException("Broker SELL not fully filled for " + symbol);
         }
         try {
@@ -81,6 +85,10 @@ public class ResilientBrokerClient {
                 || Math.abs(qty - intent.quantity()) > 0.0000001
                 || !Double.isFinite(price) || price <= 0.0) {
                 throw new IllegalStateException("Incomplete broker SELL fill for " + symbol);
+            }
+            requireUnambiguousSellIdentity(db, durableOrderBroker, symbol);
+            if (!intent.equals(db.getBrokerExitIntent(durableOrderBroker, symbol))) {
+                throw new IllegalStateException("SELL fill price ownership changed for " + symbol);
             }
             return price;
         } catch (NumberFormatException e) {
@@ -242,6 +250,7 @@ public class ResilientBrokerClient {
         final String executionType = "market";
         final String executionTif = "day";
         final Double executionLimit = null;
+        requireUnambiguousSellIdentity(db, broker, symbol);
         var intent = db.getBrokerExitIntent(broker, symbol);
         if (intent == null) {
             // A stale local position is never permission to sell shares that the
@@ -259,7 +268,8 @@ public class ResilientBrokerClient {
             var matchingPositions = brokerPositions.stream()
                 .filter(p -> symbol.equalsIgnoreCase(p.symbol()))
                 .toList();
-            if (matchingPositions.size() != 1 || !matchingPositions.getFirst().isConfirmedLong()) {
+            if (matchingPositions.size() != 1 || !symbol.equals(matchingPositions.getFirst().symbol())
+                    || !matchingPositions.getFirst().isConfirmedLong()) {
                 throw new IllegalStateException("SELL blocked: broker long position unconfirmed for " + symbol);
             }
             double brokerQty = matchingPositions.getFirst().quantity();
@@ -277,10 +287,11 @@ public class ResilientBrokerClient {
                     : db.claimBrokerExitIntent(broker, symbol, id, qty, owner)) {
                 intent = db.getBrokerExitIntent(broker, symbol);
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
-                if (owner != null && (!id.equals(intent.clientOrderId())
-                        || !db.matchesUrgentExitIntent(broker, symbol, id, owner))) {
-                    throw new IllegalStateException("Urgent retry lot changed after claim");
+                if (!id.equals(intent.clientOrderId())
+                        || (owner != null && !db.matchesUrgentExitIntent(broker, symbol, id, owner))) {
+                    throw new IllegalStateException("SELL intent ownership changed after claim");
                 }
+                requireUnambiguousSellIdentity(db, broker, symbol);
                 final String orderId = id;
                 // Track the delegate boundary, not the response. A transport failure
                 // after entering the delegate remains ambiguous.
@@ -326,13 +337,11 @@ public class ResilientBrokerClient {
         }
         // Never issue a second POST while the previous order is unresolved.
         var order = getOrderByClientOrderId(intent.clientOrderId());
-        if (owner != null && (order == null || !order.path("id").isTextual() || order.path("id").textValue().isBlank()
-                || !intent.clientOrderId().equals(order.path("client_order_id").textValue())
-                || !symbol.equals(order.path("symbol").textValue()) || !"sell".equals(order.path("side").textValue())
-                || !exactOwnedQuantity(order.path("qty"), owner.quantity())
-                || !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner))) {
-            throw new IllegalStateException("Urgent retry SELL evidence or lot ownership changed");
+        if (!matchesTrackedSell(order, symbol, intent.clientOrderId(), intent.quantity(), owner != null)
+                || (owner != null && !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner))) {
+            throw new IllegalStateException("SELL evidence or lot ownership changed; keep intent locked");
         }
+        requireUnambiguousSellIdentity(db, broker, symbol);
         String status = order.path("status").asText("");
         double filled;
         try {
@@ -343,6 +352,11 @@ public class ResilientBrokerClient {
         if ("filled".equals(status) && Double.isFinite(filled) && filled > 0.0
                 && (owner == null ? Math.abs(filled - intent.quantity()) <= 0.0000001
                                   : exactOwnedQuantity(order.path("filled_qty"), owner.quantity()))) {
+            // A different (e.g. residual) caller quantity is not proof that this
+            // full historical execution belongs to that caller's accounting.
+            if (!Double.isFinite(qty) || qty <= 0 || Math.abs(qty - intent.quantity()) > 0.0000001) {
+                throw new IllegalStateException("SELL caller quantity changed; await reconciliation");
+            }
             double price;
             try {
                 price=Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
@@ -387,6 +401,30 @@ public class ResilientBrokerClient {
             + " status=" + status + " filled=" + filled + "; awaiting broker terminal fill");
     }
 
+
+    /** Negative identity gate only; never grants permission to send or book a SELL. */
+    private static void requireUnambiguousSellIdentity(com.trading.persistence.TradeDatabase db, String broker, String symbol) {
+        if (db.hasAmbiguousBrokerExitIntentIdentity(broker, symbol)) {
+            throw new IllegalStateException("Ambiguous SELL journal or lot identity; keep intent locked");
+        }
+    }
+
+    /** Exact broker order identity before any fill, partial checkpoint or terminal release. */
+    private static boolean matchesTrackedSell(JsonNode order, String symbol, String clientOrderId,
+            double quantity, boolean exactQuantity) {
+        if (order == null || !order.path("id").isTextual() || order.path("id").textValue().isBlank()
+                || !clientOrderId.equals(order.path("client_order_id").textValue())
+                || !symbol.equals(order.path("symbol").textValue())
+                || !"sell".equals(order.path("side").textValue())
+                || !Double.isFinite(quantity) || quantity <= 0) return false;
+        if (exactQuantity) return exactOwnedQuantity(order.path("qty"), quantity);
+        try {
+            double observed = Double.parseDouble(order.path("qty").asText("NaN"));
+            return Double.isFinite(observed) && observed > 0 && Math.abs(observed - quantity) <= 0.0000001;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
 
     private static boolean exactOwnedQuantity(com.fasterxml.jackson.databind.JsonNode value, double quantity) {
         if (value == null || (!value.isNumber() && !value.isTextual())) return false;

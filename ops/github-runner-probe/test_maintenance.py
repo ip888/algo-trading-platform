@@ -27,7 +27,7 @@ class MaintenanceReleaseTest(unittest.TestCase):
                 age=1000+clock[0] if stale or clock[0]<6 else clock[0]-6
                 body={'components':{'Profile-ALPACA':age,'Main Loop':0}}
             elif path=='/api/health':body={'status':'healthy'}
-            else:body={'paused':state['paused']}
+            else:body={'paused':state['paused'],'maintenance':marker.exists()}
             return io.BytesIO(json.dumps(body).encode())
         output=io.StringIO()
         bytecode=b'public void run();\n runTradingCycle:()V\n TradingBot.beat:(String)V' if contract else b'public void run();\n TradingBot.beat:(String)V\n runTradingCycle:()V'

@@ -133,17 +133,22 @@ def intraday_hotfix(*, recovery=False):
 def require_prepare_state(result, *, handoff=False):
     if intraday_hotfix(recovery=True):
         require_health(result, flat=True)
-        if result.get("db_recovery_readable") is not True:
-            fail("SQLite recovery identity or submission state not verified")
+        # The three original EXISTS queries establish readable journals and lots.
+        # The additional recovery query validates row contents and joins against
+        # the target schema. Evaluate that only after the new process starts.
         for key in ("db_broker_intents_clear", "db_open_trades_clear", "db_exit_obligations_clear"):
             if type(result.get(key)) is not bool:
-                fail("SQLite recovery evidence unavailable")
+                fail("SQLite recovery query unavailable: " + key)
         if not handoff:
             # A paused startup may reconcile the journal. Only verified terminal
             # rows may remain before we hand control back to the operator.
             require_no_exit_obligations(result)
             if result["db_open_trades_clear"] is not True:
                 fail("SQLite recovery still has open lots")
+            if result.get("db_recovery_readable") is None:
+                fail("SQLite recovery linkage query unavailable")
+            if result.get("db_recovery_readable") is not True:
+                fail("SQLite recovery awaits valid broker and lot identities")
             if result.get("db_intents_terminal") is not True:
                 fail("SQLite recovery awaits terminal intent linkage")
     else:
@@ -259,7 +264,7 @@ def await_preflight(token, machines, source):
         if time.monotonic() >= deadline:
             fail("Preflight sample exceeded wait deadline")
         if (attempt < 4 and initial.get("db_broker_intents_clear") is False
-                and not (initial.get("db_recovery_readable") is True and intraday_hotfix(recovery=True))
+                and not intraday_hotfix(recovery=True)
                 and intraday_hotfix()):
             # Wait only while every other gate passes. Never mutate a journal.
             require_health(initial, flat=True)

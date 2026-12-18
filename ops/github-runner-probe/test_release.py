@@ -22,7 +22,12 @@ class ReleaseGatesTest(unittest.TestCase):
                 with self.assertRaises(release.ReleaseGateError):
                     release.require_prepare_state(pending)
             release.require_prepare_state({**sample, "db_intents_terminal": True})
-            for field in ("account_flat", "db_integrity_ok", "db_recovery_readable", "alpaca_clock_fresh"):
+            for value in (False, None, 1):
+                incomplete = {**sample, "db_recovery_readable": value, "db_intents_terminal": True}
+                release.require_prepare_state(incomplete, handoff=True)
+                with self.assertRaisesRegex(release.ReleaseGateError, "linkage query|lot identities"):
+                    release.require_prepare_state(incomplete)
+            for field in ("account_flat", "db_integrity_ok", "alpaca_clock_fresh"):
                 for bad in (None, False, 1):
                     with self.assertRaises(release.ReleaseGateError):
                         release.require_prepare_state({**sample, field: bad}, handoff=True)
@@ -39,6 +44,10 @@ class ReleaseGatesTest(unittest.TestCase):
                 ("UPDATE trades SET entry_client_order_id='other'", True, False),
                 ("UPDATE broker_exit_intents SET trade_id=2", True, False),
                 ("UPDATE broker_entry_intents SET intended_qty=2", True, False),
+                ("UPDATE broker_entry_intents SET broker='ALPACA'", True, False),
+                ("UPDATE broker_entry_intents SET broker='other'", False, False),
+                ("UPDATE trades SET broker='ALPACA'; UPDATE broker_entry_intents SET broker='ALPACA';"
+                 "UPDATE broker_exit_intents SET broker='ALPACA'", True, True),
                 ("INSERT INTO trades SELECT * FROM trades", True, False),
                 ("UPDATE broker_entry_intents SET state='SUBMITTING'", True, False),
                 ("UPDATE broker_exit_intents SET state='SUBMITTING'", True, False),

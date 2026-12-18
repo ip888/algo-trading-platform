@@ -105,15 +105,34 @@ def require_no_exit_obligations(result):
 def require_release_state(result):
     require_health(result, flat=True)
     if result.get("db_broker_intents_clear") is not True:
-        fail("Release requires verified empty SQLite broker intent journals")
+        reason = "nonempty" if result.get("db_broker_intents_clear") is False else "unknown"
+        fail("Release requires verified empty SQLite broker intent journals: " + reason)
     require_no_exit_obligations(result)
     if result.get("db_open_trades_clear") is not True:
         fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
+def intraday_hotfix():
+    """Only opt in for the specific push carrying this release request."""
+    if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != "refs/heads/main"
+            or os.getenv("GITHUB_JOB") != "production-deploy"):
+        return False
+    sha = os.getenv("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return False
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        head = event["head_commit"]
+        return (event["ref"] == "refs/heads/main" and event["after"] == sha == head["id"]
+                and head["message"].startswith("[intraday-hotfix] "))
+    except (OSError, KeyError, TypeError, AttributeError, ValueError):
+        return False
+
+
 def require_prepare_state(result):
     require_release_state(result)
-    if result.get("alpaca_market_open") is not False:
+    market = result.get("alpaca_market_open")
+    if market is not False and not (market is True and intraday_hotfix()):
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
     if result.get("alpaca_clock_fresh") is not True:
         fail("Release requires a fresh timezone-aware Alpaca clock sample")
@@ -222,6 +241,17 @@ def await_preflight(token, machines, source):
         initial = execute(token, machine, source)
         if time.monotonic() >= deadline:
             fail("Preflight sample exceeded wait deadline")
+        if (attempt < 4 and initial.get("db_broker_intents_clear") is False
+                and intraday_hotfix()):
+            # Wait only while every other gate passes. Never mutate a journal.
+            require_health(initial, flat=True)
+            require_no_exit_obligations(initial)
+            if (initial.get("db_open_trades_clear") is True
+                    and type(initial.get("alpaca_market_open")) is bool
+                    and initial.get("alpaca_clock_fresh") is True
+                    and initial.get("admin_token_configured") is True):
+                print("release_phase=waiting_for_reconciliation", flush=True)
+                continue
         if (attempt < 4 and initial.get("account_flat") is False
                 and initial.get("alpaca_market_open") is False
                 and initial.get("alpaca_clock_fresh") is True
@@ -382,4 +412,5 @@ if __name__ == "__main__":
         # Exception text from network/SQLite APIs can contain private data; do not print it.
         print(json.dumps({"release_failed": True, "error_type": type(error).__name__}))
         raise SystemExit(1)
+
 

@@ -2,6 +2,7 @@ package com.trading.ops;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.trading.api.AlpacaClient;
+import com.trading.api.ResilientBrokerClient;
 import com.trading.backtest.BacktestReportGenerator.BacktestReport;
 import com.trading.backtest.WalkForwardBacktestHarness;
 import com.trading.config.Config;
@@ -102,6 +103,20 @@ public final class WeeklyValidationJob {
 
     /** Runs immediately regardless of schedule. Exposed for the manual-trigger endpoint. */
     public synchronized Map<String, Object> runNow() {
+        var admitted = ResilientBrokerClient.tryBeginBackgroundMutationScope();
+        if (admitted.isEmpty()) {
+            // This is not a run attempt. In particular, do not advance the
+            // seven-day interval or overwrite the last completed report.
+            logger.info("Weekly validation deferred: mutation admission closed");
+            return Map.of("status", ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED,
+                    "success", false, "error", "Background job deferred; mutation admission closed");
+        }
+        try (var scope = admitted.orElseThrow()) {
+            return runAdmitted();
+        }
+    }
+
+    private Map<String, Object> runAdmitted() {
         var result = new LinkedHashMap<String, Object>();
         result.put("ranAt", Instant.now().toString());
         result.put("windowDays", BACKTEST_DAYS);
@@ -169,3 +184,4 @@ public final class WeeklyValidationJob {
 
     private static double round2(double v) { return Math.round(v * 100.0) / 100.0; }
 }
+

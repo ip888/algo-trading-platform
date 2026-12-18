@@ -4,12 +4,33 @@ import os
 from pathlib import Path
 import sqlite3
 import urllib.request
+from datetime import datetime, timezone
+
+def broker_clock_fresh(clock, now):
+    if not isinstance(clock, dict) or type(clock.get("is_open")) is not bool:
+        return False
+    raw = clock.get("timestamp")
+    if not isinstance(raw, str):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            return False
+        return abs((timestamp.astimezone(timezone.utc) - now).total_seconds()) <= 30
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 expected_maintenance_id = None
 result = {}
+connection = None
 try:
     connection = sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5)
     connection.execute("PRAGMA query_only=ON")
+    # SQLite/Python does not implicitly keep a transaction across SELECTs.
+    # Evaluate integrity, journals, lots and exit obligations on one read-only
+    # snapshot. Otherwise concurrent reconciliation can combine incompatible
+    # pre/post-write states into a falsely clear release gate.
+    connection.execute("BEGIN")
     result["db_readonly_opened"] = True
     result["db_integrity_ok"] = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
     result["db_trade_table_present"] = connection.execute(
@@ -22,9 +43,33 @@ try:
         ).fetchone()[0] == 1
     except sqlite3.Error:
         result["db_broker_intents_clear"] = None
-    connection.close()
+    # A flat broker account does not establish that the local inventory is reconciled.
+    # CANCELLED is an existing terminal trade status; any other nonterminal or
+    # unrecognized status (including NULL) remains an explicit release blocker.
+    try:
+        result["db_open_trades_clear"] = connection.execute(
+            "SELECT NOT EXISTS (SELECT 1 FROM trades WHERE status IS NULL OR status NOT IN ('CLOSED', 'CANCELLED'))"
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_open_trades_clear"] = None
+    # Separate flag: unresolved exits are never eligible for historical intent
+    # archive handling. Missing schema/evidence is UNKNOWN, not clear.
+    try:
+        result["db_exit_obligations_clear"] = connection.execute(
+            """SELECT NOT EXISTS (SELECT 1 FROM urgent_exit_incidents)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM protected_exit_amendments a
+                          LEFT JOIN trades t ON t.id = a.lot_id
+                          WHERE t.id IS NULL OR t.status IS NULL OR t.status <> 'CLOSED'
+                      )"""
+        ).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_exit_obligations_clear"] = None
 except Exception:
     result["db_readonly_opened"] = False
+finally:
+    if connection is not None:
+        connection.close()
 
 try:
     with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:
@@ -77,8 +122,10 @@ try:
         clock = get("/v2/clock")
         is_open = clock.get("is_open") if isinstance(clock, dict) else None
         result["alpaca_market_open"] = is_open if type(is_open) is bool else None
+        result["alpaca_clock_fresh"] = broker_clock_fresh(clock, datetime.now(timezone.utc))
     except Exception:
         result["alpaca_market_open"] = None
+        result["alpaca_clock_fresh"] = False
 except Exception:
     result["alpaca_live_read_access"] = False
 

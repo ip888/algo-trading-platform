@@ -68,9 +68,13 @@ final class RiskGate {
     private final ConcurrentHashMap<String, UrgentExit> urgentExitQueue = new ConcurrentHashMap<>();
 
     record UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt,
-                      Double strategyStop) {
+                      Double strategyStop, com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
         UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt) {
-            this(broker, symbol, quantity, reason, firstFailedAt, null);
+            this(broker, symbol, quantity, reason, firstFailedAt, null, null);
+        }
+
+        UrgentExit(String broker, String symbol, double quantity, String reason, long firstFailedAt, Double strategyStop) {
+            this(broker, symbol, quantity, reason, firstFailedAt, strategyStop, null);
         }
     }
 

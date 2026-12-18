@@ -245,7 +245,7 @@ public class TradeDatabase implements AutoCloseable {
                 CREATE TABLE IF NOT EXISTS protected_exit_amendments (
                     lot_id INTEGER PRIMARY KEY, parent_id TEXT NOT NULL, take_profit_id TEXT NOT NULL,
                     stop_id TEXT NOT NULL, client_id TEXT NOT NULL UNIQUE, replacement_id TEXT,
-                    target_price TEXT NOT NULL)
+                    target_price TEXT NOT NULL, root_take_profit_id TEXT)
                 """);
             stmt.execute("""
                 CREATE TABLE IF NOT EXISTS urgent_exit_incidents (
@@ -279,6 +279,8 @@ public class TradeDatabase implements AutoCloseable {
         }
 
         // Additive migrations — safe to re-run on existing DBs (duplicate-column errors ignored)
+        runMigration("ALTER TABLE protected_exit_amendments ADD COLUMN root_take_profit_id TEXT",
+            "Add original limit order anchor to protected exit amendments");
         runMigration("ALTER TABLE urgent_exit_incidents ADD COLUMN generation TEXT NOT NULL DEFAULT ''",
             "Add generation to urgent exit incidents");
         runMigration("ALTER TABLE trades ADD COLUMN profile TEXT",
@@ -1605,11 +1607,33 @@ public class TradeDatabase implements AutoCloseable {
 
     private boolean insertEntryIntent(String broker, String symbol, String clientOrderId, double quantity,
             double stopLoss, double takeProfit, SessionTripStore.Session session) {
+        // Recheck the one-position-per-symbol admission at the durable claim, not just
+        // from an earlier broker/DB snapshot. Alias and unknown-owner rows only veto;
+        // never normalize an identity into authorization or release a journal here.
         String insert = """
             INSERT OR IGNORE INTO broker_entry_intents(
                 broker, symbol, client_order_id, state, intended_qty, intended_stop, intended_take_profit)
             SELECT ?, ?, ?, 'SUBMITTING', ?, ?, ?
-            WHERE NOT EXISTS (SELECT 1 FROM urgent_exit_incidents WHERE broker = ? COLLATE NOCASE)
+            WHERE NOT EXISTS (SELECT 1 FROM urgent_exit_incidents
+                              WHERE trim(broker, ' ' || char(9,10,11,12,13)) = ? COLLATE NOCASE)
+              AND NOT EXISTS (SELECT 1 FROM (SELECT ? AS broker, ? AS symbol) requested
+                  WHERE requested.broker IS NULL OR requested.symbol IS NULL
+                     OR requested.broker='' OR requested.symbol=''
+                     OR trim(requested.broker, ' ' || char(9,10,11,12,13)) IS NOT requested.broker COLLATE BINARY
+                     OR trim(requested.symbol, ' ' || char(9,10,11,12,13)) IS NOT requested.symbol COLLATE BINARY
+                     OR EXISTS (SELECT 1 FROM broker_entry_intents e
+                          WHERE trim(e.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(e.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR e.broker IS NULL OR trim(e.broker, ' ' || char(9,10,11,12,13))=''))
+                     OR EXISTS (SELECT 1 FROM broker_exit_intents x
+                          WHERE trim(x.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(x.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR x.broker IS NULL OR trim(x.broker, ' ' || char(9,10,11,12,13))=''))
+                     OR EXISTS (SELECT 1 FROM trades t
+                          WHERE (t.status IS NULL OR t.status NOT IN ('CLOSED','CANCELLED'))
+                            AND trim(t.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(t.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR t.broker IS NULL OR trim(t.broker, ' ' || char(9,10,11,12,13))='')))
             """;
         if (session != null) insert += """
             AND NOT EXISTS (SELECT 1 FROM session_risk_trips
@@ -1624,10 +1648,12 @@ public class TradeDatabase implements AutoCloseable {
             ps.setDouble(5, stopLoss);
             ps.setDouble(6, takeProfit);
             ps.setString(7, broker);
+            ps.setString(8, broker);
+            ps.setString(9, symbol);
             if (session != null) {
-                ps.setString(8, session.broker());
-                ps.setString(9, session.accountId());
-                ps.setString(10, session.tradingDate().toString());
+                ps.setString(10, session.broker());
+                ps.setString(11, session.accountId());
+                ps.setString(12, session.tradingDate().toString());
             }
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
@@ -1735,10 +1761,49 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
-    /** A repeated journal write invalidates any older broker snapshot, including after delete/reinsert. */
+    /** Case-folded presence is a negative gate only, never authority to resolve another incident. */
+    public boolean hasUrgentExitIncidentForSymbol(String broker, String symbol) {
+        long stamp = lock.readLock();
+        try (var ps = connection.prepareStatement("""
+                SELECT 1 FROM urgent_exit_incidents WHERE broker=? COLLATE NOCASE AND symbol=? COLLATE NOCASE
+                """)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            try (var rows = ps.executeQuery()) { return rows.next(); }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify urgent exit journal presence", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    /**
+     * A repeated journal write invalidates any older broker snapshot, including after delete/reinsert.
+     * Broker flatness does not prove the corresponding local lot was reconciled. Check the
+     * terminal local state atomically with the generation CAS; never close or archive a lot here.
+     */
     public boolean resolveUrgentExit(UrgentExitIncident sampled) {
         long stamp = lock.writeLock();
-        try (var ps = connection.prepareStatement("DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?")) {
+        try (var ps = connection.prepareStatement("""
+                DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM trades t
+                    WHERE t.symbol=urgent_exit_incidents.symbol COLLATE NOCASE
+                      AND (t.broker=urgent_exit_incidents.broker COLLATE NOCASE
+                           OR t.broker IS NULL OR trim(t.broker)='')
+                      AND NOT (t.status IS 'CLOSED' OR (
+                          t.status IS 'CANCELLED'
+                          AND substr(t.exit_time,-1,1) IS 'Z' AND substr(t.entry_time,-1,1) IS 'Z'
+                          AND COALESCE(julianday(t.exit_time) >= julianday(t.entry_time), 0)
+                          AND COALESCE(julianday(t.exit_time) < julianday(urgent_exit_incidents.first_failed_ms / 1000.0, 'unixepoch'), 0)
+                          AND t.entry_client_order_id IS NULL AND t.exit_price IS NULL AND t.pnl IS NULL
+                          AND t.partial_qty_sold IS 0.0 AND t.observed_take_profit_qty IS 0.0
+                          AND t.observed_take_profit_id IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=t.id)
+                          AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.trade_id=t.id)
+                      ))
+                )
+                """)) {
             ps.setString(1, sampled.broker());
             ps.setString(2, sampled.symbol());
             ps.setString(3, sampled.generation());
@@ -1751,7 +1816,17 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public record ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
-                                String clientId, String replacementId) {}
+                                String clientId, String replacementId, String targetPrice,
+                                String rootTakeProfitId) {
+        public ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
+                             String clientId, String replacementId, String targetPrice) {
+            this(lotId, parentId, takeProfitId, stopId, clientId, replacementId, targetPrice, takeProfitId);
+        }
+        public ExitAmendment(long lotId, String parentId, String takeProfitId, String stopId,
+                             String clientId, String replacementId) {
+            this(lotId, parentId, takeProfitId, stopId, clientId, replacementId, null);
+        }
+    }
 
     public ExitAmendment getExitAmendment(long lotId) {
         long stamp = lock.readLock();
@@ -1759,7 +1834,9 @@ public class TradeDatabase implements AutoCloseable {
             q.setLong(1, lotId);
             try (var r = q.executeQuery()) {
                 return r.next() ? new ExitAmendment(lotId, r.getString("parent_id"), r.getString("take_profit_id"),
-                    r.getString("stop_id"), r.getString("client_id"), r.getString("replacement_id")) : null;
+                    r.getString("stop_id"), r.getString("client_id"), r.getString("replacement_id"),
+                    r.getString("target_price"), r.getString("root_take_profit_id") == null
+                        ? r.getString("take_profit_id") : r.getString("root_take_profit_id")) : null;
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Exit amendment lookup unavailable", e);
@@ -1770,7 +1847,7 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.readLock();
         try (var q = connection.prepareStatement("""
                 SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
-                WHERE t.status='OPEN' AND t.broker=? AND t.symbol=?
+                WHERE t.status='OPEN' AND t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE
                 """)) {
             q.setString(1, broker);
             q.setString(2, symbol);
@@ -1780,23 +1857,164 @@ public class TradeDatabase implements AutoCloseable {
         } finally { lock.unlockRead(stamp); }
     }
 
+    /** EOD verification: an acknowledgement alone is not a reconciled fill. */
+    public boolean hasUnresolvedBrokerIntents(String broker) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM trades t
+                              WHERE (t.broker=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                                AND (t.status IS NULL OR t.status NOT IN ('CLOSED','CANCELLED')))
+                    OR EXISTS(SELECT 1 FROM urgent_exit_incidents i WHERE i.broker=? COLLATE NOCASE)
+                    OR EXISTS(SELECT 1 FROM protected_exit_amendments a LEFT JOIN trades t ON t.id=a.lot_id
+                              WHERE t.id IS NULL OR ((t.broker=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                                                     AND t.status IS NOT 'CLOSED'))
+                    OR EXISTS(SELECT 1 FROM broker_entry_intents e WHERE e.broker=? COLLATE NOCASE
+                              AND (e.state IS NOT 'ACKNOWLEDGED' OR e.intended_qty IS NULL OR e.intended_qty<=0
+                                OR (SELECT COUNT(*) FROM trades t
+                                    WHERE t.broker=e.broker AND t.symbol=e.symbol
+                                      AND t.entry_client_order_id=e.client_order_id
+                                      AND t.status='CLOSED' AND t.quantity=e.intended_qty)<>1))
+                    OR EXISTS(SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE
+                              AND (x.state IS NOT 'CONSUMED'
+                                OR NOT EXISTS(SELECT 1 FROM trades t
+                                  WHERE t.id=x.trade_id AND t.broker=x.broker AND t.symbol=x.symbol
+                                    AND t.status='CLOSED')))
+                """)) {
+            for (int i = 1; i <= 5; i++) q.setString(i, broker);
+            try (var r = q.executeQuery()) {
+                if (!r.next()) throw new IllegalStateException("No EOD intent verification result");
+                return r.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify durable EOD obligations", e);
+        } finally { lock.unlockRead(stamp); }
+    }
+
     public boolean claimExitAmendment(ExitAmendment amendment, String broker, String symbol,
                                       String entryClientId, String targetPrice) {
+        return claimExitAmendment(amendment, broker, symbol, entryClientId, targetPrice, false, null, null);
+    }
+
+    /** A software profit exit may not take ownership while an urgent incident exists. */
+    public boolean claimProtectedExitForLot(ExitAmendment amendment, ReconciliationLot lot, String broker,
+                                            boolean profitOnly) {
+        if (lot == null || amendment == null || amendment.lotId() != lot.id()
+                || lot.entryClientId() == null || lot.entryTime() == null || lot.exitClientId() != null || lot.alreadySold() != 0
+                || lot.observedTargetId() != null || lot.observedTargetQty() != 0 || lot.observedTargetPrice() != 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0) return false;
+        return claimExitAmendment(amendment, broker, lot.symbol(), lot.entryClientId(),
+                amendment.targetPrice(), profitOnly, lot.quantity(), lot.entryTime());
+    }
+
+    private boolean claimExitAmendment(ExitAmendment amendment, String broker, String symbol,
+                                       String entryClientId, String targetPrice, boolean profitOnly, Double expectedQuantity, Instant expectedEntryTime) {
+        if (amendment == null || !java.util.Objects.equals(amendment.rootTakeProfitId(), amendment.takeProfitId())
+                || amendment.replacementId() != null) return false;
         long stamp = lock.writeLock();
         try (var q = connection.prepareStatement("""
-                INSERT INTO protected_exit_amendments(lot_id,parent_id,take_profit_id,stop_id,client_id,target_price)
-                SELECT id,?,?,?,?,? FROM trades t WHERE id=? AND status='OPEN' AND broker=? AND symbol=?
-                  AND entry_client_order_id=? AND coalesce(partial_qty_sold,0)=0
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=t.broker AND x.symbol=t.symbol)
+                INSERT INTO protected_exit_amendments(lot_id,parent_id,take_profit_id,stop_id,client_id,target_price,root_take_profit_id)
+                SELECT id,?,?,?,?,?,? FROM trades t WHERE id=? AND status='OPEN' AND broker=? AND symbol=?
+                  AND entry_client_order_id=? AND partial_qty_sold IS 0.0
+                  AND observed_take_profit_id IS NULL AND observed_take_profit_qty IS 0.0
+                  AND COALESCE(observed_take_profit_avg_price,0)=0
+                  AND (SELECT COUNT(*) FROM trades l WHERE l.broker=t.broker COLLATE NOCASE
+                        AND l.symbol=t.symbol COLLATE NOCASE AND l.status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=t.broker COLLATE NOCASE
+                        AND x.symbol=t.symbol COLLATE NOCASE)
+                  AND (?=0 OR NOT EXISTS (SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=t.broker COLLATE NOCASE
+                        AND u.symbol=t.symbol COLLATE NOCASE))
+                  AND (? IS NULL OR t.quantity=?)
+                  AND (? IS NULL OR t.entry_time=?)
                 ON CONFLICT(lot_id) DO NOTHING
                 """)) {
             q.setString(1, amendment.parentId()); q.setString(2, amendment.takeProfitId());
             q.setString(3, amendment.stopId()); q.setString(4, amendment.clientId());
-            q.setString(5, targetPrice); q.setLong(6, amendment.lotId());
-            q.setString(7, broker); q.setString(8, symbol); q.setString(9, entryClientId);
+            q.setString(5, targetPrice); q.setString(6, amendment.rootTakeProfitId());
+            q.setLong(7, amendment.lotId());
+            q.setString(8, broker); q.setString(9, symbol); q.setString(10, entryClientId);
+            q.setInt(11, profitOnly ? 1 : 0);
+            q.setObject(12, expectedQuantity); q.setObject(13, expectedQuantity);
+            String entryTime = expectedEntryTime == null ? null : expectedEntryTime.toString();
+            q.setString(14, entryTime); q.setString(15, entryTime);
             return q.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot journal exit amendment", e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
+    /** Replace an acknowledged earlier claim with a new urgent attempt atomically; ownership is never absent. */
+    public boolean advanceExitAmendment(ExitAmendment previous, ExitAmendment next, ReconciliationLot lot,
+                                         String broker, String symbol) {
+        if (previous == null || next == null || previous.replacementId() == null || next.replacementId() != null
+                || !previous.replacementId().equals(next.takeProfitId())) return false;
+        return changeExitAmendment(previous, next, lot, broker, symbol);
+    }
+
+    /**
+     * Advance a proven terminal rejected zero-fill amendment while its predecessor
+     * is still the exact working limit. The caller must prove broker identity,
+     * rejection and zero-fill; absence of a lookup is not proof. Ownership is
+     * never removed, and the separate urgent incident must still exist.
+     */
+    public boolean advanceRejectedExitAmendment(ExitAmendment previous, ExitAmendment next,
+                                                ReconciliationLot lot, String broker, String symbol) {
+        if (previous == null || next == null || previous.replacementId() != null
+                || next.replacementId() != null || !previous.takeProfitId().equals(next.takeProfitId())) return false;
+        return changeExitAmendment(previous, next, lot, broker, symbol, true);
+    }
+
+    /** Only the typed local pre-submission deadline failure may restore the preceding claim. */
+    public boolean restoreKnownUnsubmittedAmendment(ExitAmendment failed, ExitAmendment previous,
+                                                      ReconciliationLot lot, String broker, String symbol) {
+        if (failed == null || previous == null || failed.replacementId() != null) return false;
+        String expectedPredecessor = previous.replacementId() != null ? previous.replacementId() : previous.takeProfitId();
+        if (!expectedPredecessor.equals(failed.takeProfitId())) return false;
+        return changeExitAmendment(failed, previous, lot, broker, symbol);
+    }
+
+    private boolean changeExitAmendment(ExitAmendment expected, ExitAmendment next, ReconciliationLot lot,
+                                        String broker, String symbol) {
+        return changeExitAmendment(expected, next, lot, broker, symbol, false);
+    }
+
+    private boolean changeExitAmendment(ExitAmendment expected, ExitAmendment next, ReconciliationLot lot,
+                                        String broker, String symbol, boolean requireUrgentIncident) {
+        if (lot == null || expected.lotId() != next.lotId() || expected.lotId() != lot.id()
+                || !symbol.equals(lot.symbol()) || lot.entryClientId() == null || lot.entryTime() == null || lot.exitClientId() != null
+                || !expected.parentId().equals(next.parentId()) || !expected.stopId().equals(next.stopId())
+                || !expected.rootTakeProfitId().equals(next.rootTakeProfitId()) || expected.clientId().equals(next.clientId())
+                || lot.alreadySold() != 0 || lot.observedTargetId() != null || lot.observedTargetQty() != 0 || lot.observedTargetPrice() != 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var q = connection.prepareStatement("""
+                UPDATE protected_exit_amendments SET take_profit_id=?,client_id=?,replacement_id=?,target_price=?,root_take_profit_id=?
+                WHERE lot_id=? AND parent_id=? AND take_profit_id=? AND stop_id=?
+                  AND client_id=? AND replacement_id IS ? AND target_price=?
+                  AND COALESCE(root_take_profit_id,take_profit_id)=?
+                  AND EXISTS (SELECT 1 FROM trades t WHERE t.id=protected_exit_amendments.lot_id
+                    AND t.status='OPEN' AND t.broker=? AND t.symbol=?
+                    AND t.entry_client_order_id=? AND t.quantity=? AND t.entry_time=?
+                    AND t.partial_qty_sold IS 0.0 AND t.observed_take_profit_id IS NULL
+                    AND t.observed_take_profit_qty IS 0.0 AND COALESCE(t.observed_take_profit_avg_price,0)=0)
+                  AND (SELECT COUNT(*) FROM trades t WHERE t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE AND t.status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE AND x.symbol=? COLLATE NOCASE)
+                  AND (?=0 OR EXISTS(SELECT 1 FROM urgent_exit_incidents u WHERE u.broker=? AND u.symbol=?))
+                """)) {
+            q.setString(1, next.takeProfitId()); q.setString(2, next.clientId());
+            q.setString(3, next.replacementId()); q.setString(4, next.targetPrice());
+            q.setString(5, next.rootTakeProfitId()); q.setLong(6, expected.lotId());
+            q.setString(7, expected.parentId()); q.setString(8, expected.takeProfitId());
+            q.setString(9, expected.stopId()); q.setString(10, expected.clientId());
+            q.setString(11, expected.replacementId()); q.setString(12, expected.targetPrice());
+            q.setString(13, expected.rootTakeProfitId());
+            q.setString(14, broker); q.setString(15, symbol); q.setString(16, lot.entryClientId());
+            q.setDouble(17, lot.quantity()); q.setString(18, lot.entryTime().toString());
+            q.setString(19, broker); q.setString(20, symbol);
+            q.setString(21, broker); q.setString(22, symbol);
+            q.setInt(23, requireUrgentIncident ? 1 : 0); q.setString(24, broker); q.setString(25, symbol);
+            return q.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot advance exit amendment journal", e);
         } finally { lock.unlockWrite(stamp); }
     }
 
@@ -1813,6 +2031,67 @@ public class TradeDatabase implements AutoCloseable {
         } finally { lock.unlockWrite(stamp); }
     }
 
+    /**
+     * Compare and remove only the amendment/lot just reconciled by the caller against
+     * authoritative terminal zero-fill broker evidence. Never use this for a pending
+     * or partial execution, and never remove the separate urgent-exit incident here.
+     */
+    public boolean releaseTerminalNoFillAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                  String broker, String symbol) {
+        return compareAndReleaseExitAmendment(amendment, lot, broker, symbol);
+    }
+
+    /**
+     * Only the originating process may use this path, immediately after its
+     * adapter proves a pre-delegate deadline abort. A timeout, absent order
+     * lookup or lost acknowledgement is NOT such proof. Match the unacknowledged
+     * claim exactly and keep the urgent-exit incident intact.
+     */
+    public boolean releaseKnownUnsubmittedAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                     String broker, String symbol) {
+        if (amendment == null || amendment.replacementId() != null) return false;
+        return compareAndReleaseExitAmendment(amendment, lot, broker, symbol);
+    }
+
+    private boolean compareAndReleaseExitAmendment(ExitAmendment amendment, ReconciliationLot lot,
+                                                    String broker, String symbol) {
+        if (amendment == null || lot == null || amendment.lotId() != lot.id()
+                || !symbol.equals(lot.symbol()) || lot.entryClientId() == null || lot.entryTime() == null
+                || lot.exitClientId() != null || lot.alreadySold() != 0
+                || lot.observedTargetId() != null || lot.observedTargetQty() != 0 || lot.observedTargetPrice() != 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var q = connection.prepareStatement("""
+                DELETE FROM protected_exit_amendments
+                WHERE lot_id=? AND parent_id=? AND take_profit_id=? AND stop_id=?
+                  AND client_id=? AND replacement_id IS ? AND target_price=?
+                  AND COALESCE(root_take_profit_id,take_profit_id)=?
+                  AND EXISTS (SELECT 1 FROM trades t WHERE t.id=protected_exit_amendments.lot_id
+                    AND t.status='OPEN' AND t.broker=? AND t.symbol=?
+                    AND t.entry_client_order_id=? AND t.quantity=? AND t.entry_time=?
+                    AND t.partial_qty_sold IS 0.0
+                    AND t.observed_take_profit_id IS NULL
+                    AND t.observed_take_profit_qty IS 0.0 AND COALESCE(t.observed_take_profit_avg_price,0)=0)
+                  AND (SELECT COUNT(*) FROM trades t
+                    WHERE t.broker=? COLLATE NOCASE AND t.symbol=? COLLATE NOCASE AND t.status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=? COLLATE NOCASE AND x.symbol=? COLLATE NOCASE)
+                """)) {
+            q.setLong(1, amendment.lotId());
+            q.setString(2, amendment.parentId()); q.setString(3, amendment.takeProfitId());
+            q.setString(4, amendment.stopId()); q.setString(5, amendment.clientId());
+            q.setString(6, amendment.replacementId());
+            q.setString(7, amendment.targetPrice()); q.setString(8, amendment.rootTakeProfitId());
+            q.setString(9, broker); q.setString(10, symbol);
+            q.setString(11, lot.entryClientId()); q.setDouble(12, lot.quantity());
+            q.setString(13, lot.entryTime().toString());
+            q.setString(14, broker); q.setString(15, symbol);
+            q.setString(16, broker); q.setString(17, symbol);
+            return q.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot release reconciled exit amendment", e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
     public record ReconciliationLot(long id, String symbol, Instant entryTime, double price, double quantity,
                                     double alreadySold, String entryClientId, String exitClientId,
                                     String observedTargetId, double observedTargetQty, double observedTargetPrice) {
@@ -1822,22 +2101,40 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    private static final class AmbiguousReconciliationIdentity extends IllegalStateException {
+        AmbiguousReconciliationIdentity() {
+            super("Ambiguous broker or SELL intent identity on open reconciliation lot");
+        }
+    }
+
     public java.util.List<ReconciliationLot> openReconciliationLots(String broker) {
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement("""
                 SELECT t.id,t.symbol,t.entry_time,t.entry_price,t.quantity,coalesce(t.partial_qty_sold,0),
                        t.entry_client_order_id,x.client_order_id,t.observed_take_profit_id,
-                       t.observed_take_profit_qty,t.observed_take_profit_avg_price FROM trades t
+                       t.observed_take_profit_qty,t.observed_take_profit_avg_price,t.broker,
+                       EXISTS (SELECT 1 FROM broker_exit_intents alias
+                           WHERE alias.broker=t.broker COLLATE NOCASE AND alias.symbol=t.symbol COLLATE NOCASE
+                             AND (alias.broker<>t.broker COLLATE BINARY OR alias.symbol<>t.symbol COLLATE BINARY))
+                FROM trades t
                 LEFT JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
-                WHERE t.broker=? AND t.status='OPEN'
+                WHERE (trim(t.broker)=? COLLATE NOCASE OR t.broker IS NULL OR trim(t.broker)='')
+                  AND t.status='OPEN'
                 """)) {
             stmt.setString(1, broker);
             var result = new java.util.ArrayList<ReconciliationLot>();
             try (var rows = stmt.executeQuery()) {
-                while (rows.next()) result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
-                        Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
-                        rows.getDouble(6), rows.getString(7), rows.getString(8),
-                        rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
+                while (rows.next()) {
+                    // Never hide an ambiguous broker identity from the reconciliation
+                    // scan. Exact identity is required before recovery, claim or booking.
+                    if (!broker.equals(rows.getString(12)) || rows.getBoolean(13)) {
+                        throw new AmbiguousReconciliationIdentity();
+                    }
+                    result.add(new ReconciliationLot(rows.getLong(1), rows.getString(2),
+                            Instant.parse(rows.getString(3)), rows.getDouble(4), rows.getDouble(5),
+                            rows.getDouble(6), rows.getString(7), rows.getString(8),
+                            rows.getString(9), rows.getDouble(10), rows.getDouble(11)));
+                }
             }
             return result;
         } catch (SQLException e) {
@@ -1847,13 +2144,48 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    private static String reconciliationAmendmentCondition(ExitAmendment amendment) {
+        return amendment == null
+                ? " AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=trades.id)"
+                : """
+                   AND EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=trades.id
+                    AND a.parent_id=? AND a.take_profit_id=? AND a.stop_id=? AND a.client_id=?
+                    AND a.replacement_id IS ? AND a.target_price=? AND COALESCE(a.root_take_profit_id,a.take_profit_id)=?)
+                   """;
+    }
+
+    private static void bindReconciliationAmendment(java.sql.PreparedStatement stmt, int index,
+                                                     ExitAmendment amendment) throws SQLException {
+        if (amendment == null) return;
+        stmt.setString(index++, amendment.parentId());
+        stmt.setString(index++, amendment.takeProfitId());
+        stmt.setString(index++, amendment.stopId());
+        stmt.setString(index++, amendment.clientId());
+        stmt.setString(index++, amendment.replacementId());
+        stmt.setString(index++, amendment.targetPrice());
+        stmt.setString(index, amendment.rootTakeProfitId());
+    }
+
     /**
      * Save broker evidence without changing the lot's booked P&amp;L. Final bracket
      * reconciliation prices the whole lot from the two terminal broker legs.
      */
     public boolean checkpointPartialTakeProfit(String broker, ReconciliationLot lot, String orderId,
                                                double quantity, double averagePrice) {
-        if (lot.entryClientId() == null || orderId == null || orderId.isBlank()
+        return checkpointPartialTakeProfit(broker, lot, orderId, quantity, averagePrice, null);
+    }
+
+    public boolean checkpointAmendedPartialTakeProfit(String broker, ReconciliationLot lot, ExitAmendment amendment,
+                                                        String orderId, double quantity, double averagePrice) {
+        if (lot == null || amendment == null || amendment.lotId() != lot.id()) return false;
+        return checkpointPartialTakeProfit(broker, lot, orderId, quantity, averagePrice, amendment);
+    }
+
+    private boolean checkpointPartialTakeProfit(String broker, ReconciliationLot lot, String orderId,
+                                                double quantity, double averagePrice, ExitAmendment amendment) {
+        if (!validReconciliationLot(lot) || lot.entryClientId() == null || lot.entryClientId().isBlank()
+                || lot.exitClientId() != null || orderId == null || orderId.isBlank()
+                || (lot.observedTargetId() != null && !lot.observedTargetId().equals(orderId))
                 || !Double.isFinite(quantity) || quantity <= 0 || quantity >= lot.quantity()
                 || !Double.isFinite(averagePrice) || averagePrice <= 0) return false;
         long stamp = lock.writeLock();
@@ -1861,12 +2193,14 @@ public class TradeDatabase implements AutoCloseable {
                 UPDATE trades SET observed_take_profit_id=?, observed_take_profit_qty=?,
                     observed_take_profit_avg_price=?
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
-                  AND quantity=? AND COALESCE(partial_qty_sold,0)=0
-                  AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
+                  AND quantity=? AND entry_time=? AND entry_price=? AND COALESCE(partial_qty_sold,0)=0
+                  AND observed_take_profit_id IS ?
                   AND observed_take_profit_qty=? AND observed_take_profit_avg_price IS ?
-                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
-                """)) {
+                  AND (SELECT count(*) FROM trades WHERE symbol=? COLLATE NOCASE
+                        AND broker=? COLLATE NOCASE AND status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
+                        WHERE x.broker=trades.broker COLLATE NOCASE AND x.symbol=trades.symbol COLLATE NOCASE)
+                """ + reconciliationAmendmentCondition(amendment))) {
             stmt.setString(1, orderId);
             stmt.setDouble(2, quantity);
             stmt.setDouble(3, averagePrice);
@@ -1875,31 +2209,46 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(6, lot.symbol());
             stmt.setString(7, lot.entryClientId());
             stmt.setDouble(8, lot.quantity());
-            stmt.setString(9, orderId);
+            stmt.setString(9, lot.entryTime().toString());
+            stmt.setDouble(10, lot.price());
             // Compare decimal proceeds, then atomically require the same checkpoint.
             // A caller may still hold a lot snapshot from before the previous fill.
             try (var read = connection.prepareStatement(
-                    "SELECT observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
+                    "SELECT observed_take_profit_id, observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
                 read.setLong(1, lot.id());
                 try (var row = read.executeQuery()) {
                     if (!row.next()) return false;
-                    double previous = row.getDouble(1);
+                    String previousId = row.getString(1);
+                    double previous = row.getDouble(2);
                     if (row.wasNull() || !Double.isFinite(previous) || previous < 0 || previous > quantity) return false;
-                    double price = row.getDouble(2);
+                    double price = row.getDouble(3);
                     boolean missing = row.wasNull();
+                    if (previous < lot.observedTargetQty()) return false;
                     if (previous > 0) {
-                        if (missing || !Double.isFinite(price) || price <= 0) return false;
+                        if (!orderId.equals(previousId) || missing || !Double.isFinite(price) || price <= 0) return false;
                         var before = java.math.BigDecimal.valueOf(previous).multiply(java.math.BigDecimal.valueOf(price));
+                        if (lot.observedTargetQty() > 0) {
+                            var snapshotProceeds = java.math.BigDecimal.valueOf(lot.observedTargetQty())
+                                    .multiply(java.math.BigDecimal.valueOf(lot.observedTargetPrice()));
+                            if (before.compareTo(snapshotProceeds) != Double.compare(previous, lot.observedTargetQty())) {
+                                return false;
+                            }
+                        }
                         var after = java.math.BigDecimal.valueOf(quantity).multiply(java.math.BigDecimal.valueOf(averagePrice));
                         if (after.compareTo(before) != Double.compare(quantity, previous)) return false;
+                    } else if (previousId != null || (!missing && price != 0)) {
+                        // Never silently normalize a malformed half-present checkpoint.
+                        return false;
                     }
-                    stmt.setDouble(10, previous);
-                    if (missing) stmt.setNull(11, java.sql.Types.REAL);
-                    else stmt.setDouble(11, price);
+                    stmt.setString(11, previousId);
+                    stmt.setDouble(12, previous);
+                    if (missing) stmt.setNull(13, java.sql.Types.REAL);
+                    else stmt.setDouble(13, price);
                 }
             }
-            stmt.setString(12, lot.symbol());
-            stmt.setString(13, broker);
+            stmt.setString(14, lot.symbol());
+            stmt.setString(15, broker);
+            bindReconciliationAmendment(stmt, 16, amendment);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot checkpoint broker take-profit evidence", e);
@@ -1908,28 +2257,71 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    private static boolean validReconciliationLot(ReconciliationLot lot) {
+        if (lot == null || lot.entryTime() == null || lot.symbol() == null || lot.symbol().isBlank()
+                || lot.alreadySold() != 0 || !Double.isFinite(lot.price()) || lot.price() <= 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
+                || (lot.entryClientId() != null && lot.entryClientId().isBlank())
+                || (lot.exitClientId() != null && lot.exitClientId().isBlank())) return false;
+        if (lot.observedTargetId() == null) {
+            return lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0;
+        }
+        return !lot.observedTargetId().isBlank() && lot.entryClientId() != null && lot.exitClientId() == null
+                && Double.isFinite(lot.observedTargetQty()) && lot.observedTargetQty() > 0
+                && lot.observedTargetQty() < lot.quantity()
+                && Double.isFinite(lot.observedTargetPrice()) && lot.observedTargetPrice() > 0;
+    }
+
     public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt, double fillPrice) {
         return closeReconciledLot(broker, lot, filledAt, fillPrice, null);
     }
 
     public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt,
             double fillPrice, String legacyEntryId) {
+        return closeReconciledLot(broker, lot, filledAt, fillPrice, legacyEntryId, null);
+    }
+
+    public boolean closeReconciledAmendedLot(String broker, ReconciliationLot lot, ExitAmendment amendment,
+                                             Instant filledAt, double fillPrice) {
+        if (lot == null || amendment == null || amendment.lotId() != lot.id()) return false;
+        return closeReconciledLot(broker, lot, filledAt, fillPrice, null, amendment);
+    }
+
+    private boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt,
+                                       double fillPrice, String legacyEntryId, ExitAmendment amendment) {
+        if (!validReconciliationLot(lot) || filledAt == null || filledAt.isBefore(lot.entryTime())
+                || !Double.isFinite(fillPrice) || fillPrice <= 0
+                || (legacyEntryId != null && (legacyEntryId.isBlank() || lot.entryClientId() != null
+                        || lot.exitClientId() != null || lot.observedTargetId() != null))
+                || (amendment != null && (lot.entryClientId() == null || lot.exitClientId() != null))) return false;
+        boolean unlinkedHistory = lot.entryClientId() == null && lot.exitClientId() == null
+                && legacyEntryId == null;
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
                     status='CLOSED', exit_reason='reconciliation', entry_client_order_id=COALESCE(entry_client_order_id, ?)
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
+                  AND entry_client_order_id IS ? AND entry_time=? AND entry_price=?
                   AND observed_take_profit_id IS ? AND observed_take_profit_qty=?
                   AND COALESCE(observed_take_profit_avg_price,0)=?
-                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
-                  AND (? IS NULL OR (entry_client_order_id IS NULL AND entry_time=? AND entry_price=?
+                  AND (SELECT count(*) FROM trades WHERE symbol=? COLLATE NOCASE
+                        AND broker=? COLLATE NOCASE AND status='OPEN')=1
+                  AND (SELECT count(*) FROM broker_exit_intents x
+                        WHERE x.broker=trades.broker COLLATE NOCASE AND x.symbol=trades.symbol COLLATE NOCASE)=?
+                  AND (? IS NULL OR EXISTS (SELECT 1 FROM broker_exit_intents x
+                        WHERE x.trade_id=trades.id AND x.broker=trades.broker AND x.symbol=trades.symbol
+                          AND x.client_order_id=? AND x.quantity=trades.quantity))
+                  AND (?=0 OR NOT EXISTS (SELECT 1 FROM broker_entry_intents e
+                        WHERE e.broker=trades.broker COLLATE NOCASE AND e.symbol=trades.symbol COLLATE NOCASE))
+                  AND (? IS NULL OR (entry_client_order_id IS NULL
                       AND EXISTS (SELECT 1 FROM broker_entry_intents e
                                   WHERE e.broker=trades.broker AND e.symbol=trades.symbol
                                     AND e.client_order_id=? AND e.state='ACKNOWLEDGED' AND e.intended_qty=trades.quantity)
                       AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.entry_client_order_id=?)
-                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
-                                      WHERE x.broker=trades.broker AND x.symbol=trades.symbol)))
-                """)) {
+                      AND (SELECT count(*) FROM broker_entry_intents e
+                            WHERE e.broker=trades.broker COLLATE NOCASE
+                              AND e.symbol=trades.symbol COLLATE NOCASE)=1))
+                """ + reconciliationAmendmentCondition(amendment))) {
             stmt.setString(1, filledAt.toString());
             stmt.setDouble(2, fillPrice);
             stmt.setDouble(3, fillPrice);
@@ -1938,16 +2330,22 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(6, broker);
             stmt.setString(7, lot.symbol());
             stmt.setDouble(8, lot.quantity());
-            stmt.setString(9, lot.observedTargetId());
-            stmt.setDouble(10, lot.observedTargetQty());
-            stmt.setDouble(11, lot.observedTargetPrice());
-            stmt.setString(12, lot.symbol());
-            stmt.setString(13, broker);
-            stmt.setString(14, legacyEntryId);
-            stmt.setString(15, lot.entryTime().toString());
-            stmt.setDouble(16, lot.price());
-            stmt.setString(17, legacyEntryId);
-            stmt.setString(18, legacyEntryId);
+            stmt.setString(9, lot.entryClientId());
+            stmt.setString(10, lot.entryTime().toString());
+            stmt.setDouble(11, lot.price());
+            stmt.setString(12, lot.observedTargetId());
+            stmt.setDouble(13, lot.observedTargetQty());
+            stmt.setDouble(14, lot.observedTargetPrice());
+            stmt.setString(15, lot.symbol());
+            stmt.setString(16, broker);
+            stmt.setInt(17, lot.exitClientId() == null ? 0 : 1);
+            stmt.setString(18, lot.exitClientId());
+            stmt.setString(19, lot.exitClientId());
+            stmt.setInt(20, unlinkedHistory ? 1 : 0);
+            stmt.setString(21, legacyEntryId);
+            stmt.setString(22, legacyEntryId);
+            stmt.setString(23, legacyEntryId);
+            bindReconciliationAmendment(stmt, 24, amendment);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot close reconciled lot", e);
@@ -1956,25 +2354,212 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /**
+     * Local, immutable identity of the original fully-held lot at a fresh
+     * urgent-exit attempt. This is NOT persisted restart authorization.
+     */
+    public record UrgentRetryOwner(long lotId, String entryClientId, double quantity, Instant entryTime) {
+        public UrgentRetryOwner {
+            if (lotId <= 0 || entryClientId == null || entryClientId.isBlank() || entryTime == null
+                    || !Double.isFinite(quantity) || quantity <= 0) {
+                throw new IllegalArgumentException("Invalid urgent retry owner");
+            }
+        }
+
+        public boolean matches(ReconciliationLot lot) {
+            return lot != null && lotId == lot.id() && entryClientId.equals(lot.entryClientId())
+                    && entryTime.equals(lot.entryTime()) && quantity == lot.quantity() && lot.alreadySold() == 0
+                    && lot.observedTargetId() == null && lot.observedTargetQty() == 0
+                    && lot.observedTargetPrice() == 0;
+        }
+    }
+
+    /** Capture once before the original attempted full exit, never at retry/restart. */
+    public UrgentRetryOwner captureUrgentRetryOwner(String broker, String symbol, double quantity) {
+        if (!Double.isFinite(quantity) || quantity <= 0) return null;
+        final java.util.List<ReconciliationLot> lots;
+        try {
+            lots = openReconciliationLots(broker).stream().filter(l -> symbol.equalsIgnoreCase(l.symbol())).toList();
+        } catch (AmbiguousReconciliationIdentity ambiguous) {
+            // Preserve the owner-capture contract: ambiguity grants no token.
+            return null;
+        }
+        if (lots.size() != 1) return null;
+        var lot = lots.getFirst();
+        if (!symbol.equals(lot.symbol()) || lot.entryClientId() == null || lot.entryClientId().isBlank()
+                || lot.quantity() != quantity) return null;
+        var owner = new UrgentRetryOwner(lot.id(), lot.entryClientId(), quantity, lot.entryTime());
+        return owner.matches(lot) && hasOpenUrgentRetryOwner(broker, symbol, owner) ? owner : null;
+    }
+
+    // Same strict local owner condition for claim, later intent verification,
+    // consume and booking. Never select a newer same-symbol lot at retry time.
+    private static final String OWNED_OPEN_URGENT_LOT = """
+        EXISTS (SELECT 1 FROM trades t WHERE t.id=? AND t.broker=? AND t.symbol=? AND t.status='OPEN'
+                AND t.entry_client_order_id=? AND t.quantity=? AND t.entry_time=? AND t.partial_qty_sold IS 0.0
+                AND t.observed_take_profit_id IS NULL AND t.observed_take_profit_qty IS 0.0
+                AND COALESCE(t.observed_take_profit_avg_price,0)=0
+                AND (SELECT COUNT(*) FROM trades l WHERE l.broker=t.broker COLLATE NOCASE
+                        AND l.symbol=t.symbol COLLATE NOCASE AND l.status='OPEN')=1
+                AND NOT EXISTS (SELECT 1 FROM broker_exit_intents variant
+                    WHERE variant.broker=t.broker COLLATE NOCASE AND variant.symbol=t.symbol COLLATE NOCASE
+                        AND (variant.broker<>t.broker COLLATE BINARY OR variant.symbol<>t.symbol COLLATE BINARY)))
+        """;
+
+    private static void bindUrgentRetryOwner(java.sql.PreparedStatement stmt, int index,
+            String broker, String symbol, UrgentRetryOwner owner) throws SQLException {
+        stmt.setLong(index++, owner.lotId());
+        stmt.setString(index++, broker);
+        stmt.setString(index++, symbol);
+        stmt.setString(index++, owner.entryClientId());
+        stmt.setDouble(index++, owner.quantity());
+        stmt.setString(index, owner.entryTime().toString());
+    }
+
+    public boolean hasOpenUrgentRetryOwner(String broker, String symbol, UrgentRetryOwner owner) {
+        if (owner == null) return false;
+        long stamp = lock.readLock();
+        try (var stmt = connection.prepareStatement("SELECT " + OWNED_OPEN_URGENT_LOT)) {
+            bindUrgentRetryOwner(stmt, 1, broker, symbol, owner);
+            try (var row = stmt.executeQuery()) { return row.next() && row.getBoolean(1); }
+        } catch (SQLException unavailable) {
+            throw new IllegalStateException("Cannot verify original urgent retry lot", unavailable);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    public boolean matchesUrgentExitIntent(String broker, String symbol, String clientId, UrgentRetryOwner owner) {
+        if (owner == null) return false;
+        long stamp = lock.readLock();
+        try (var stmt = connection.prepareStatement("""
+                SELECT 1 FROM broker_exit_intents x WHERE x.broker=? AND x.symbol=? AND x.client_order_id=?
+                  AND x.trade_id=? AND x.quantity=?
+                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=x.trade_id)
+                  AND
+                """ + OWNED_OPEN_URGENT_LOT)) {
+            stmt.setString(1, broker);
+            stmt.setString(2, symbol);
+            stmt.setString(3, clientId);
+            stmt.setLong(4, owner.lotId());
+            stmt.setDouble(5, owner.quantity());
+            bindUrgentRetryOwner(stmt, 6, broker, symbol, owner);
+            try (var row = stmt.executeQuery()) { return row.next(); }
+        } catch (SQLException unavailable) {
+            throw new IllegalStateException("Cannot verify urgent SELL ownership", unavailable);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    /** Only book the exact owned lot and exact already-consumed SELL; no symbol-wide close. */
+    public boolean closeOwnedUrgentExit(String broker, String symbol, String clientId,
+            UrgentRetryOwner owner, Instant filledAt, double fillPrice) {
+        return closeOwnedExit(broker, symbol, clientId, owner, filledAt, fillPrice, "urgent_exit");
+    }
+
+    public boolean closeOwnedEodExit(String broker, String symbol, String clientId,
+            UrgentRetryOwner owner, Instant filledAt, double fillPrice) {
+        return closeOwnedExit(broker, symbol, clientId, owner, filledAt, fillPrice, "eod_cleanup");
+    }
+
+    private boolean closeOwnedExit(String broker, String symbol, String clientId,
+            UrgentRetryOwner owner, Instant filledAt, double fillPrice, String exitReason) {
+        if (owner == null || filledAt == null || filledAt.isBefore(owner.entryTime())
+                || !Double.isFinite(fillPrice) || fillPrice <= 0) return false;
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
+                    status='CLOSED', exit_reason=?
+                WHERE id=? AND EXISTS (SELECT 1 FROM broker_exit_intents x
+                  WHERE x.trade_id=trades.id AND x.broker=trades.broker AND x.symbol=trades.symbol
+                    AND x.client_order_id=? AND x.quantity=trades.quantity AND x.state='CONSUMED')
+                  AND julianday(entry_time) <= julianday(?)
+                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=trades.id)
+                  AND
+                """ + OWNED_OPEN_URGENT_LOT)) {
+            stmt.setString(1, filledAt.toString());
+            stmt.setDouble(2, fillPrice);
+            stmt.setDouble(3, fillPrice);
+            stmt.setString(4, exitReason);
+            stmt.setLong(5, owner.lotId());
+            stmt.setString(6, clientId);
+            stmt.setString(7, filledAt.toString());
+            bindUrgentRetryOwner(stmt, 8, broker, symbol, owner);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException unavailable) {
+            throw new IllegalStateException("Cannot book owned SELL", unavailable);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public record BrokerExitIntent(String clientOrderId, double quantity, String state) {}
+
+    // Negative-only gate: never use a case/space alias or an unknown broker to
+    // grant SELL authority. Canonical rows still require all exact claim checks.
+    private static final String UNAMBIGUOUS_BROKER_EXIT_IDENTITY = """
+            NOT EXISTS (SELECT 1 FROM (SELECT ? AS broker, ? AS symbol) requested
+              WHERE requested.broker IS NULL OR requested.symbol IS NULL
+                 OR requested.broker='' OR requested.symbol=''
+                 OR trim(requested.broker, ' ' || char(9,10,11,12,13)) IS NOT requested.broker COLLATE BINARY
+                 OR trim(requested.symbol, ' ' || char(9,10,11,12,13)) IS NOT requested.symbol COLLATE BINARY
+                 OR EXISTS (SELECT 1 FROM broker_exit_intents variant
+                      WHERE trim(variant.broker)=requested.broker COLLATE NOCASE
+                        AND trim(variant.symbol)=requested.symbol COLLATE NOCASE
+                        AND (variant.broker IS NOT requested.broker COLLATE BINARY
+                             OR variant.symbol IS NOT requested.symbol COLLATE BINARY))
+                 OR EXISTS (SELECT 1 FROM trades variant
+                      WHERE variant.status='OPEN' AND trim(variant.symbol)=requested.symbol COLLATE NOCASE
+                        AND (trim(variant.broker)=requested.broker COLLATE NOCASE
+                             OR variant.broker IS NULL OR trim(variant.broker)='')
+                        AND (variant.broker IS NOT requested.broker COLLATE BINARY
+                             OR variant.symbol IS NOT requested.symbol COLLATE BINARY))
+                 OR EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
+                      WHERE t.status='OPEN' AND trim(t.symbol)=requested.symbol COLLATE NOCASE
+                        AND (trim(t.broker)=requested.broker COLLATE NOCASE
+                             OR t.broker IS NULL OR trim(t.broker)='')))
+            """;
+
+    /** Deny-only check before generic durable SELL processing; never provides ownership. */
+    public boolean hasAmbiguousBrokerExitIntentIdentity(String broker, String symbol) {
+        long stamp = lock.readLock();
+        try (var ps = connection.prepareStatement("SELECT NOT " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            try (var rows = ps.executeQuery()) {
+                return !rows.next() || rows.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot verify durable SELL identity", e);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
 
     /**
      * Claim an exit only when the direct-close path can account for the whole lot.
      * A broker-native partial exit must be reconciled before submitting a direct residual SELL.
      */
     public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity) {
+        return claimBrokerExitIntent(broker, symbol, id, quantity, null);
+    }
+
+    public boolean claimBrokerExitIntent(String broker, String symbol, String id, double quantity, UrgentRetryOwner owner) {
+        if (owner != null && owner.quantity() != quantity) return false;
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
             INSERT OR IGNORE INTO broker_exit_intents(broker,symbol,client_order_id,quantity,state,trade_id)
             SELECT ?,?,?,?, 'SUBMITTING', (SELECT CASE WHEN COUNT(*)=1 THEN MIN(id) END FROM trades
                     WHERE broker=? AND symbol=? AND status='OPEN')
-            WHERE NOT EXISTS (SELECT 1 FROM protected_exit_amendments a JOIN trades t ON t.id=a.lot_id
-                              WHERE t.broker=? AND t.symbol=? AND t.status='OPEN')
-              AND NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
+            WHERE NOT EXISTS (SELECT COUNT(*) FROM trades t WHERE t.broker=? AND t.symbol=? AND t.status='OPEN'
                     HAVING COUNT(*)=0
-                        OR SUM(CASE WHEN t.observed_take_profit_qty>0 THEN 1 ELSE 0 END)>0
+                        OR SUM(CASE WHEN t.observed_take_profit_id IS NOT NULL
+                                     OR t.observed_take_profit_qty IS NOT 0.0
+                                     OR COALESCE(t.observed_take_profit_avg_price,0)<>0 THEN 1 ELSE 0 END)>0
                         OR ABS(SUM(t.quantity-COALESCE(t.partial_qty_sold,0))-?)>0.0000001)
-            """)) {
+            """ + " AND " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY
+                    + (owner == null ? "" : " AND " + OWNED_OPEN_URGENT_LOT))) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
@@ -1983,9 +2568,10 @@ public class TradeDatabase implements AutoCloseable {
             ps.setString(6, symbol);
             ps.setString(7, broker);
             ps.setString(8, symbol);
-            ps.setString(9, broker);
-            ps.setString(10, symbol);
-            ps.setDouble(11, quantity);
+            ps.setDouble(9, quantity);
+            ps.setString(10, broker);
+            ps.setString(11, symbol);
+            if (owner != null) bindUrgentRetryOwner(ps, 12, broker, symbol, owner);
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot persist SELL intent, refusing broker order", e);
@@ -2048,15 +2634,28 @@ public class TradeDatabase implements AutoCloseable {
      * never reuse that same broker execution as its own successful SELL.
      */
     public boolean consumeBrokerExitFill(String broker, String symbol, String id) {
+        return consumeBrokerExitFill(broker, symbol, id, null);
+    }
+
+    public boolean consumeBrokerExitFill(String broker, String symbol, String id, UrgentRetryOwner owner) {
         long stamp = lock.writeLock();
         try (var ps = connection.prepareStatement("""
             UPDATE broker_exit_intents SET state = 'CONSUMED'
             WHERE broker = ? AND symbol = ? AND client_order_id = ?
               AND state <> 'CONSUMED'
-            """)) {
+            """ + (owner == null ? " AND " + UNAMBIGUOUS_BROKER_EXIT_IDENTITY
+                    : " AND trade_id=? AND quantity=? AND " + OWNED_OPEN_URGENT_LOT))) {
             ps.setString(1, broker);
             ps.setString(2, symbol);
             ps.setString(3, id);
+            if (owner == null) {
+                ps.setString(4, broker);
+                ps.setString(5, symbol);
+            } else {
+                ps.setLong(4, owner.lotId());
+                ps.setDouble(5, owner.quantity());
+                bindUrgentRetryOwner(ps, 6, broker, symbol, owner);
+            }
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot atomically consume confirmed broker SELL fill", e);
@@ -2071,6 +2670,28 @@ public class TradeDatabase implements AutoCloseable {
 
     public void releaseUnfilledBrokerExitIntent(String broker, String symbol, String id) {
         releaseBrokerExitIntent(broker, symbol, id, true);
+    }
+
+    /**
+     * The caller must own this exact newly claimed intent and have definitive
+     * local proof the deadline prevented submission before the delegate call.
+     * No release on unknown broker/transport outcomes.
+     */
+    public boolean releaseLocallyUnsubmittedBrokerExitIntent(String broker, String symbol, String clientId) {
+        long stamp = lock.writeLock();
+        try (var ps = connection.prepareStatement("""
+            DELETE FROM broker_exit_intents WHERE broker=? AND symbol=? AND client_order_id=?
+              AND state='SUBMITTING' AND observed_fill_qty=0 AND observed_fill_avg_price IS NULL
+            """)) {
+            ps.setString(1, broker);
+            ps.setString(2, symbol);
+            ps.setString(3, clientId);
+            return ps.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot release locally unsubmitted SELL intent", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
     }
 
     private void releaseBrokerExitIntent(String broker, String symbol, String id, boolean requireUnfilled) {
@@ -2107,6 +2728,30 @@ public class TradeDatabase implements AutoCloseable {
         long stamp = lock.readLock();
         try {
             return new SessionSnapshot(readBucketsLocked(from, until), readScanDetailsLocked(broker, from, until));
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+
+    /** Bounded read of the newest primary-profile detail in the requested session. */
+    public java.util.Optional<ScanDetail> latestScanDetail(String broker, Instant from, Instant until) {
+        long stamp = lock.readLock();
+        try (var q = connection.prepareStatement("""
+                SELECT ended_ms,buys,sells,attempts,outcome,reasons FROM scan_details
+                WHERE ended_ms>=? AND ended_ms<? AND lower(broker)=lower(?) AND lower(profile)=lower(?)
+                ORDER BY ended_ms DESC,rowid DESC LIMIT 1
+                """)) {
+            q.setLong(1, from.toEpochMilli());
+            q.setLong(2, until.toEpochMilli());
+            q.setString(3, broker);
+            q.setString(4, broker);
+            try (var r = q.executeQuery()) {
+                if (!r.next()) return java.util.Optional.empty();
+                return java.util.Optional.of(new ScanDetail(Instant.ofEpochMilli(r.getLong(1)),
+                        r.getInt(2), r.getInt(3), r.getInt(4), r.getString(5), r.getString(6)));
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read latest scan detail", e);
         } finally {
             lock.unlockRead(stamp);
         }
@@ -2375,7 +3020,10 @@ public class TradeDatabase implements AutoCloseable {
                 .log("[TRADE_CLOSE] Trade closed");
         } catch (SQLException e) {
             logger.error("closeTrade(reason) failed for {}", symbol, e);
-            closeTrade(symbol, exitTime, exitPrice, pnl, broker); // fallback
+            // StampedLock is not reentrant. Calling the other closeTrade
+            // overload here can deadlock and falsely stall reconciliation.
+            // Keep durable obligations for a later authoritative retry.
+            throw new IllegalStateException("Database write failed while closing trade", e);
         } finally {
             lock.unlockWrite(stamp);
         }
@@ -2710,3 +3358,5 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 }
+
+

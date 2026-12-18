@@ -20,3 +20,13 @@ it('reports lost telemetry separately from zero trades', async () => {
   expect(await screen.findByText('UNAVAILABLE')).toBeTruthy();
   expect(screen.queryByText('0')).toBeNull();
 });
+
+it('shows after-close problem separately from the regular session status', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true, json:async()=>({
+    status:'OBSERVED', evaluated:1, completed:1, failed:0, partial:false,
+    detailedCycles:1, cycleStops:{}, rejections:{}, buy:0, sell:0, buyAttempts:0,
+    postClose:{status:'OBSERVED', outcome:'EOD_MISSED_CLOSE', observedAt:'2026-12-16T21:00:20Z'}
+  })}));
+  render(<SessionDiagnostics />);
+  expect(await screen.findByText(/After-close check.*EOD MISSED CLOSE/)).toBeTruthy();
+});

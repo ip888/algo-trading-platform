@@ -53,13 +53,16 @@ class LinkedFlatExitTest {
                 .put("side","buy").put("order_class","bracket").put("status","filled")
                 .put("symbol","SPY").put("qty","2").put("filled_qty","2");
         var legs = parent.putArray("legs");
-        legs.add(sale());
+        legs.add(sale().put("type", "stop"));
         var sibling = legs.addObject().put("id","tp").put("symbol","SPY").put("side","sell")
-                .put("status","pending_cancel").put("filled_qty","0");
+                .put("type","limit").put("status","pending_cancel").put("filled_qty","0");
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
         assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
         sibling.put("status","canceled");
+        sibling.remove("type");
+        assertTrue(FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).isEmpty());
+        sibling.put("type","limit");
         assertEquals(99,FlatExitReconciliation.linkedFill(broker,lot("entry",null),observed).orElseThrow().price());
     }
 
@@ -68,8 +71,8 @@ class LinkedFlatExitTest {
                 .put("side","buy").put("order_class","bracket").put("status","filled")
                 .put("symbol","SPY").put("qty","2").put("filled_qty","2");
         var legs = parent.putArray("legs");
-        var stop = sale().put("id", "stop").put("qty", "1").put("filled_qty", "1");
-        var target = sale().put("id", "target").put("status", "canceled")
+        var stop = sale().put("id", "stop").put("type", "stop").put("qty", "1").put("filled_qty", "1");
+        var target = sale().put("id", "target").put("type", "limit").put("status", "canceled")
                 .put("filled_qty", "1").put("filled_avg_price", "105").put("canceled_at", sold.toString());
         legs.add(stop).add(target);
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
@@ -149,6 +152,9 @@ class LinkedFlatExitTest {
         legs.add(target).add(stop);
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
+        // Parent nesting establishes lineage, while an independent symbol
+        // open-order response establishes current remaining protection.
+        when(broker.getOpenOrders("SPY")).thenReturn(legs.deepCopy());
         var lot = lot("entry", null);
         assertEquals(new FlatExitReconciliation.PartialTakeProfit("target", 1, 105, true),
                 FlatExitReconciliation.partialTakeProfit(broker, lot, 1).orElseThrow());
@@ -215,9 +221,9 @@ class LinkedFlatExitTest {
                 .put("side", "buy").put("order_class", "bracket").put("status", "filled")
                 .put("symbol", "SPY").put("qty", "2").put("filled_qty", "2");
         var legs = parent.putArray("legs");
-        var target = sale().put("id", "target").put("status", "canceled").put("filled_qty", "1")
+        var target = sale().put("id", "target").put("type", "limit").put("status", "canceled").put("filled_qty", "1")
                 .put("filled_avg_price", "105").put("canceled_at", sold.toString());
-        legs.add(target).add(sale().put("id", "stop").put("qty", "1").put("filled_qty", "1"));
+        legs.add(target).add(sale().put("id", "stop").put("type", "stop").put("qty", "1").put("filled_qty", "1"));
         when(broker.getOrderByClientOrderId("entry")).thenReturn(parent);
         when(broker.getOrderById("parent")).thenReturn(parent);
         var checkpoint = new ReconciliationLot(1, "SPY", opened, 100, 2, 0, "entry", null,
@@ -272,8 +278,8 @@ class LinkedFlatExitTest {
         when(broker.getOrderById("parent")).thenReturn(parent);
 
         try (var db = new TradeDatabase(dir.resolve("legacy.db").toString())) {
-            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
             assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", entryId, 2, 99, 102));
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
             var lot = db.openReconciliationLots("alpaca").getFirst();
             assertTrue(FlatExitReconciliation.legacyBracketFill(broker, lot, observed,
                     db.getBrokerEntryIntent("alpaca", "SPY")).isEmpty());

@@ -51,6 +51,7 @@ public class ResilientBrokerClient {
     private final RateLimiter rateLimiter;
     private final Retry retry;
     private final MeterRegistry meterRegistry;
+    private final java.time.Clock mutationClock;
 
     // Enabled by production orchestration before ProfileManager is constructed.
     private com.trading.persistence.TradeDatabase durableOrderDatabase;
@@ -67,10 +68,14 @@ public class ResilientBrokerClient {
     public double getConfirmedSellFillPrice(String symbol) {
         var db = durableOrderDatabase;
         if (db == null) throw new IllegalStateException("Durable SELL accounting not configured");
+        requireUnambiguousSellIdentity(db, durableOrderBroker, symbol);
         var intent = db.getBrokerExitIntent(durableOrderBroker, symbol);
-        if (intent == null) throw new IllegalStateException("No tracked SELL intent for " + symbol);
+        if (intent == null || !"CONSUMED".equals(intent.state())) {
+            throw new IllegalStateException("No consumed SELL intent for " + symbol);
+        }
         var order = getOrderByClientOrderId(intent.clientOrderId());
-        if (order == null || !"filled".equals(order.path("status").asText(""))) {
+        if (!matchesTrackedSell(order, symbol, intent.clientOrderId(), intent.quantity(), false)
+                || !"filled".equals(order.path("status").asText(""))) {
             throw new IllegalStateException("Broker SELL not fully filled for " + symbol);
         }
         try {
@@ -80,6 +85,10 @@ public class ResilientBrokerClient {
                 || Math.abs(qty - intent.quantity()) > 0.0000001
                 || !Double.isFinite(price) || price <= 0.0) {
                 throw new IllegalStateException("Incomplete broker SELL fill for " + symbol);
+            }
+            requireUnambiguousSellIdentity(db, durableOrderBroker, symbol);
+            if (!intent.equals(db.getBrokerExitIntent(durableOrderBroker, symbol))) {
+                throw new IllegalStateException("SELL fill price ownership changed for " + symbol);
             }
             return price;
         } catch (NumberFormatException e) {
@@ -94,6 +103,133 @@ public class ResilientBrokerClient {
 
     private void submitSafelyTrackedSell(String symbol, double qty, String type,
                                          String tif, Double limitPrice, boolean bypassCircuitBreaker) {
+        submitSafelyTrackedSell(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, null);
+    }
+
+    /** Positive local evidence that this invocation stopped BEFORE calling the broker delegate. */
+    public static final class MutationDeadlineElapsed extends IllegalStateException {
+        private MutationDeadlineElapsed() {
+            super("Regular session deadline elapsed before broker mutation");
+        }
+    }
+
+    private void dispatchTrackedSell(String symbol, double qty, String type, String tif, Double price,
+            String orderId, java.time.Instant deadline, java.util.concurrent.atomic.AtomicBoolean delegateStarted) {
+        if (deadline != null && delegate instanceof AlpacaClient alpaca) {
+            try {
+                alpaca.placeOrderTrackedBefore(symbol, qty, "sell", type, tif, price, orderId, deadline, mutationClock);
+            } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                // The concrete transport positively attested that HTTP send never started.
+                delegateStarted.set(false);
+                throw new MutationDeadlineElapsed();
+            }
+        } else {
+            delegate.placeOrderTracked(symbol, qty, "sell", type, tif, price, orderId);
+        }
+    }
+
+    private void requireMutationBefore(java.time.Instant deadline) {
+        if (deadline != null && !mutationClock.instant().isBefore(deadline)) {
+            throw new MutationDeadlineElapsed();
+        }
+    }
+
+    /** EOD must use the same durable SELL gateway, with a final deadline check inside the mutation. */
+    public void placeEodSellBefore(String symbol, double qty, java.time.Instant deadline) {
+        java.util.Objects.requireNonNull(deadline);
+        if (!hasDurableSellSafety()) throw new IllegalStateException("Durable SELL safety unavailable");
+        submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline);
+    }
+
+    /** Preserve the urgent circuit-breaker bypass, but never bypass the regular-session deadline. */
+    public void placeUrgentSellBefore(String symbol, double qty, java.time.Instant deadline) {
+        java.util.Objects.requireNonNull(deadline);
+        if (!hasDurableSellSafety()) throw new IllegalStateException("Durable SELL safety unavailable");
+        submitSafelyTrackedSell(symbol, qty, "market", "day", null, true, deadline);
+    }
+
+    public record OwnedUrgentSellFill(String clientOrderId, double price, java.time.Instant filledAt) {}
+
+    /** Exact full-lot EOD accounting; retain the normal circuit-breaker and deadline. */
+    public OwnedUrgentSellFill placeOwnedEodSellBefore(String symbol, double qty, java.time.Instant deadline,
+            com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        java.util.Objects.requireNonNull(deadline);
+        java.util.Objects.requireNonNull(owner);
+        if (!hasDurableSellSafety() || owner.quantity() != qty) {
+            throw new IllegalStateException("EOD lot ownership unavailable or quantity changed");
+        }
+        return java.util.Objects.requireNonNull(
+                submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline, owner));
+    }
+
+    /** Retry only the original immutable lot captured by the fresh in-process trigger. */
+    public OwnedUrgentSellFill placeOwnedUrgentSellBefore(String symbol, double qty, java.time.Instant deadline,
+            com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        java.util.Objects.requireNonNull(deadline);
+        java.util.Objects.requireNonNull(owner);
+        if (!hasDurableSellSafety() || owner.quantity() != qty) {
+            throw new IllegalStateException("Urgent retry ownership unavailable or quantity changed");
+        }
+        return java.util.Objects.requireNonNull(
+                submitSafelyTrackedSell(symbol, qty, "market", "day", null, true, deadline, owner));
+    }
+
+    /**
+     * Admission scope for one synchronous operation, from BEFORE any durable
+     * claim through its last local acknowledgement. Callers making a journal
+     * write outside this gateway must acquire their own outer scope. Scope
+     * admission is not release authorization; no freeze activation exists.
+     */
+    public interface MutationScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    public MutationScope beginMutationScope() {
+        var permit = AlpacaClient.MUTATIONS.enterMutation();
+        return permit::close;
+    }
+
+    /**
+     * Non-critical synchronous background jobs must defer without stamping a
+     * completed attempt while process mutation admission is closed.
+     * The caller owns the remaining local work until the permit closes.
+     * This only admits work; it cannot activate a freeze.
+     */
+    public static final String BACKGROUND_MUTATION_DEFERRED = "MUTATION_ADMISSION_CLOSED";
+
+    public static Optional<MutationScope> tryBeginBackgroundMutationScope() {
+        try {
+            var permit = AlpacaClient.MUTATIONS.enterMutation();
+            return Optional.<MutationScope>of(permit::close);
+        } catch (BrokerMutationBarrier.MutationFrozen frozen) {
+            return Optional.empty();
+        }
+    }
+
+    private void submitSafelyTrackedSell(String symbol, double qty, String type,
+                                         String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                         java.time.Instant deadline) {
+        submitSafelyTrackedSell(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline, null);
+    }
+
+    private OwnedUrgentSellFill submitSafelyTrackedSell(String symbol, double qty, String type,
+                                         String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                         java.time.Instant deadline,
+                                         com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        requireMutationBefore(deadline);
+        // Freeze must see the durable claim, broker call and journal
+        // acknowledgement as one admitted operation. The transport's inner
+        // scope can be admitted on this thread while a drain is waiting.
+        try (var scope = beginMutationScope()) {
+            return submitSafelyTrackedSellAdmitted(symbol, qty, type, tif, limitPrice, bypassCircuitBreaker, deadline, owner);
+        }
+    }
+
+    private OwnedUrgentSellFill submitSafelyTrackedSellAdmitted(String symbol, double qty, String type,
+                                                 String tif, Double limitPrice, boolean bypassCircuitBreaker,
+                                                 java.time.Instant deadline,
+                                                 com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        requireMutationBefore(deadline);
         var db = durableOrderDatabase;
         if (db == null) {
             // Compatibility with historical non-production mock clients; live
@@ -106,7 +242,7 @@ public class ResilientBrokerClient {
                     return null;
                 });
             }
-            return;
+            return null;
         }
         String broker = durableOrderBroker;
         // Discretionary exits release protective orders first. A resting LIMIT
@@ -114,6 +250,7 @@ public class ResilientBrokerClient {
         final String executionType = "market";
         final String executionTif = "day";
         final Double executionLimit = null;
+        requireUnambiguousSellIdentity(db, broker, symbol);
         var intent = db.getBrokerExitIntent(broker, symbol);
         if (intent == null) {
             // A stale local position is never permission to sell shares that the
@@ -131,30 +268,58 @@ public class ResilientBrokerClient {
             var matchingPositions = brokerPositions.stream()
                 .filter(p -> symbol.equalsIgnoreCase(p.symbol()))
                 .toList();
-            if (matchingPositions.size() != 1 || !matchingPositions.getFirst().isConfirmedLong()) {
+            if (matchingPositions.size() != 1 || !symbol.equals(matchingPositions.getFirst().symbol())
+                    || !matchingPositions.getFirst().isConfirmedLong()) {
                 throw new IllegalStateException("SELL blocked: broker long position unconfirmed for " + symbol);
             }
             double brokerQty = matchingPositions.getFirst().quantity();
             if (!Double.isFinite(qty) || qty <= 0 || !Double.isFinite(brokerQty)
-                    || Math.abs(brokerQty - qty) > 0.0000001) {
+                    || (owner == null ? Math.abs(brokerQty - qty) > 0.0000001 : brokerQty != qty)) {
                 // P0 containment: auto partial exits need a dedicated durable
                 // quantity-aware lifecycle. Until then, do not split a position
                 // across multiple overlapping SELL intents.
                 throw new IllegalStateException("SELL blocked: only full-position exits are enabled; requested "
                     + qty + ", broker holds " + brokerQty + " of " + symbol);
             }
+            requireMutationBefore(deadline);
             String id = "atp_sell_" + java.util.UUID.randomUUID().toString().replace("-", "");
-            if (db.claimBrokerExitIntent(broker, symbol, id, qty)) {
+            if (owner == null ? db.claimBrokerExitIntent(broker, symbol, id, qty)
+                    : db.claimBrokerExitIntent(broker, symbol, id, qty, owner)) {
                 intent = db.getBrokerExitIntent(broker, symbol);
                 if (intent == null) throw new IllegalStateException("Persisted SELL intent disappeared");
+                if (!id.equals(intent.clientOrderId())
+                        || (owner != null && !db.matchesUrgentExitIntent(broker, symbol, id, owner))) {
+                    throw new IllegalStateException("SELL intent ownership changed after claim");
+                }
+                requireUnambiguousSellIdentity(db, broker, symbol);
                 final String orderId = id;
-                if (bypassCircuitBreaker) {
-                    delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
-                } else {
-                    executeMutation("placeOrderTracked", () -> {
-                        delegate.placeOrderTracked(symbol, qty, "sell", executionType, executionTif, executionLimit, orderId);
-                        return null;
-                    });
+                // Track the delegate boundary, not the response. A transport failure
+                // after entering the delegate remains ambiguous.
+                var delegateStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
+                try {
+                    if (bypassCircuitBreaker) {
+                        requireMutationBefore(deadline);
+                        delegateStarted.set(true);
+                        dispatchTrackedSell(symbol, qty, executionType, executionTif, executionLimit, orderId, deadline, delegateStarted);
+                    } else {
+                        executeMutation("placeOrderTracked", () -> {
+                            requireMutationBefore(deadline);
+                            delegateStarted.set(true);
+                            dispatchTrackedSell(symbol, qty, executionType, executionTif, executionLimit, orderId, deadline, delegateStarted);
+                            return null;
+                        });
+                    }
+                } catch (MutationDeadlineElapsed beforeSend) {
+                    if (!delegateStarted.get()) {
+                        try {
+                            if (!db.releaseLocallyUnsubmittedBrokerExitIntent(broker, symbol, orderId)) {
+                                beforeSend.addSuppressed(new IllegalStateException("Unsubmitted SELL ownership changed"));
+                            }
+                        } catch (RuntimeException cleanupFailure) {
+                            beforeSend.addSuppressed(cleanupFailure);
+                        }
+                    }
+                    throw beforeSend;
                 }
             } else {
                 intent = db.getBrokerExitIntent(broker, symbol);
@@ -164,11 +329,19 @@ public class ResilientBrokerClient {
             }
         }
         if (intent == null) throw new IllegalStateException("SELL order intent state is unknown");
+        if (owner != null && !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner)) {
+            throw new IllegalStateException("Existing SELL intent is not owned by the original urgent retry lot");
+        }
         if ("CONSUMED".equals(intent.state())) {
             throw new IllegalStateException("Previous SELL was already confirmed and processed; await portfolio reconciliation");
         }
         // Never issue a second POST while the previous order is unresolved.
         var order = getOrderByClientOrderId(intent.clientOrderId());
+        if (!matchesTrackedSell(order, symbol, intent.clientOrderId(), intent.quantity(), owner != null)
+                || (owner != null && !db.matchesUrgentExitIntent(broker, symbol, intent.clientOrderId(), owner))) {
+            throw new IllegalStateException("SELL evidence or lot ownership changed; keep intent locked");
+        }
+        requireUnambiguousSellIdentity(db, broker, symbol);
         String status = order.path("status").asText("");
         double filled;
         try {
@@ -177,7 +350,13 @@ public class ResilientBrokerClient {
             throw new IllegalStateException("SELL fill quantity unavailable, keep intent locked", e);
         }
         if ("filled".equals(status) && Double.isFinite(filled) && filled > 0.0
-                && Math.abs(filled - intent.quantity()) <= 0.0000001) {
+                && (owner == null ? Math.abs(filled - intent.quantity()) <= 0.0000001
+                                  : exactOwnedQuantity(order.path("filled_qty"), owner.quantity()))) {
+            // A different (e.g. residual) caller quantity is not proof that this
+            // full historical execution belongs to that caller's accounting.
+            if (!Double.isFinite(qty) || qty <= 0 || Math.abs(qty - intent.quantity()) > 0.0000001) {
+                throw new IllegalStateException("SELL caller quantity changed; await reconciliation");
+            }
             double price;
             try {
                 price=Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
@@ -190,10 +369,23 @@ public class ResilientBrokerClient {
             // A broker fill may satisfy exactly ONE caller. Do not release the
             // lock until a later broker-flat reconciliation; otherwise another
             // exit path can accidentally reuse this historical execution.
-            if (!db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId())) {
-                throw new IllegalStateException("SELL execution has already been consumed");
+            java.time.Instant filledAt = null;
+            if (owner != null) {
+                try {
+                    if (!order.path("filled_at").isTextual()) throw new java.time.DateTimeException("Missing fill timestamp");
+                    filledAt = java.time.Instant.parse(order.path("filled_at").textValue());
+                } catch (java.time.DateTimeException invalid) {
+                    throw new IllegalStateException("Urgent retry SELL fill time unavailable", invalid);
+                }
+                if (filledAt.isBefore(owner.entryTime()) || filledAt.isAfter(mutationClock.instant())) {
+                    throw new IllegalStateException("Urgent retry SELL fill time does not belong to the original lot");
+                }
             }
-            return;
+            if (!(owner == null ? db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId())
+                    : db.consumeBrokerExitFill(broker, symbol, intent.clientOrderId(), owner))) {
+                throw new IllegalStateException("SELL execution has already been consumed or owner changed");
+            }
+            return owner == null ? null : new OwnedUrgentSellFill(intent.clientOrderId(), price, filledAt);
         }
         if (("partially_filled".equals(status) || "canceled".equals(status) || "expired".equals(status))
                 && Double.isFinite(filled) && filled > 0 && filled < intent.quantity()) {
@@ -210,9 +402,49 @@ public class ResilientBrokerClient {
     }
 
 
+    /** Negative identity gate only; never grants permission to send or book a SELL. */
+    private static void requireUnambiguousSellIdentity(com.trading.persistence.TradeDatabase db, String broker, String symbol) {
+        if (db.hasAmbiguousBrokerExitIntentIdentity(broker, symbol)) {
+            throw new IllegalStateException("Ambiguous SELL journal or lot identity; keep intent locked");
+        }
+    }
+
+    /** Exact broker order identity before any fill, partial checkpoint or terminal release. */
+    private static boolean matchesTrackedSell(JsonNode order, String symbol, String clientOrderId,
+            double quantity, boolean exactQuantity) {
+        if (order == null || !order.path("id").isTextual() || order.path("id").textValue().isBlank()
+                || !clientOrderId.equals(order.path("client_order_id").textValue())
+                || !symbol.equals(order.path("symbol").textValue())
+                || !"sell".equals(order.path("side").textValue())
+                || !Double.isFinite(quantity) || quantity <= 0) return false;
+        if (exactQuantity) return exactOwnedQuantity(order.path("qty"), quantity);
+        try {
+            double observed = Double.parseDouble(order.path("qty").asText("NaN"));
+            return Double.isFinite(observed) && observed > 0 && Math.abs(observed - quantity) <= 0.0000001;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
+    private static boolean exactOwnedQuantity(com.fasterxml.jackson.databind.JsonNode value, double quantity) {
+        if (value == null || (!value.isNumber() && !value.isTextual())) return false;
+        try {
+            return new java.math.BigDecimal(value.asText()).compareTo(java.math.BigDecimal.valueOf(quantity)) == 0;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
     public ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry) {
+        this(delegate, meterRegistry, java.time.Clock.systemUTC());
+    }
+
+    /** Deterministic deadline tests; production construction uses the UTC system clock. */
+    protected ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry,
+                                    java.time.Clock mutationClock) {
         this.delegate = delegate;
         this.meterRegistry = meterRegistry;
+        this.mutationClock = java.util.Objects.requireNonNull(mutationClock);
 
         // Circuit Breaker: Open after 50% failures in 10 requests
         // AUTO-RECOVERY: Wait only 15 seconds before trying again (faster for trading)
@@ -223,7 +455,7 @@ public class ResilientBrokerClient {
             .slidingWindowSize(10)
             .permittedNumberOfCallsInHalfOpenState(5)  // More test calls in half-open
             .automaticTransitionFromOpenToHalfOpenEnabled(true)  // Auto-transition!
-            .ignoreExceptions(PDTRejectedException.class)  // PDT is not an infra failure
+            .ignoreExceptions(PDTRejectedException.class, MutationDeadlineElapsed.class) // Local cutoff is not an API failure
             .build();
         this.circuitBreaker = CircuitBreaker.of("alpaca-api", cbConfig);
 
@@ -559,7 +791,33 @@ public class ResilientBrokerClient {
     }
 
     public JsonNode amendExitLimit(String orderId, String clientId, java.math.BigDecimal price) {
-        return executeMutation("amendExitLimit", () -> delegate.amendExitLimit(orderId, clientId, price));
+        return amendExitLimitBefore(orderId, clientId, price, null);
+    }
+
+    public JsonNode amendExitLimitBefore(String orderId, String clientId, java.math.BigDecimal price,
+                                         java.time.Instant deadline) {
+        requireMutationBefore(deadline);
+        return executeMutation("amendExitLimit", () -> {
+            requireMutationBefore(deadline);
+            try {
+                if (deadline != null && delegate instanceof AlpacaClient alpaca) {
+                    try {
+                        return alpaca.amendExitLimitBefore(orderId, clientId, price, deadline, mutationClock);
+                    } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                        // Convert only our concrete, pre-dispatch signal, outside the
+                        // ambiguous delegate exception handler below.
+                        throw beforeHttp;
+                    }
+                }
+                return delegate.amendExitLimit(orderId, clientId, price);
+            } catch (AlpacaClient.TransportDeadlineElapsed beforeHttp) {
+                if (delegate instanceof AlpacaClient) throw new MutationDeadlineElapsed();
+                throw new IllegalStateException("Amendment submission outcome unknown", beforeHttp);
+            } catch (MutationDeadlineElapsed downstream) {
+                // Only this gateway's local pre-delegate check is safe to classify as never sent.
+                throw new IllegalStateException("Amendment submission outcome unknown", downstream);
+            }
+        });
     }
 
     public void replaceOrder(String orderId, Double qty, Double limitPrice, Double stopPrice) {
@@ -592,3 +850,4 @@ public class ResilientBrokerClient {
         String state
     ) {}
 }
+

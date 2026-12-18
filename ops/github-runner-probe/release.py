@@ -81,16 +81,46 @@ def require_health(result, flat=False):
         fail("Release health gate failed" + ("; pre-deploy account must be flat with no open orders" if flat else ""))
 
 
+def require_no_exit_obligations(result):
+    if result.get("db_exit_obligations_clear") is not True:
+        fail("Release requires verified reconciled urgent exits and protected amendments")
+
+
 def require_release_state(result):
     require_health(result, flat=True)
     if result.get("db_broker_intents_clear") is not True:
         fail("Release requires verified empty SQLite broker intent journals")
+    require_no_exit_obligations(result)
+    if result.get("db_open_trades_clear") is not True:
+        fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
 def require_prepare_state(result):
     require_release_state(result)
     if result.get("alpaca_market_open") is not False:
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
+    if result.get("alpaca_clock_fresh") is not True:
+        fail("Release requires a fresh timezone-aware Alpaca clock sample")
+    if result.get("admin_token_configured") is not True:
+        fail("Release requires the existing protected dashboard admin credential")
+
+
+def owned_probe_source(source, ownership):
+    if not isinstance(ownership, str) or not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", ownership):
+        fail("Prepared maintenance ownership not verified")
+    marker = "expected_maintenance_id = None"
+    if source.count(marker) != 1:
+        fail("Unexpected maintenance probe format")
+    return source.replace(marker, f"expected_maintenance_id = {ownership!r}", 1)
+
+
+def require_maintenance_hold(checked):
+    if checked.get("maintenance_owner_verified") is not True:
+        fail("Persistent maintenance ownership lost")
+    if checked.get("entries_paused") is not True:
+        fail("Release requires entry pause immediately before deploy or maintenance completion")
+    if checked.get("maintenance_active") is not True:
+        fail("Persistent maintenance is not active")
 
 
 def maintenance_source(mode, deployment_id):
@@ -138,6 +168,8 @@ def archive_source(source, owner, backup_id):
         fail("Unexpected probe format")
     source = source.rstrip().removesuffix(marker)
     return source + "\n" + code + f"""
+if result.get("db_exit_obligations_clear") is not True:
+    raise ValueError("Unresolved urgent exits or protected amendments")
 archive_reviewed(result, get, {owner!r}, {backup_id!r})
 print(json.dumps({{"completed":True,"archive_checked":True}}))
 """
@@ -158,18 +190,9 @@ def prepare():
     source = Path(__file__).with_name("production_readonly.py").read_text()
     initial = execute(token, machine, source)
     deployment_id=sha+'-'+secrets.token_hex(8)
-    archive = (initial.get("db_broker_intents_clear") is False
-               and os.environ.get("GITHUB_JOB") == "production-deploy"
-               and os.environ.get("GITHUB_REF") == "refs/heads/main"
-               and os.environ.get("GITHUB_EVENT_NAME") == "push")
-    if archive:
-        require_health(initial, flat=True)
-        if initial.get("alpaca_market_open") is not False:
-            fail("Archive requires a closed regular session")
-        check_archive(token, machine, source, None, deployment_id)
-        print(json.dumps({"read_only_archive_evidence_verified": True}))
-    else:
-        require_prepare_state(initial)
+    # Release must never archive or reset journals to manufacture readiness.
+    # Even a normal main push requires empty reconciled journals before maintenance.
+    require_prepare_state(initial)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
     drained=execute(token,machine,maintenance_source('prepare',deployment_id))
@@ -178,11 +201,12 @@ def prepare():
     maintenance_id=drained.get('maintenance_id','')
     if not isinstance(maintenance_id,str) or not re.fullmatch(r'[0-9a-f]{40}-[0-9a-f]{16}',maintenance_id):
         fail('Maintenance ownership not confirmed')
-    if archive:
-        check_archive(token, machine, source, maintenance_id, deployment_id)
-        print(json.dumps({"reviewed_archive_and_restore_verified": True}))
+    if drained.get("admin_token_configured") is not True:
+        fail("Release requires the existing protected dashboard admin credential")
     # Exposure and market status may change while completed cycles drain.
-    require_prepare_state(execute(token, machine, source))
+    checked = execute(token, machine, owned_probe_source(source, maintenance_id))
+    require_prepare_state(checked)
+    require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
 os.umask(0o077)
@@ -211,15 +235,6 @@ print(json.dumps({'completed':True,'backup_ok':ok}))
     # GitHub masks these pre-existing secret values; write them only to the runner's env file.
     with open(os.environ["GITHUB_ENV"], "a") as file:
         file.write("FLY_API_TOKEN=" + token + "\nFLY_ACCESS_TOKEN=" + token + "\n")
-    if not drained.get('admin_token_configured'):
-        # Stage only: never restart the old process while it holds the maintenance lock.
-        admin=secrets.token_hex(32)
-        env=os.environ.copy();env['FLY_API_TOKEN']=token;env['FLY_ACCESS_TOKEN']=token
-        staged=subprocess.run(['flyctl','secrets','set','--app',probe.APP,'--stage','TRADING_ADMIN_TOKEN=-'],
-            input=admin.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-        if staged.returncode:
-            private_diagnostic({'stage_error':staged.stderr.decode(errors='replace')})
-            fail('Could not stage protected dashboard admin credential')
     print(json.dumps({"release_preflight_passed": True, "sqlite_backup_verified": True}))
 
 
@@ -233,16 +248,10 @@ def predeploy():
     if machine["id"] != state["machine"] or volume != state["volume"]:
         fail("Machine or persistent volume changed unexpectedly")
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    ownership = state.get("deployment_id")
-    if not isinstance(ownership, str) or not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", ownership):
-        fail("Prepared maintenance ownership not verified")
-    source = source.replace("expected_maintenance_id = None", f"expected_maintenance_id = {ownership!r}", 1)
+    source = owned_probe_source(source, state.get("deployment_id"))
     checked = execute(token, machine, source)
     require_prepare_state(checked)
-    if checked.get("maintenance_owner_verified") is not True:
-        fail("Persistent maintenance ownership lost before deploy")
-    if checked.get("entries_paused") is not True:
-        fail("Release requires entry pause immediately before deploy")
+    require_maintenance_hold(checked)
 
 
 def verify():
@@ -253,7 +262,8 @@ def verify():
     digest = os.environ.get('EXPECTED_MACHINE_DIGEST','')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
         fail('Resolved linux/amd64 image digest missing')
-    source = Path(__file__).with_name("production_readonly.py").read_text()
+    source = owned_probe_source(Path(__file__).with_name("production_readonly.py").read_text(),
+                                state.get("deployment_id"))
     consecutive = 0
     last_gate='No stable production sample'
     verifying_since=time.monotonic()
@@ -271,11 +281,8 @@ def verify():
             # Bound the heartbeat observation using the start of the remote read.
             sampled_after = time.monotonic()
             checked=execute(token,machine,source)
-            require_release_state(checked)
-            if checked.get('admin_token_configured') is not True:
-                fail('Protected dashboard admin credential not active')
-            if checked.get('maintenance_active') is not True:
-                fail('New process did not retain deployment maintenance')
+            require_prepare_state(checked)
+            require_maintenance_hold(checked)
             # Count each completed heartbeat at most once, even if a healthy
             # endpoint returns the same cycle throughout several polls.
             try:
@@ -321,3 +328,4 @@ if __name__ == "__main__":
         # Exception text from network/SQLite APIs can contain private data; do not print it.
         print(json.dumps({"release_failed": True, "error_type": type(error).__name__}))
         raise SystemExit(1)
+

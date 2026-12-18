@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import sqlite3
+import tempfile
 import unittest
 from unittest.mock import patch
 import probe
@@ -73,7 +74,7 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_exposure_or_unavailable_broker_blocks_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear", "db_open_trades_clear"), True)
         for field in ("account_flat", "alpaca_live_read_access", "orders_response_complete"):
             with self.subTest(field=field), patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={**healthy, field: False}) as execute, \
@@ -83,7 +84,8 @@ class ReleaseGatesTest(unittest.TestCase):
                 execute.assert_called_once()
                 maintenance.assert_not_called()
 
-    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
     def test_unresolved_or_unknown_intent_state_blocks_maintenance_on_flat_account(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
@@ -93,11 +95,13 @@ class ReleaseGatesTest(unittest.TestCase):
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={
                         **healthy, "alpaca_market_open": False, "db_broker_intents_clear": intent_state
-                    }) as execute, patch.object(release, "maintenance_source") as maintenance:
+                    }) as execute, patch.object(release, "maintenance_source") as maintenance, \
+                    patch.object(release, "check_archive") as archive:
                 with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
                     release.prepare()
                 execute.assert_called_once()
                 maintenance.assert_not_called()
+                archive.assert_not_called()
 
     def test_readonly_probe_checks_both_intent_journals_and_handles_older_schema(self):
         script = Path(release.__file__).with_name("production_readonly.py")
@@ -113,6 +117,7 @@ class ReleaseGatesTest(unittest.TestCase):
                     db.execute("INSERT INTO broker_entry_intents VALUES (1)")
                 if table_with_intent == "broker_exit_intents":
                     db.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                db.commit()
                 output = io.StringIO()
                 with patch.object(sqlite3, "connect", return_value=db), \
                         patch("urllib.request.urlopen", side_effect=OSError), \
@@ -122,11 +127,140 @@ class ReleaseGatesTest(unittest.TestCase):
                 self.assertIs(result["db_broker_intents_clear"], expected)
                 self.assertIs(result["db_integrity_ok"], True)
 
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
+    def test_exit_obligation_gate_blocks_maintenance_and_archive_even_if_flat(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat"), True)
+        for broker_intents_clear in (True, False):
+            for exit_state in (False, None, 1, "true", "missing"):
+                result = {**healthy, "alpaca_market_open": False,
+                          "db_broker_intents_clear": broker_intents_clear}
+                if exit_state != "missing":
+                    result["db_exit_obligations_clear"] = exit_state
+                with self.subTest(broker_intents_clear=broker_intents_clear, exit_state=exit_state), \
+                        patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                        patch.object(release, "execute", return_value=result) as execute, \
+                        patch.object(release, "maintenance_source") as maintenance, \
+                        patch.object(release, "check_archive") as archive:
+                    error = ("reconciled urgent exits and protected amendments" if broker_intents_clear
+                             else "verified empty SQLite broker intent journals")
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        release.prepare()
+                    execute.assert_called_once()
+                    maintenance.assert_not_called()
+                    archive.assert_not_called()
+
+    def test_flat_broker_is_not_proof_of_reconciled_local_inventory(self):
+        script = Path(release.__file__).with_name("production_readonly.py")
+        for case, expected in (("empty", True), ("CLOSED", True), ("CANCELLED", True),
+                               ("OPEN", False), ("UNKNOWN", False), ("null", False), ("missing", None)):
+            with self.subTest(case=case):
+                db = sqlite3.connect(":memory:")
+                db.execute("CREATE TABLE trades (id INTEGER" + ("" if case == "missing" else ", status TEXT") + ")")
+                if case not in ("empty", "missing"):
+                    db.execute("INSERT INTO trades VALUES (1, ?)", (None if case == "null" else case,))
+                db.commit()
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                self.assertIs(json.loads(output.getvalue())["db_open_trades_clear"], expected)
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid",
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
+                                 "db_broker_intents_clear", "db_exit_obligations_clear"), True)
+        for value in (False, None, 1, "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "no unreconciled or unknown SQLite trade status"):
+                release.require_release_state({**healthy, "db_open_trades_clear": value})
+        release.require_release_state({**healthy, "db_open_trades_clear": True})
+
+    def test_readonly_probe_exit_obligations_fail_closed(self):
+        script = Path(release.__file__).with_name("production_readonly.py")
+        for case, expected in (("empty", True), ("closed", True), ("urgent", False),
+                               ("open", False), ("orphan", False), ("null", False),
+                               ("cancelled", False), ("missing-urgent", None),
+                               ("missing-amendments", None), ("missing-status", None)):
+            with self.subTest(case=case):
+                db = sqlite3.connect(":memory:")
+                db.execute("CREATE TABLE trades (id INTEGER" + ("" if case == "missing-status" else ", status TEXT") + ")")
+                db.execute("CREATE TABLE broker_entry_intents (id INTEGER)")
+                db.execute("CREATE TABLE broker_exit_intents (id INTEGER)")
+                if case != "missing-urgent":
+                    db.execute("CREATE TABLE urgent_exit_incidents (id INTEGER)")
+                if case != "missing-amendments":
+                    db.execute("CREATE TABLE protected_exit_amendments (lot_id INTEGER)")
+                if case == "urgent":
+                    db.execute("INSERT INTO urgent_exit_incidents VALUES (1)")
+                if case in ("closed", "open", "null", "cancelled"):
+                    db.execute("INSERT INTO trades VALUES (?, ?)", (1, None if case == "null" else case.upper()))
+                if case in ("closed", "open", "orphan", "null", "cancelled"):
+                    db.execute("INSERT INTO protected_exit_amendments VALUES (1)")
+                db.commit()
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertIs(result["db_exit_obligations_clear"], expected)
+                self.assertIs(result["db_broker_intents_clear"], True)
+
+    def test_readonly_probe_cannot_combine_incompatible_database_snapshots(self):
+        # Before the interleaving: an OPEN lot, no intent. After: a CLOSED
+        # lot and a retained SELL intent. Neither state is clear for release.
+        # WAL lets the writer commit without changing the reader's snapshot.
+        script = Path(release.__file__).with_name("production_readonly.py")
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "synthetic.db"
+            writer = sqlite3.connect(database)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.executescript("""
+                    CREATE TABLE trades (id INTEGER, status TEXT);
+                    CREATE TABLE broker_entry_intents (id INTEGER);
+                    CREATE TABLE broker_exit_intents (id INTEGER);
+                    CREATE TABLE urgent_exit_incidents (id INTEGER);
+                    CREATE TABLE protected_exit_amendments (lot_id INTEGER);
+                    INSERT INTO trades VALUES (1, 'OPEN');
+                """)
+                writer.commit()
+                interleaved = []
+
+                class InterleavingReader(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        cursor = super().execute(sql, *args)
+                        if "SELECT NOT EXISTS (SELECT 1 FROM broker_entry_intents)" in sql:
+                            with writer:
+                                writer.execute("UPDATE trades SET status='CLOSED'")
+                                writer.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                            interleaved.append(True)
+                        return cursor
+
+                reader = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
+                                         factory=InterleavingReader)
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=reader), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertEqual(interleaved, [True])
+                self.assertIs(result["db_readonly_opened"], True)
+                self.assertIs(result["db_broker_intents_clear"], True)
+                self.assertIs(result["db_open_trades_clear"], False)
+                self.assertEqual(writer.execute("SELECT status FROM trades").fetchone()[0], "CLOSED")
+                self.assertEqual(writer.execute("SELECT COUNT(*) FROM broker_exit_intents").fetchone()[0], 1)
+            finally:
+                writer.close()
+
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
     def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear", "db_open_trades_clear"), True)
         for market_open in (True, None, "false", 0):
             with self.subTest(market_open=market_open), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
@@ -141,24 +275,73 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_unsafe_state_after_drain_blocks_backup(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear", "db_open_trades_clear"), True)
         healthy["alpaca_market_open"] = False
-        drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16}
+        healthy["alpaca_clock_fresh"] = True
+        healthy["admin_token_configured"] = True
+        drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16,
+                   "admin_token_configured": True}
         for after_drain, error in (
                 ({"account_flat": False}, "Release health gate failed"),
                 ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
                 ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals"),
+                ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
+                ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
+                ({"db_open_trades_clear": False}, "no unreconciled or unknown SQLite trade status"),
+                ({"db_open_trades_clear": None}, "no unreconciled or unknown SQLite trade status"),
                 ({"alpaca_market_open": True}, "regular stock session is closed"),
-                ({"alpaca_market_open": None}, "regular stock session is closed")):
+                ({"alpaca_market_open": None}, "regular stock session is closed"),
+                ({"admin_token_configured": False}, "existing protected dashboard admin credential"),
+                ({"admin_token_configured": None}, "existing protected dashboard admin credential"),
+                ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
+                ({"maintenance_owner_verified": None}, "Persistent maintenance ownership lost"),
+                ({"entries_paused": False}, "Release requires entry pause"),
+                ({"entries_paused": None}, "Release requires entry pause"),
+                ({"maintenance_active": False}, "Persistent maintenance is not active"),
+                ({"maintenance_active": None}, "Persistent maintenance is not active")):
             with self.subTest(after_drain=after_drain), \
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
-                    patch.object(release, "execute", side_effect=[healthy, drained, {**healthy, **after_drain}]) as execute:
+                    patch.object(release, "execute", side_effect=[healthy, drained, {**healthy,
+                        "maintenance_owner_verified": True, "entries_paused": True,
+                        "maintenance_active": True, **after_drain}]) as execute:
                 with self.assertRaisesRegex(RuntimeError, error):
                     release.prepare()
                 self.assertEqual(3, execute.call_count)
                 first, maintenance, second = [call.args[2] for call in execute.call_args_list]
-                self.assertEqual(first, second)
+                self.assertEqual(first.replace("expected_maintenance_id = None",
+                    f"expected_maintenance_id = {drained['maintenance_id']!r}", 1), second)
                 self.assertNotEqual(first, maintenance)
+
+    @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_JOB": "production-deploy",
+                               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push"})
+    def test_production_release_never_stages_admin_credential_or_treats_unknown_as_configured(self):
+        healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                                 "alpaca_live_read_access", "positions_response_valid", "orders_response_complete",
+                                 "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear",
+                                 "db_broker_intents_clear", "db_open_trades_clear", "admin_token_configured"), True)
+        healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
+        for credential_state in (False, None, 1, "true"):
+            for after_drain in (False, True):
+                state = {**healthy, "admin_token_configured": credential_state}
+                drained = {"entries_drained": True, "maintenance_id": "a" * 40 + "-" + "b" * 16,
+                           "admin_token_configured": credential_state}
+                replies = [healthy, drained] if after_drain else [state]
+                with self.subTest(credential_state=credential_state, after_drain=after_drain), \
+                        patch.object(release, "credentials", return_value=("test", [self.machine()])), \
+                        patch.object(release, "execute", side_effect=replies) as execute, \
+                        patch.object(release, "maintenance_source") as maintenance, \
+                        patch.object(release, "STATE") as saved, \
+                        patch.object(release, "check_archive") as archive, \
+                        patch.object(release.subprocess, "run") as process:
+                    with self.assertRaisesRegex(RuntimeError, "existing protected dashboard admin credential"):
+                        release.prepare()
+                    self.assertEqual(2 if after_drain else 1, execute.call_count)
+                    if not after_drain:
+                        maintenance.assert_not_called()
+                    archive.assert_not_called()
+                    process.assert_not_called()
+                    saved.write_text.assert_not_called()
 
     def test_readonly_probe_verifies_persistent_maintenance_owner(self):
         owner = "a" * 40 + "-" + "b" * 16
@@ -195,8 +378,10 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat",
-                                 "db_broker_intents_clear", "entries_paused", "maintenance_owner_verified"), True)
+                                 "db_broker_intents_clear", "db_exit_obligations_clear", "db_open_trades_clear", "entries_paused", "maintenance_owner_verified", "maintenance_active"), True)
         healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
+        healthy["admin_token_configured"] = True
         state = {"sha": "a" * 40, "machine": machine["id"], "volume": "test-volume",
                  "deployment_id": "a" * 40 + "-" + "b" * 16}
         with patch.object(release, "STATE") as saved, \
@@ -211,8 +396,16 @@ class ReleaseGatesTest(unittest.TestCase):
                     ({"alpaca_market_open": None}, "regular stock session is closed"),
                     ({"account_flat": False}, "Release health gate failed"),
                     ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                    ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
+                    ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
+                    ({"db_open_trades_clear": False}, "no unreconciled or unknown SQLite trade status"),
+                    ({"db_open_trades_clear": None}, "no unreconciled or unknown SQLite trade status"),
+                    ({"admin_token_configured": False}, "existing protected dashboard admin credential"),
+                    ({"admin_token_configured": None}, "existing protected dashboard admin credential"),
                     ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
-                    ({"entries_paused": False}, "entry pause immediately before deploy")):
+                    ({"entries_paused": False}, "entry pause immediately before deploy"),
+                    ({"maintenance_active": False}, "Persistent maintenance is not active"),
+                    ({"maintenance_active": None}, "Persistent maintenance is not active")):
                 with self.subTest(override=override):
                     execute.return_value = {**healthy, **override}
                     with self.assertRaisesRegex(RuntimeError, error):
@@ -228,6 +421,40 @@ class ReleaseGatesTest(unittest.TestCase):
                         release.predeploy()
                     execute.assert_not_called()
 
+    def test_broker_clock_requires_recent_explicit_timezone(self):
+        import ast
+        from datetime import datetime, timezone
+        path = Path(__file__).with_name("production_readonly.py")
+        module = ast.parse(path.read_text())
+        fn = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "broker_clock_fresh")
+        ns = {"datetime": datetime, "timezone": timezone}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
+        now = datetime.fromisoformat("2026-12-17T21:01:00+00:00")
+        check = ns["broker_clock_fresh"]
+        self.assertTrue(check({"is_open": False, "timestamp": "2026-12-17T16:00:45-05:00"}, now))
+        for stamp in ("2026-12-17T21:00:00Z", "2026-12-17T21:01:00", "not-a-time", None):
+            self.assertFalse(check({"is_open": False, "timestamp": stamp}, now))
+        self.assertFalse(check({"is_open": "false", "timestamp": "2026-12-17T21:01:00Z"}, now))
+
+    def test_market_open_or_stale_clock_during_verify_keeps_maintenance(self):
+        self.check_verify_cycle_gate(intent_failure={"alpaca_market_open": True}, error="regular stock session is closed")
+        self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": False}, error="fresh timezone-aware")
+        self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": None}, error="fresh timezone-aware")
+
+    def test_maintenance_hold_must_be_owned_and_paused_until_verification_completes(self):
+        for field, error in (
+                ("maintenance_owner_verified", "Persistent maintenance ownership lost"),
+                ("entries_paused", "Release requires entry pause"),
+                ("maintenance_active", "Persistent maintenance is not active")):
+            for value in (False, None, 1, "true"):
+                with self.subTest(field=field, value=value):
+                    self.check_verify_cycle_gate(intent_failure={field: value}, error=error)
+
+    def test_local_inventory_disagreement_during_verify_keeps_maintenance(self):
+        for value in (False, None, 1, "true"):
+            self.check_verify_cycle_gate(intent_failure={"db_open_trades_clear": value},
+                                         error="no unreconciled or unknown SQLite trade status")
+
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()
 
@@ -236,7 +463,15 @@ class ReleaseGatesTest(unittest.TestCase):
             with self.subTest(journal_state=journal_state):
                 self.check_verify_cycle_gate(intent_failure={"db_broker_intents_clear": journal_state})
 
-    def check_verify_cycle_gate(self, intent_failure=None):
+    def test_unresolved_exit_obligations_during_verify_keep_maintenance_active(self):
+        for journal_state in (False, None):
+            with self.subTest(journal_state=journal_state):
+                self.check_verify_cycle_gate(
+                    intent_failure={"db_exit_obligations_clear": journal_state},
+                    error="reconciled urgent exits and protected amendments")
+
+    def check_verify_cycle_gate(self, intent_failure=None,
+                                error="verified empty SQLite broker intent journals"):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -246,8 +481,10 @@ class ReleaseGatesTest(unittest.TestCase):
                  "deployment_id": sha + "-" + "0" * 16}
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
-                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_broker_intents_clear",
-                                 "admin_token_configured", "maintenance_active"), True)
+                                 "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear",
+                                 "admin_token_configured", "maintenance_active", "entries_paused", "maintenance_owner_verified", "db_open_trades_clear"), True)
+        healthy["alpaca_market_open"] = False
+        healthy["alpaca_clock_fresh"] = True
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
         sampled = []
@@ -255,6 +492,7 @@ class ReleaseGatesTest(unittest.TestCase):
             if source == "unlock":
                 self.assertEqual(len(completed_at), len(sampled))
                 return {"maintenance_released": True}
+            self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", source)
             if intent_failure is not None:
                 # The two healthy completed cycles at 15 and 30 seconds cannot
                 # unlock maintenance when the third cycle reports unsafe state.
@@ -279,7 +517,7 @@ class ReleaseGatesTest(unittest.TestCase):
                 release.verify()
                 unlock.assert_called_once_with("complete", state["deployment_id"])
             else:
-                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                with self.assertRaisesRegex(RuntimeError, error):
                     release.verify()
                 self.assertEqual(12, len(sampled))
                 unlock.assert_not_called()
@@ -289,3 +527,5 @@ class ReleaseGatesTest(unittest.TestCase):
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):
             with self.subTest(reply=reply), patch.object(probe, "http", return_value=(200, reply)), self.assertRaises(RuntimeError):
                 release.execute("dummy-token", self.machine(), "print('test')")
+
+

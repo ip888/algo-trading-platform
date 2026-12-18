@@ -78,6 +78,36 @@ public final class SessionDiagnostics {
         result.put("rejections", rejects);
         result.put("lastOutcome", details.isEmpty() ? null : details.getLast().outcome());
         result.put("explanation", explanation);
+        if (!now.isBefore(close)) result.put("postClose", postClose(db, broker, close, now));
         return result;
+    }
+
+    /** Separate, allowlisted local EOD telemetry, never part of regular-session totals. */
+    private static Map<String,Object> postClose(TradeDatabase db, String broker, Instant close, Instant now) {
+        var fields = new LinkedHashMap<String,Object>();
+        fields.put("status", "NO_DATA");
+        fields.put("outcome", null);
+        fields.put("observedAt", null);
+        var zone = java.time.ZoneId.of("America/New_York");
+        var nextDate = close.atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant();
+        // Include a row recorded in the current millisecond, never a future row or the next session.
+        var until = now.plusMillis(1).isBefore(nextDate) ? now.plusMillis(1) : nextDate;
+        if (!until.isAfter(close)) return fields;
+        var latest = db.latestScanDetail(broker, close, until);
+        if (latest.isEmpty()) return fields;
+        var row = latest.get();
+        fields.put("observedAt", row.end().toString());
+        var allowed = Set.of("EOD_MISSED_CLOSE", "EOD_BROKER_FLAT", "EOD_FLAT_RECONCILIATION_UNKNOWN",
+                "EOD_CLOSE_UNKNOWN", "EOD_CALENDAR_UNKNOWN", "EOD_CLOCK_UNKNOWN_OR_CLOSED");
+        boolean recognized = allowed.contains(row.outcome());
+        fields.put("outcome", recognized ? row.outcome() : null);
+        if (row.end().isAfter(now) || row.end().isBefore(now.minusSeconds(300))) {
+            fields.put("status", "DELAYED");
+        } else if (!recognized || row.outcome().contains("UNKNOWN")) {
+            fields.put("status", "UNKNOWN");
+        } else {
+            fields.put("status", "OBSERVED");
+        }
+        return fields;
     }
 }

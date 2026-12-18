@@ -455,20 +455,25 @@ class ProfileManagerPDTAndCooldownTest {
     }
 
     @Test
-    void takeProfitTriggerWithLosingFillRetainsLossGateAndUsesOneExecutionPrice() throws Exception {
+    void durableTakeProfitWithoutProtectedInventoryDoesNotSendMarketOrReportFill() throws Exception {
         var position = new Position("DIA", 2.0, 1_008.0, 480.0, 48.0);
         when(mockClient.getPositions()).thenReturn(List.of(position));
         when(mockClient.getOpenOrders("DIA")).thenReturn(MAPPER.createArrayNode());
         when(mockClient.hasDurableSellSafety()).thenReturn(true);
-        when(mockClient.getConfirmedSellFillPrice("DIA")).thenReturn(479.0);
 
+        // The previous test intentionally accepted a losing MARKET fill from
+        // a TP trigger. That violates the explicit floor of a protected TP.
+        // Actual losing fills still exercise the post-loss gate in reconciliation tests.
         invokeOnExitEvaluator("checkAllPositionsForProfitTargets", new Class<?>[]{String.class}, "[MAIN]");
+        invokeOnExitEvaluator("checkAllPositionsForProfitTargets",
+                new Class<?>[]{String.class, java.time.Instant.class}, "[MAIN]", java.time.Instant.now().plusSeconds(60));
 
-        verify(mockClient).getConfirmedSellFillPrice("DIA");
-        verify(mockDatabase).closeTrade(eq("DIA"), any(), eq(479.0), eq(-2.0), eq("alpaca"), eq("take_profit"));
+        verify(mockClient, never()).getConfirmedSellFillPrice("DIA");
+        verify(mockClient, never()).placeOrder(eq("DIA"), anyDouble(), eq("sell"), anyString(), anyString(), any());
+        verify(mockDatabase, never()).closeTrade(eq("DIA"), any(), anyDouble(), anyDouble(), eq("alpaca"), eq("take_profit"));
         ConcurrentHashMap<String, Double> lastExits = getField("lastExitPrices");
-        assertEquals(479.0, lastExits.get("DIA").doubleValue());
+        assertFalse(lastExits.containsKey("DIA"));
         ConcurrentHashMap<String, Integer> losses = getField("consecutiveStopLosses");
-        assertEquals(1, losses.get("DIA").intValue());
+        assertFalse(losses.containsKey("DIA"));
     }
 }

@@ -2,6 +2,7 @@ package com.trading.portfolio;
 
 import com.trading.api.model.Bar;
 import com.trading.api.model.LiveBarQuality;
+import com.trading.api.model.Position;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.function.Supplier;
 import com.trading.ai.AnomalyDetector;
@@ -35,6 +36,7 @@ import com.trading.websocket.TradingWebSocketHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -184,6 +186,20 @@ public class ProfileManager implements Runnable {
             bar == null ? null : bar.timestamp(), now);
         return false;
     }
+
+    private static final java.time.ZoneId EOD_ET = java.time.ZoneId.of("America/New_York");
+    private static final java.time.LocalTime REGULAR_OPEN = java.time.LocalTime.of(9, 30);
+    private static final java.time.LocalTime REGULAR_CLOSE = java.time.LocalTime.of(16, 0);
+    record EodSession(Instant open, Instant close, Instant deadline) {}
+    // Profile-thread-owned calendar cache. Null = unknown; Optional.empty = confirmed closed date.
+    private java.time.LocalDate eodCalendarDate;
+    private Optional<EodSession> eodCalendar;
+    private Instant nextEodCalendarAttempt;
+    private Instant eodClockValidUntil;
+    private Instant eodClockClose;
+    private java.time.LocalDate eodPostCloseDate;
+    private Instant nextEodPostCloseCheck;
+    private String eodPostCloseOutcome;
 
     private int buys, sells, attempts;
     private String cycleOutcome = "SCANNED";
@@ -495,17 +511,7 @@ public class ProfileManager implements Runnable {
         
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
-                buys = sells = attempts = 0;
-                reasons.clear();
-                cycleOutcome = "SCANNED";
-                evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
-                boolean completed = false;
-                try {
-                    runTradingCycle();
-                    completed = true;
-                } finally {
-                    recordCycle(completed);
-                }
+                runObservedCycleWithMutationScope(this::runTradingCycle);
                 // Send heartbeat to safety system
                 com.trading.bot.TradingBot.beat("Profile-" + profile.name());
                 Thread.sleep(sleepDuration);
@@ -527,6 +533,34 @@ public class ProfileManager implements Runnable {
         logger.info("[{}] Profile thread stopped", profile.name());
     }
     
+    @FunctionalInterface
+    interface ObservedCycle {
+        void run() throws Exception;
+    }
+
+    /**
+     * The profile thread owns a synchronous logical cycle, not just HTTP calls.
+     * Reconciliation, fill accounting, cooldowns, EOD commits and telemetry must
+     * complete before this scope drains. The nested entry/exit/transport scopes
+     * remain admitted on the same thread. No production freeze activation; these
+     * scopes do not prove quiescence of other services or background DB writers.
+     */
+    void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
+        try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
+            buys = sells = attempts = 0;
+            reasons.clear();
+            cycleOutcome = "SCANNED";
+            evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
+            boolean completed = false;
+            try {
+                cycle.run();
+                completed = true;
+            } finally {
+                recordCycle(completed);
+            }
+        }
+    }
+
     private void runTradingCycle() throws Exception {
         String profilePrefix = "[" + profile.name() + "]";
 
@@ -542,13 +576,22 @@ public class ProfileManager implements Runnable {
             logger.error("{} Cannot recover urgent exit incidents; verify broker protection", profilePrefix, e);
         }
 
+        // Give scheduled liquidation first ownership of the exit path. It must be reachable
+        // even if account equity, regime, market bars or other analysis is unavailable.
+        if (processScheduledEod(profilePrefix, reconciliationReady)) return;
+
         // Retry any protective exits that failed in a previous cycle (e.g., API down).
         // Only drain during market hours — pre-market market orders get rejected by Alpaca
         // (extended_hours=false), which throws an exception and keeps the symbol in the queue,
         // causing a cancel-and-replace loop every 20s from market close until open.
         if (!riskGate.urgentExitQueue().isEmpty()) {
-            if (marketHoursFilter.isMarketOpen()) {
-                exitEvaluator.drainUrgentExitQueue(profilePrefix);
+            if (guardedRegularMarketOpen()) {
+                if (client.hasDurableSellSafety()) {
+                    var cutoff = verifiedUrgentClose();
+                    if (cutoff != null) exitEvaluator.drainUrgentExitQueue(profilePrefix, cutoff);
+                } else {
+                    exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                }
             } else {
                 logger.debug("{} Urgent exit queue has {} symbol(s) — holding until market open",
                     profilePrefix, riskGate.urgentExitQueue().size());
@@ -692,18 +735,12 @@ public class ProfileManager implements Runnable {
             String.format("%.2f", buyingPower), 
             String.format("%.2f", equity));
         
-        checkExistingPositionExits(profilePrefix);
-
-        // ========== END OF DAY EXIT (3:30 PM) ==========
-        // Close all positions before market close to avoid overnight risk
-        // Only during market hours — sell orders can't fill pre-market
-        if (config.isEodExitEnabled() && marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAndExecuteEodExit(profilePrefix);
-        }
+        checkExistingPositionExits(profilePrefix, Double.isFinite(currentVix) && currentVix > 0);
 
         if (exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)) {
             logger.error("{} Unresolved urgent exit: reconcile broker position, orders and execution before new entries", profilePrefix);
             cycleOutcome = "URGENT_EXIT";
+            observed(exitEvaluator.urgentIncidentReason());
             return;
         }
 
@@ -804,12 +841,12 @@ public class ProfileManager implements Runnable {
         // ========== CLEANUP EXCESS POSITIONS ==========
         // Auto-close worst positions if over limit
         // Only during market hours — sell orders can't fill pre-market
-        if (marketHoursFilter.isMarketOpen()) {
+        if (guardedRegularMarketOpen()) {
             exitEvaluator.cleanupExcessPositions(profilePrefix);
         }
 
         // Check market hours
-        boolean isMarketOpen = marketHoursFilter.isMarketOpen();
+        boolean isMarketOpen = guardedRegularMarketOpen();
         boolean bypassMarketHours = config.isMarketHoursBypassEnabled();
 
         if (!isMarketOpen && !bypassMarketHours) {
@@ -950,6 +987,209 @@ public class ProfileManager implements Runnable {
         broadcastProfitTargetsData();
     }
     
+    // Resolve a broker calendar row, preserving the configured lead time on early closes.
+    // Do not treat malformed data or an invalid configuration as a holiday.
+    static Optional<EodSession> parseEodSession(java.time.LocalDate date, JsonNode rows, String configuredExitTime) {
+        if (rows == null || !rows.isArray()) throw new IllegalArgumentException("Invalid market calendar");
+        if (rows.isEmpty()) return Optional.empty();
+        if (rows.size() != 1 || !date.toString().equals(rows.get(0).path("date").asText())) {
+            throw new IllegalArgumentException("Unexpected market calendar date");
+        }
+        var row = rows.get(0);
+        var configured = java.time.LocalTime.parse(configuredExitTime);
+        if (configured.isBefore(REGULAR_OPEN) || !configured.isBefore(REGULAR_CLOSE)) {
+            throw new IllegalArgumentException("EOD exit must be before regular close");
+        }
+        var open = date.atTime(java.time.LocalTime.parse(row.path("open").asText())).atZone(EOD_ET).toInstant();
+        var close = date.atTime(java.time.LocalTime.parse(row.path("close").asText())).atZone(EOD_ET).toInstant();
+        if (!close.isAfter(open)) throw new IllegalArgumentException("Invalid regular session interval");
+        var deadline = close.minus(Duration.between(configured, REGULAR_CLOSE));
+        if (deadline.isBefore(open)) deadline = open;
+        return Optional.of(new EodSession(open, close, deadline));
+    }
+
+    private Optional<EodSession> calendarForEod(Instant now) {
+        var date = now.atZone(EOD_ET).toLocalDate();
+        if (date.equals(eodCalendarDate)
+                && (eodCalendar != null || (nextEodCalendarAttempt != null && now.isBefore(nextEodCalendarAttempt)))) {
+            return eodCalendar;
+        }
+        eodCalendarDate = date;
+        eodCalendar = null;
+        nextEodCalendarAttempt = now.plus(Duration.ofMinutes(1));
+        try {
+            eodCalendar = parseEodSession(date, client.getDelegate().getMarketCalendar(date), config.getEodExitTime());
+        } catch (Exception unavailable) {
+            logger.warn("EOD_CALENDAR_UNKNOWN: regular session or exit deadline unavailable ({})",
+                    unavailable.getClass().getSimpleName());
+        }
+        return eodCalendar;
+    }
+
+    // Broker clock must confirm the same regular session and be fresh. Unknown never
+    // authorizes a new order. This also prevents a local clock/configuration error
+    // from sending EOD orders during premarket, after-hours or an unexpected closure.
+    static boolean eodClockConfirmsOpen(JsonNode clock, Instant now, Instant expectedClose) {
+        try {
+            if (clock == null || !clock.path("is_open").isBoolean() || !clock.path("is_open").booleanValue()) return false;
+            var brokerNow = java.time.OffsetDateTime.parse(clock.path("timestamp").asText()).toInstant();
+            var close = java.time.OffsetDateTime.parse(clock.path("next_close").asText()).toInstant();
+            return Duration.between(brokerNow, now).abs().compareTo(Duration.ofSeconds(30)) <= 0
+                    && brokerNow.isBefore(close) && now.isBefore(close)
+                    && (expectedClose == null || expectedClose.equals(close));
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
+    private boolean brokerConfirmsEodMarketOpen(Instant expectedClose) {
+        var now = Instant.now();
+        // Reuse only a recent confirmed sample within a cycle; never let it
+        // authorize an action at/after the reported regular-session close.
+        if (eodClockValidUntil != null && now.isBefore(eodClockValidUntil)) {
+            return eodClockClose != null && now.isBefore(eodClockClose)
+                    && (expectedClose == null || expectedClose.equals(eodClockClose));
+        }
+        eodClockClose = null;
+        eodClockValidUntil = now.plusSeconds(10); // throttle unavailable clock retries
+        try {
+            var clock = client.getDelegate().getClock();
+            now = Instant.now();
+            if (!eodClockConfirmsOpen(clock, now, expectedClose)) return false;
+            eodClockClose = java.time.OffsetDateTime.parse(clock.path("next_close").asText()).toInstant();
+            var brokerNow = java.time.OffsetDateTime.parse(clock.path("timestamp").asText()).toInstant();
+            // Bound sample age, and avoid per-symbol requests during a normal scan.
+            eodClockValidUntil = now.plusSeconds(20);
+            if (brokerNow.plusSeconds(30).isBefore(eodClockValidUntil)) {
+                eodClockValidUntil = brokerNow.plusSeconds(30);
+            }
+            return true;
+        } catch (Exception unavailable) {
+            return false;
+        }
+    }
+
+    private boolean guardedRegularMarketOpen() {
+        if (!marketHoursFilter.isMarketOpen()) return false;
+        if (!config.isEodExitEnabled() || client == null || !client.hasDurableSellSafety()) return true;
+        var now = Instant.now();
+        var calendar = calendarForEod(now);
+        if (calendar == null) return brokerConfirmsEodMarketOpen(null);
+        if (calendar.isEmpty()) return false;
+        var session = calendar.get();
+        now = Instant.now();
+        return !now.isBefore(session.open()) && now.isBefore(session.close())
+                && brokerConfirmsEodMarketOpen(session.close());
+    }
+
+    /** Urgent protective exits use the broker's freshly verified regular-session
+     * close; if a calendar is available, it must agree. Unknown/expired clocks
+     * do not authorize new requests. Clock-only fallback is for risk, not entries.
+     */
+    private Instant verifiedUrgentClose() {
+        var calendar = calendarForEod(Instant.now());
+        if (calendar != null && calendar.isEmpty()) return null;
+        var expectedClose = calendar == null ? null : calendar.get().close();
+        if (!brokerConfirmsEodMarketOpen(expectedClose)) return null;
+        var verifiedClose = eodClockClose;
+        return verifiedClose != null && Instant.now().isBefore(verifiedClose) ? verifiedClose : null;
+    }
+
+    enum EodPhase { BEFORE_OPEN, BEFORE_DEADLINE, LIQUIDATE, AFTER_CLOSE }
+
+    static EodPhase eodPhase(EodSession session, Instant now) {
+        if (now.isBefore(session.open())) return EodPhase.BEFORE_OPEN;
+        if (!now.isBefore(session.close())) return EodPhase.AFTER_CLOSE;
+        if (now.isBefore(session.deadline())) return EodPhase.BEFORE_DEADLINE;
+        return EodPhase.LIQUIDATE;
+    }
+
+    private boolean processScheduledEod(String profilePrefix, boolean reconciliationReady) {
+        if (!config.isEodExitEnabled() || !profile.isMainProfile()) return false;
+        if (!client.hasDurableSellSafety()) {
+            // Historical/mock compatibility. Live Alpaca always enables durable SELL safety.
+            if (marketHoursFilter.isMarketOpen()) exitEvaluator.checkAndExecuteEodExit(profilePrefix);
+            return false;
+        }
+        var now = Instant.now();
+        var date = now.atZone(EOD_ET).toLocalDate();
+        var calendar = calendarForEod(now);
+        if (calendar == null) {
+            // Calendar failure must not introduce fresh exposure. Existing protective
+            // exits remain reachable only if the actual market clock confirms open.
+            cycleOutcome = "EOD_CALENDAR_UNKNOWN";
+            if (brokerConfirmsEodMarketOpen(null)) {
+                if (client.hasDurableSellSafety()) {
+                    var cutoff = verifiedUrgentClose();
+                    if (cutoff != null) exitEvaluator.drainUrgentExitQueue(profilePrefix, cutoff);
+                } else {
+                    exitEvaluator.drainUrgentExitQueue(profilePrefix);
+                }
+                checkExistingPositionExits(profilePrefix);
+            }
+            return true;
+        }
+        if (calendar.isEmpty()) {
+            cycleOutcome = "MARKET_CLOSED";
+            return true;
+        }
+        var session = calendar.get();
+        // Use a fresh instant after a potentially slow calendar call.
+        now = Instant.now();
+        switch (eodPhase(session, now)) {
+            case BEFORE_OPEN -> { cycleOutcome = "MARKET_CLOSED"; return true; }
+            case AFTER_CLOSE -> {
+                cycleOutcome = observeEodAfterClose(profilePrefix, date, now, reconciliationReady);
+                return true; // Never attempt a new EOD/ordinary exit outside the regular session.
+            }
+            case BEFORE_DEADLINE -> {
+                if (brokerConfirmsEodMarketOpen(session.close())) return false;
+                cycleOutcome = "MARKET_CLOCK_UNKNOWN_OR_CLOSED";
+                return true;
+            }
+            case LIQUIDATE -> { /* continue to confirmed regular-session liquidation */ }
+        }
+
+        if (!brokerConfirmsEodMarketOpen(session.close())) {
+            cycleOutcome = "EOD_CLOCK_UNKNOWN_OR_CLOSED";
+            return true;
+        }
+        cycleOutcome = exitEvaluator.checkAndExecuteEodExit(profilePrefix, date, session.close());
+        // While flattening, there must be no second independent exit path or new entries.
+        // A failed attempt is retried next cycle, after fresh broker reconciliation.
+        return true;
+    }
+
+    private String observeEodAfterClose(String profilePrefix, java.time.LocalDate date, Instant now,
+                                        boolean reconciliationReady) {
+        if (date.equals(eodPostCloseDate) && nextEodPostCloseCheck != null
+                && now.isBefore(nextEodPostCloseCheck)) return eodPostCloseOutcome;
+        String outcome;
+        try {
+            var positions = client.getPositions();
+            var orders = client.getOpenOrders(null);
+            if (positions == null || orders == null || !orders.isArray()) outcome = "EOD_CLOSE_UNKNOWN";
+            else if (!positions.isEmpty() || !orders.isEmpty()) outcome = "EOD_MISSED_CLOSE";
+            else if (!reconciliationReady || exitEvaluator.urgentIncidentBlocksEntries(profilePrefix)
+                    || !database.openReconciliationLots(brokerName).isEmpty()
+                    || database.hasUnresolvedBrokerIntents(brokerName)) outcome = "EOD_FLAT_RECONCILIATION_UNKNOWN";
+            else outcome = "EOD_BROKER_FLAT";
+        } catch (RuntimeException unavailable) {
+            outcome = "EOD_CLOSE_UNKNOWN";
+        }
+        if (!date.equals(eodPostCloseDate) || !outcome.equals(eodPostCloseOutcome)) {
+            if ("EOD_BROKER_FLAT".equals(outcome)) logger.info("{} {}", profilePrefix, outcome);
+            else {
+                logger.error("{} {} — verify broker exposure and durable exit evidence", profilePrefix, outcome);
+                TradingWebSocketHandler.broadcastActivity(profilePrefix + " " + outcome, "ERROR");
+            }
+        }
+        eodPostCloseDate = date;
+        eodPostCloseOutcome = outcome;
+        nextEodPostCloseCheck = now.plus(Duration.ofMinutes(1));
+        return outcome;
+    }
+
     record CycleFunds(JsonNode account, double equity, double buyingPower) {}
 
     static CycleFunds readCycleFunds(Supplier<JsonNode> accountReader, Runnable exitsOnFailure) {
@@ -974,18 +1214,41 @@ public class ProfileManager implements Runnable {
     }
 
     private void checkExistingPositionExits(String profilePrefix) {
+        checkExistingPositionExits(profilePrefix, false);
+    }
+
+    private void checkExistingPositionExits(String profilePrefix, boolean currentAnalysisAvailable) {
         // ========== CHECK ALL ALPACA POSITIONS FOR RISK EXITS ==========
         // CRITICAL: Run BEFORE portfolio halt so individual stop-losses still fire
         // even when the portfolio-level stop loss has been triggered
         // Only run during market hours — orders with extended_hours=false can't fill pre-market
-        if (marketHoursFilter.isMarketOpen()) {
-            exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
+        if (guardedRegularMarketOpen()) {
+            if (client.hasDurableSellSafety()) {
+                exitEvaluator.checkAllPositionsForRiskExits(profilePrefix, verifiedUrgentClose());
+            } else {
+                exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
+            }
 
             // ========== CHECK ALL POSITIONS FOR PROFIT TARGETS ==========
             // CRITICAL: Check ALL positions for take-profit/stop-loss, not just current targets
             // This ensures positions from previous regimes are still monitored for exits
             // Runs before portfolio halt to guarantee protective exits always execute
-            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+            if (guardedRegularMarketOpen()) {
+                if (!client.hasDurableSellSafety()) {
+                    exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix);
+                } else if (currentAnalysisAvailable) {
+                    var now = Instant.now();
+                    var calendar = calendarForEod(now);
+                    if (calendar != null && calendar.isPresent()) {
+                        var session = calendar.get();
+                        var cutoff = config.isEodExitEnabled() ? session.deadline() : session.close();
+                        if (!now.isBefore(session.open()) && now.isBefore(cutoff)
+                                && brokerConfirmsEodMarketOpen(session.close())) {
+                            exitEvaluator.checkAllPositionsForProfitTargets(profilePrefix, cutoff);
+                        }
+                    }
+                }
+            }
         } else {
             logger.debug("{} Skipping risk/profit checks — market closed (orders can't fill)", profilePrefix);
         }
@@ -1099,6 +1362,11 @@ public class ProfileManager implements Runnable {
         // Get position quantity
         var qty = currentPosition.map(TradePosition::quantity).orElse(0.0);
         
+        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) {
+            observed("MARKET_CLOCK_UNKNOWN_OR_CLOSED");
+            return;
+        }
+
         // ========== ADVANCED RISK MANAGEMENT: MAX LOSS & TIME-BASED EXITS ==========
         if (currentPosition.isPresent() && qty > 0) {
             var pos = currentPosition.get();
@@ -1112,8 +1380,14 @@ public class ProfileManager implements Runnable {
                     profilePrefix, symbol, String.format("%.2f", lossPercent), String.format("%.1f", config.getMaxLossPercent()));
 
                 try {
-                    exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
-                    client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                    if (client.hasDurableSellSafety()) {
+                        var cutoff = verifiedUrgentClose();
+                        exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty, cutoff);
+                        client.placeEodSellBefore(symbol, qty, cutoff);
+                    } else {
+                        exitEvaluator.requireUrgentExitReady(profilePrefix, symbol, qty);
+                        client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                    }
                     var filled = client.getOrderHistory(symbol, 50);
                     logger.info("{} Max-loss SELL confirmed at broker for {} (order history entries {})",
                         profilePrefix, symbol, filled == null ? 0 : filled.size());
@@ -1141,6 +1415,7 @@ public class ProfileManager implements Runnable {
                     
                     try {
                         exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
+                        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
                         client.placeOrder(symbol, qty, "sell", "market", "day", null);
                         logger.info("{} ✅ Time-based exit order placed for {}", profilePrefix, symbol);
 
@@ -1179,6 +1454,12 @@ public class ProfileManager implements Runnable {
         
         logger.info("{} {} strategy_decision={} reason={} bar_time={}", profilePrefix, symbol,
             signal.toAction(), signal.reason(), bar.get().timestamp());
+
+        // Re-check regular market hours after potentially slow strategy analysis.
+        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) {
+            observed("MARKET_CLOCK_UNKNOWN_OR_CLOSED");
+            return;
+        }
 
         // Handle signal
         if (signal instanceof TradingSignal.ScalpBuy scalpBuy && qty == 0) {
@@ -1423,6 +1704,59 @@ public class ProfileManager implements Runnable {
         return Double.isFinite(sizedQuantity) && sizedQuantity > 0.0 ? Math.floor(sizedQuantity) : 0.0;
     }
 
+    /**
+     * The tracked client order identifier is the only ID available from submission.
+     * Do not book a BUY from a contradictory response (including another order
+     * with the same symbol or a different side). No accepted response is a fill.
+     */
+    static double verifiedBuyFillPrice(JsonNode order, String clientOrderId, String symbol, double expectedQuantity) {
+        if (order == null || !order.isObject() || !isCanonicalBuyIdentity(clientOrderId)
+            || !isCanonicalBuyIdentity(symbol) || !Double.isFinite(expectedQuantity) || expectedQuantity <= 0.0
+            || !clientOrderId.equals(order.path("client_order_id").textValue())
+            || !isCanonicalBuyIdentity(order.path("id").textValue())
+            || !symbol.equals(order.path("symbol").textValue())
+            || !"buy".equals(order.path("side").textValue())
+            || !"filled".equals(order.path("status").textValue())
+            || !exactBuyQuantity(order.path("qty"), expectedQuantity)
+            || !exactBuyQuantity(order.path("filled_qty"), expectedQuantity)) {
+            return Double.NaN;
+        }
+        try {
+            double price = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
+            return Double.isFinite(price) && price > 0.0 ? price : Double.NaN;
+        } catch (NumberFormatException malformed) {
+            return Double.NaN;
+        }
+    }
+
+    private static boolean isCanonicalBuyIdentity(String value) {
+        return value != null && !value.isBlank() && value.equals(value.strip());
+    }
+
+    private static boolean exactBuyQuantity(JsonNode node, double expectedQuantity) {
+        if (!node.isNumber() && !node.isTextual()) return false;
+        try {
+            // Decimal comparison avoids rounding away tiny order-quantity contradictions.
+            return new BigDecimal(node.asText()).compareTo(BigDecimal.valueOf(expectedQuantity)) == 0;
+        } catch (NumberFormatException malformed) {
+            return false;
+        }
+    }
+
+    /** One live lot per symbol; ambiguous or larger inventory belongs to reconciliation. */
+    static boolean confirmsWholeBuyPosition(List<Position> positions, String symbol, double expectedQuantity) {
+        if (positions == null || !isCanonicalBuyIdentity(symbol)
+            || !Double.isFinite(expectedQuantity) || expectedQuantity <= 0.0) return false;
+        Position matching = null;
+        for (Position position : positions) {
+            if (position == null || position.symbol() == null) return false;
+            if (!symbol.equalsIgnoreCase(position.symbol().strip())) continue;
+            if (matching != null || !symbol.equals(position.symbol())) return false;
+            matching = position;
+        }
+        return matching != null && matching.isConfirmedLong() && matching.quantity() == expectedQuantity;
+    }
+
     boolean claimFinalBuyIntent(String symbol, String orderId, double quantity, double stop, double target) {
         if (config.isCircuitBreakerEnabled()) {
             var breaker = riskGate.circuitBreakers().get(brokerName);
@@ -1448,7 +1782,12 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        // Reject stale/invalid data before even checking broker-dependent timing.
         if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
+        if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
+            observed("EOD_ENTRY_WINDOW");
+            return;
+        }
         double currentPrice = referenceBar.close();
 
         // A cycle may have passed the outer guard before an operator paused it.
@@ -1547,6 +1886,9 @@ public class ProfileManager implements Runnable {
 
         if (!acceptLiveBar(symbol, referenceBar, "sized")) return;
 
+        // Admission spans caller-owned durable claim through final lot write.
+        try (var scope = testSimulator == null ? client.beginMutationScope() : null) {
+
         // Place order (skip if in test mode)
         if (testSimulator == null) {
             // Calculate order value
@@ -1587,6 +1929,10 @@ public class ProfileManager implements Runnable {
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
 
+            if (com.trading.bot.TradingBot.isTradingPaused()) {
+                observed("PAUSED");
+                return;
+            }
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
@@ -1597,6 +1943,13 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!validateUnsubmittedBuy(symbol, clientOrderId, referenceBar)) return;
+            // The scan and sizing/admission work may have crossed the entry cutoff.
+            // Only this never-submitted intent is released; ambiguous submissions remain durable.
+            if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
+                database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
+                observed("EOD_ENTRY_WINDOW");
+                return;
+            }
             submittedClientOrderId = clientOrderId;
             logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
             attempts++;
@@ -1667,11 +2020,9 @@ public class ProfileManager implements Runnable {
                         order == null ? "unknown" : order.path("status").asText("unknown"));
                     return;
                 }
-                double orderFilledQty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
-                double orderFillPrice = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
-                if (!Double.isFinite(orderFilledQty) || Math.abs(orderFilledQty - positionSize) > 0.0000001
-                    || !Double.isFinite(orderFillPrice) || orderFillPrice <= 0.0) {
-                    logger.warn("{} {}: broker BUY fill quantities/prices not verified; deferring", profilePrefix, symbol);
+                double orderFillPrice = verifiedBuyFillPrice(order, submittedClientOrderId, symbol, positionSize);
+                if (!Double.isFinite(orderFillPrice)) {
+                    logger.warn("{} {}: broker BUY fill identity/quantities/price not verified; deferring", profilePrefix, symbol);
                     return;
                 }
                 verifiedFillPrice = orderFillPrice;
@@ -1681,11 +2032,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                final double expectedPositionSize = positionSize;
-                boolean fullyFilled = filledPositions.stream()
-                    .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol())
-                        && p.isConfirmedLong() && p.quantity() >= expectedPositionSize - 0.0000001);
-                if (!fullyFilled) {
+                if (!confirmsWholeBuyPosition(filledPositions, symbol, positionSize)) {
                     logger.warn("{} {}: order accepted but full position not confirmed at broker; delaying local recording until reconciliation",
                         profilePrefix, symbol);
                     return;
@@ -1744,6 +2091,8 @@ public class ProfileManager implements Runnable {
             profile.name() + " Profile"
         );
 
+        } // Release mutation scope after final caller-owned local acknowledgement.
+
         } finally {
             // Always release the in-flight lock — covers success, early returns, and thrown exceptions.
             riskGate.pendingBuySymbols().remove(pendingBuyKey);
@@ -1782,9 +2131,55 @@ public class ProfileManager implements Runnable {
      */
     private final java.util.Set<String> reportedNonLongPositions = new java.util.HashSet<>();
 
+    /**
+     * Never treat a case-mismatched symbol as broker-flat. Validate the snapshot
+     * before any reconciliation writes, recovery records, or tracking cleanup.
+     */
+    private static boolean mergeReconciliationSymbol(java.util.Map<String,String> identities, String symbol) {
+        if (symbol == null || symbol.isBlank() || !symbol.equals(symbol.strip())) return false;
+        String other = identities.putIfAbsent(symbol.toUpperCase(java.util.Locale.ROOT), symbol);
+        return other == null || symbol.equals(other);
+    }
+
     private boolean reconcilePortfolioWithBroker(String profilePrefix) {
         try {
             var brokerPositions = client.getPositions();
+            boolean durable = client.hasDurableSellSafety();
+            var lots = durable ? database.openReconciliationLots(brokerName)
+                    : java.util.List.<TradeDatabase.ReconciliationLot>of();
+            if (durable) {
+                if (brokerPositions == null || lots == null) return false;
+                var identities = new java.util.HashMap<String,String>();
+                var inventorySymbols = new java.util.HashSet<String>();
+                var localLotSymbols = new java.util.HashSet<String>();
+                for (var position : brokerPositions) {
+                    if (!mergeReconciliationSymbol(identities, position.symbol())
+                            || !inventorySymbols.add(position.symbol())) {
+                        logger.error("{} Ambiguous broker position identity; reconciliation deferred", profilePrefix);
+                        return false;
+                    }
+                }
+                for (var lot : lots) {
+                    if (!mergeReconciliationSymbol(identities, lot.symbol())
+                            || !localLotSymbols.add(lot.symbol())) {
+                        logger.error("{} Ambiguous local lot identity; reconciliation deferred", profilePrefix);
+                        return false;
+                    }
+                }
+                for (String symbol : portfolio.getActiveStoredSymbols()) {
+                    if (!mergeReconciliationSymbol(identities, symbol)) return false;
+                }
+                for (String pendingKey : riskGate.pendingExitOrders().keySet()) {
+                    String[] parts = pendingKey.split(":", 2);
+                    if (parts.length == 2 && brokerName.equals(parts[0])
+                            && !mergeReconciliationSymbol(identities, parts[1])) return false;
+                }
+                for (var exit : riskGate.urgentExitQueue().values()) {
+                    if (brokerName.equals(exit.broker()) && !mergeReconciliationSymbol(identities, exit.symbol())) {
+                        return false;
+                    }
+                }
+            }
             var brokerSymbols = new java.util.HashSet<String>();
             var unresolved = new java.util.HashSet<String>();
             for (var pos : brokerPositions) {
@@ -1801,16 +2196,41 @@ public class ProfileManager implements Runnable {
             }
 
             reportedNonLongPositions.retainAll(unresolved);
-            boolean durable = client.hasDurableSellSafety();
             if (durable) {
-                var lots = database.openReconciliationLots(brokerName);
                 var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
+                    var amendment = database.getExitAmendment(lot.id());
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
-                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()) {
+                        if (held.size() != 1 || !held.getFirst().isConfirmedLong()
+                                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
+                                || held.getFirst().quantity() > lot.quantity()) {
+                            // A larger holding is not the original lot, even if the
+                            // symbol is identical; never report a reconciled identity.
                             unresolved.add(lot.symbol());
+                        } else if (!FlatExitReconciliation.observedTargetConsistentWithRemaining(
+                                lot, held.getFirst().quantity())) {
+                            // A cumulative native fill cannot be reversed by an
+                            // apparently larger holding. Do not treat a new lot,
+                            // contradictory inventory or malformed checkpoint as safe.
+                            unresolved.add(lot.symbol());
+                        } else if (amendment != null) {
+                            // A durable replacement is not a fill. Until the exact amended
+                            // chain is reconciled, hold new entries and never fall back to
+                            // the original bracket or an unlinked history match.
+                            unresolved.add(lot.symbol());
+                            if (held.getFirst().quantity() < lot.quantity()) {
+                                var partial = FlatExitReconciliation.amendedPartialTakeProfit(
+                                        client, lot, held.getFirst().quantity(), amendment);
+                                if (partial.isPresent()) {
+                                    var evidence = partial.get();
+                                    // Preserve cumulative fill evidence even if the residual
+                                    // stop remains unverified; the unresolved flag stays set.
+                                    database.checkpointAmendedPartialTakeProfit(brokerName, lot, amendment,
+                                            evidence.orderId(), evidence.quantity(), evidence.averagePrice());
+                                }
+                            }
                         } else if (lot.entryClientId() != null && lot.exitClientId() == null && lot.alreadySold() == 0
                                 && held.getFirst().quantity() < lot.quantity()) {
                             var partial = FlatExitReconciliation.partialTakeProfit(client, lot, held.getFirst().quantity());
@@ -1825,26 +2245,27 @@ public class ProfileManager implements Runnable {
                     unresolved.add(lot.symbol());
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
-                    var amendment = database.getExitAmendment(lot.id());
                     var legacyIntent = amendment == null && lot.entryClientId() == null && lot.exitClientId() == null
                             ? database.getBrokerEntryIntent(brokerName, lot.symbol()) : null;
                     // Only genuinely unlinked, broker-flat lots may use history. Rejected
                     // bracket/amendment evidence must never downgrade to quantity matching.
                     if (amendment == null && legacyIntent == null && lot.entryClientId() == null
                             && lot.exitClientId() == null && lot.alreadySold() == 0 && lot.observedTargetId() == null
+                            && lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0
                             && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
                         legacyHistoryCandidates.add(lot.id());
                     }
                     var fill = amendment != null
-                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment.takeProfitId(),
-                                    amendment.stopId(), amendment.clientId(), amendment.replacementId())
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment)
                             : legacyIntent != null
                                 ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
                                 : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
                     if (fill.isEmpty()) continue;
                     var execution = fill.get();
-                    boolean closed = legacyIntent == null
-                            ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
+                    boolean closed = amendment != null
+                            ? database.closeReconciledAmendedLot(brokerName, lot, amendment, execution.time(), execution.price())
+                            : legacyIntent == null
+                                ? database.closeReconciledLot(brokerName, lot, execution.time(), execution.price())
                             : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
                                     legacyIntent.clientOrderId());
                     if (!closed) continue;
@@ -2034,6 +2455,10 @@ public class ProfileManager implements Runnable {
             if (profile.isMainProfile()) for (var pos : brokerPositions) {
                 if (!pos.isConfirmedLong()) continue;
                 String symbol = pos.symbol();
+                // A held lot in this cycle's validated durable snapshot was not
+                // closed in the loop above. A later failed hasOpenTrade read
+                // must not manufacture a second recovery lot for it.
+                if (durable && lots.stream().anyMatch(lot -> symbol.equals(lot.symbol()))) continue;
                 if (!database.hasOpenTrade(symbol, brokerName)) {
                     try {
                         var intent = database.getBrokerEntryIntent(brokerName, symbol);
@@ -2063,6 +2488,7 @@ public class ProfileManager implements Runnable {
                             String.format("%.4f", pos.quantity()),
                             String.format("%.2f", pos.avgEntryPrice()));
                     } catch (Exception e) {
+                        if (durable) unresolved.add(symbol);
                         logger.warn("{} DB recovery failed for {}: {}", profilePrefix, symbol, e.getMessage());
                     }
                 }
@@ -2204,6 +2630,18 @@ public class ProfileManager implements Runnable {
         // immediately closed by the EOD exit, creating churn and potential overnight holds.
         // isAvoidFirst15Minutes defaults false, so this was dead code before — fixed.
         if (config.isEodExitEnabled()) {
+            if (client != null && client.hasDurableSellSafety()) {
+                // Re-check live timing for each entry. A slow scan must not continue to
+                // admit BUYs after the actual early/regular close or EOD entry cutoff.
+                var calendar = calendarForEod(now.toInstant());
+                if (calendar == null || calendar.isEmpty()) return false;
+                var session = calendar.get();
+                var entryNow = Instant.now();
+                if (entryNow.isBefore(session.open())
+                        || !entryNow.isBefore(session.deadline()
+                                .minus(Duration.ofMinutes(Math.max(0, config.getMainEodEntryCutoffMinutes()))))
+                        || !brokerConfirmsEodMarketOpen(session.close())) return false;
+            }
             try {
                 var eodTime = java.time.LocalTime.parse(config.getEodExitTime());
                 var entryDeadline = eodTime.minusMinutes(config.getMainEodEntryCutoffMinutes());
@@ -2531,3 +2969,4 @@ public class ProfileManager implements Runnable {
     }
 
 }
+

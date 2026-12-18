@@ -112,7 +112,7 @@ def require_release_state(result):
         fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
-def intraday_hotfix():
+def intraday_hotfix(*, recovery=False):
     """Only opt in for the specific push carrying this release request."""
     if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != "refs/heads/main"
             or os.getenv("GITHUB_JOB") != "production-deploy"):
@@ -123,14 +123,31 @@ def intraday_hotfix():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         head = event["head_commit"]
+        prefix = "[intraday-hotfix] " + ("[sqlite-recovery] " if recovery else "")
         return (event["ref"] == "refs/heads/main" and event["after"] == sha == head["id"]
-                and head["message"].startswith("[intraday-hotfix] "))
+                and head["message"].startswith(prefix))
     except (OSError, KeyError, TypeError, AttributeError, ValueError):
         return False
 
 
-def require_prepare_state(result):
-    require_release_state(result)
+def require_prepare_state(result, *, handoff=False):
+    if intraday_hotfix(recovery=True):
+        require_health(result, flat=True)
+        if result.get("db_recovery_readable") is not True:
+            fail("SQLite recovery identity or submission state not verified")
+        for key in ("db_broker_intents_clear", "db_open_trades_clear", "db_exit_obligations_clear"):
+            if type(result.get(key)) is not bool:
+                fail("SQLite recovery evidence unavailable")
+        if not handoff:
+            # A paused startup may reconcile the journal. Only verified terminal
+            # rows may remain before we hand control back to the operator.
+            require_no_exit_obligations(result)
+            if result["db_open_trades_clear"] is not True:
+                fail("SQLite recovery still has open lots")
+            if result.get("db_intents_terminal") is not True:
+                fail("SQLite recovery awaits terminal intent linkage")
+    else:
+        require_release_state(result)
     market = result.get("alpaca_market_open")
     if market is not False and not (market is True and intraday_hotfix()):
         fail("Release requires Alpaca to confirm that the regular stock session is closed")
@@ -242,6 +259,7 @@ def await_preflight(token, machines, source):
         if time.monotonic() >= deadline:
             fail("Preflight sample exceeded wait deadline")
         if (attempt < 4 and initial.get("db_broker_intents_clear") is False
+                and not (initial.get("db_recovery_readable") is True and intraday_hotfix(recovery=True))
                 and intraday_hotfix()):
             # Wait only while every other gate passes. Never mutate a journal.
             require_health(initial, flat=True)
@@ -259,7 +277,7 @@ def await_preflight(token, machines, source):
             require_health(initial)
             print("release_phase=waiting_for_flat", flush=True)
             continue
-        require_prepare_state(initial)
+        require_prepare_state(initial, handoff=True)
         return token, machine, volume
     fail("Preflight did not finish before maintenance")
 
@@ -272,7 +290,7 @@ def prepare():
     source = Path(__file__).with_name("production_readonly.py").read_text()
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
-    # Even a normal main push requires empty reconciled journals before maintenance.
+    # Explicit recovery carries readable journals across the paused restart.
     print("release_phase=before_maintenance", flush=True)
     token, machine, volume = await_preflight(token, machines, source)
     print("release_phase=maintenance_requested", flush=True)
@@ -289,7 +307,7 @@ def prepare():
     # Exposure and market status may change while completed cycles drain.
     checked = execute(token, machine, owned_probe_source(source, maintenance_id))
     print("release_phase=after_drain", flush=True)
-    require_prepare_state(checked)
+    require_prepare_state(checked, handoff=True)
     require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
@@ -334,7 +352,7 @@ def predeploy():
     source = Path(__file__).with_name("production_readonly.py").read_text()
     source = owned_probe_source(source, state.get("deployment_id"))
     checked = execute(token, machine, source)
-    require_prepare_state(checked)
+    require_prepare_state(checked, handoff=True)
     require_maintenance_hold(checked)
 
 

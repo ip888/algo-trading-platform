@@ -65,6 +65,43 @@ try:
         ).fetchone()[0] == 1
     except sqlite3.Error:
         result["db_exit_obligations_clear"] = None
+    # This is separate from physical emptiness. Other consumers rely on the
+    # original flags. Never delete, archive, or mark a fill from this probe.
+    try:
+        result["db_recovery_readable"] = connection.execute("""
+            SELECT NOT EXISTS (
+                SELECT 1 FROM trades WHERE status IS NULL OR status NOT IN ('OPEN','CLOSED','CANCELLED')
+                   OR (status='OPEN' AND (broker IS NOT 'alpaca' OR coalesce(trim(symbol),'')='')))
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_entry_intents WHERE broker IS NOT 'alpaca'
+                   OR coalesce(trim(client_order_id),'')='' OR coalesce(trim(symbol),'')=''
+                   )
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_exit_intents WHERE broker IS NOT 'alpaca'
+                   OR coalesce(trim(client_order_id),'')='' OR coalesce(trim(symbol),'')=''
+                   )
+              AND NOT EXISTS (
+                SELECT 1 FROM urgent_exit_incidents WHERE broker IS NOT 'alpaca'
+                   OR coalesce(trim(symbol),'')='')
+              AND NOT EXISTS (
+                SELECT 1 FROM protected_exit_amendments a LEFT JOIN trades t ON t.id=a.lot_id
+                WHERE t.id IS NULL OR t.broker IS NOT 'alpaca' OR t.status NOT IN ('OPEN','CLOSED'))
+        """).fetchone()[0] == 1
+        # Match the terminal intent links checked by TradeDatabase.hasUnresolvedBrokerIntents.
+        result["db_intents_terminal"] = result["db_recovery_readable"] and connection.execute("""
+            SELECT NOT EXISTS (
+                SELECT 1 FROM broker_entry_intents e WHERE e.state IS NOT 'ACKNOWLEDGED'
+                   OR e.intended_qty IS NULL OR e.intended_qty<=0
+                   OR (SELECT count(*) FROM trades t WHERE t.broker=e.broker AND t.symbol=e.symbol
+                       AND t.entry_client_order_id=e.client_order_id AND t.status='CLOSED'
+                       AND t.quantity=e.intended_qty)<>1)
+              AND NOT EXISTS (
+                SELECT 1 FROM broker_exit_intents x WHERE x.state IS NOT 'CONSUMED' OR NOT EXISTS (
+                    SELECT 1 FROM trades t WHERE t.id=x.trade_id AND t.broker=x.broker
+                      AND t.symbol=x.symbol AND t.status='CLOSED'))
+        """).fetchone()[0] == 1
+    except sqlite3.Error:
+        result["db_recovery_readable"] = result["db_intents_terminal"] = None
 except Exception:
     result["db_readonly_opened"] = False
 finally:
@@ -157,3 +194,4 @@ try:
 except Exception:
     result['profile_cycle_age_seconds']=None
 print(json.dumps(result, sort_keys=True))
+

@@ -12,6 +12,63 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_recovery_keeps_pending_work_paused(self):
+        sample = self.wait_sample(db_recovery_readable=True, db_intents_terminal=False,
+                                  db_broker_intents_clear=False, alpaca_market_open=True)
+        with patch.object(release, "intraday_hotfix", return_value=True):
+            for field in ("db_open_trades_clear", "db_exit_obligations_clear", "db_intents_terminal"):
+                pending = {**sample, "db_intents_terminal": True, field: False}
+                release.require_prepare_state(pending, handoff=True)
+                with self.assertRaises(release.ReleaseGateError):
+                    release.require_prepare_state(pending)
+            release.require_prepare_state({**sample, "db_intents_terminal": True})
+            for field in ("account_flat", "db_integrity_ok", "db_recovery_readable", "alpaca_clock_fresh"):
+                for bad in (None, False, 1):
+                    with self.assertRaises(release.ReleaseGateError):
+                        release.require_prepare_state({**sample, field: bad}, handoff=True)
+            for key in ("db_broker_intents_clear", "db_exit_obligations_clear", "db_open_trades_clear"):
+                with self.assertRaises(release.ReleaseGateError):
+                    release.require_prepare_state({**sample, key: None}, handoff=True)
+        with self.assertRaises(release.ReleaseGateError):
+            release.require_prepare_state(sample, handoff=True)
+
+    def test_sqlite_recovery_links_survive_restart(self):
+        for edit, readable, terminal in (
+                ("", True, True),
+                ("UPDATE trades SET status='OPEN'", True, False),
+                ("UPDATE trades SET entry_client_order_id='other'", True, False),
+                ("UPDATE broker_exit_intents SET trade_id=2", True, False),
+                ("UPDATE broker_entry_intents SET intended_qty=2", True, False),
+                ("INSERT INTO trades SELECT * FROM trades", True, False),
+                ("UPDATE broker_entry_intents SET state='SUBMITTING'", True, False),
+                ("UPDATE broker_exit_intents SET state='SUBMITTING'", True, False),
+                ("UPDATE broker_entry_intents SET state=NULL", True, False),
+                ("UPDATE broker_exit_intents SET state='UNKNOWN'", True, False),
+                ("UPDATE broker_exit_intents SET client_order_id=''", False, False),
+                ("UPDATE trades SET status=NULL", False, False),
+                ("DROP TABLE broker_entry_intents", None, None)):
+            with self.subTest(edit=edit):
+                db = sqlite3.connect(":memory:")
+                db.executescript("""
+                    CREATE TABLE trades(id, broker, symbol, status, quantity, entry_client_order_id);
+                    CREATE TABLE broker_entry_intents(broker,symbol,state,client_order_id,intended_qty);
+                    CREATE TABLE broker_exit_intents(broker,symbol,state,client_order_id,trade_id);
+                    CREATE TABLE urgent_exit_incidents(broker,symbol);
+                    CREATE TABLE protected_exit_amendments(lot_id);
+                    INSERT INTO trades VALUES(1,'alpaca','A','CLOSED',1,'e');
+                    INSERT INTO broker_entry_intents VALUES('alpaca','A','ACKNOWLEDGED','e',1);
+                    INSERT INTO broker_exit_intents VALUES('alpaca','A','CONSUMED','x',1);
+                """ + edit)
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=db), patch(
+                        "urllib.request.urlopen", side_effect=OSError), patch.object(
+                        Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(Path(release.__file__).with_name("production_readonly.py")))
+                result = json.loads(output.getvalue())
+                self.assertIs(result["db_recovery_readable"], readable)
+                self.assertIs(result["db_intents_terminal"], terminal)
+                self.assertIsNot(result["db_broker_intents_clear"], True)
+
     def test_hotfix_is_bound_to_exact_main_push_and_only_relaxes_session(self):
         sha = "a" * 40
         ref = "refs/heads/main"
@@ -26,6 +83,11 @@ class ReleaseGatesTest(unittest.TestCase):
                 path.write_text(json.dumps({**event, **bad} if bad else {}))
                 self.assertFalse(release.intraday_hotfix())
             path.write_text(json.dumps(event))
+            self.assertFalse(release.intraday_hotfix(recovery=True))
+            event["head_commit"]["message"] = "[intraday-hotfix] [sqlite-recovery] recover"
+            path.write_text(json.dumps(event))
+            self.assertTrue(release.intraday_hotfix(recovery=True))
+            path.write_text(json.dumps({**event, "head_commit": dict(id=sha, message="[intraday-hotfix] restore")}))
             good = self.wait_sample(alpaca_market_open=True)
             release.require_prepare_state(good)
             for key in good:
@@ -37,7 +99,7 @@ class ReleaseGatesTest(unittest.TestCase):
             with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "pull_request"}):
                 self.assertFalse(release.intraday_hotfix())
 
-    @patch("release.intraday_hotfix", return_value=True)
+    @patch("release.intraday_hotfix", side_effect=lambda recovery=False: not recovery)
     @patch("release.time.sleep")
     def test_hotfix_waits_only_for_known_transient_journal(self, sleep, mode):
         good = self.wait_sample(alpaca_market_open=True)

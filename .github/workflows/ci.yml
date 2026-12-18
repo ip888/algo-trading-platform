@@ -124,15 +124,15 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
       - name: Refuse a stale main release
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-      - name: Verify production and back up SQLite before changing the Machine
-        run: python3 ops/github-runner-probe/release.py prepare
-      - name: Push the exact CI image and deploy one existing Machine
+      - name: Stage the tested image in Fly Registry before maintenance
         shell: bash
         run: |
           set -euo pipefail
           docker load -i "$RUNNER_TEMP/release-image.tar.gz"
           IMAGE="registry.fly.io/trading-bot-igor-waw:$GITHUB_SHA"
           docker tag "trading-backend:$GITHUB_SHA" "$IMAGE"
+          export FLY_API_TOKEN="${FLY_API_TOKEN:-${FLY_ACCESS_TOKEN:-${FLY_DEPLOY_TOKEN:-${FLY_TOKEN:-}}}}"
+          test -n "$FLY_API_TOKEN"
           flyctl auth docker
           docker push "$IMAGE"
           PUSHED_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)
@@ -142,6 +142,15 @@ jobs:
           docker manifest inspect "$DIGEST" > "$RUNNER_TEMP/release-manifest.json"
           PLATFORM_DIGEST=$(python3 ops/github-runner-probe/release.py resolve-image "$DIGEST" "$RUNNER_TEMP/release-manifest.json")
           printf 'EXPECTED_MACHINE_DIGEST=%s\n' "$PLATFORM_DIGEST" >> "$GITHUB_ENV"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Verify production and back up SQLite before changing the Machine
+        run: python3 ops/github-runner-probe/release.py prepare
+      - name: Deploy the staged digest to one existing Machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIGEST="${EXPECTED_IMAGE:?Missing staged image}"
+          [[ "$DIGEST" =~ ^registry\.fly\.io/trading-bot-igor-waw@sha256:[0-9a-f]{64}$ ]]
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           python3 ops/github-runner-probe/release.py predeploy
           cd trading-backend

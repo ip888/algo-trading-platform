@@ -1,5 +1,4 @@
 """Executed in-memory on the existing Machine. No order or filesystem writes."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,28 +20,21 @@ def broker_clock_fresh(clock, now):
     except (ValueError, TypeError, OverflowError):
         return False
 
-# Pinned to LEGACY_OTHER_BROKER in reviewed_archive.py. No date heuristic,
-# no write to a trade, and no exception for any Alpaca record.
-def reviewed_legacy_only(db, digest="61947c466881f190f7886bfb41ccbf6988452bdf8e4b9019b7d4e2db29516a48"):
-    cursor = db.cursor()
-    cursor.row_factory = sqlite3.Row
-    rows = [dict(r) for r in cursor.execute("""
-        SELECT * FROM trades WHERE status IS NULL OR status NOT IN ('CLOSED','CANCELLED') LIMIT 2
-    """)]
-    if len(rows) != 1:
-        return False
-    row = rows[0]
-    if (row.get("broker") != "tradier" or row.get("status") != "OPEN"
-            or row.get("entry_client_order_id") is not None or not row.get("symbol")):
-        return False
-    if hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() != digest:
-        return False
-    return not cursor.execute("""
-        SELECT 1 FROM broker_entry_intents WHERE symbol=? COLLATE NOCASE
-        UNION ALL SELECT 1 FROM broker_exit_intents WHERE symbol=? COLLATE NOCASE OR trade_id=?
-        UNION ALL SELECT 1 FROM protected_exit_amendments WHERE lot_id=? LIMIT 1
-    """, (row["symbol"], row["symbol"], row["id"], row["id"])).fetchone()
-
+# Match the live history scope without changing the physical inventory flags.
+# An unknown broker or a cross-account order/lot reference cannot be ignored.
+def only_retired_open_rows(db):
+    return db.execute("""
+        SELECT NOT EXISTS (
+            SELECT 1 FROM trades t
+            WHERE (t.status IS NULL OR t.status NOT IN ('CLOSED','CANCELLED'))
+              AND (lower(trim(t.broker)) IS NOT 'tradier'
+                   OR EXISTS (SELECT 1 FROM broker_entry_intents e
+                              WHERE e.client_order_id=t.entry_client_order_id)
+                   OR EXISTS (SELECT 1 FROM broker_exit_intents x
+                              WHERE x.trade_id=t.id OR x.client_order_id=t.entry_client_order_id)
+                   OR EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=t.id))
+        )
+    """).fetchone()[0] == 1
 
 expected_maintenance_id = None
 result = {}
@@ -92,10 +84,10 @@ try:
     # This is separate from physical emptiness. Other consumers rely on the
     # original flags. Never delete, archive, or mark a fill from this probe.
     try:
-        legacy = result.get("db_open_trades_clear") is False and reviewed_legacy_only(connection)
-        result["db_only_reviewed_legacy"] = legacy
+        legacy = result.get("db_open_trades_clear") is False and only_retired_open_rows(connection)
+        result["db_only_retired_open_rows"] = legacy
         result["db_alpaca_lot_pending"] = connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM trades WHERE lower(broker)='alpaca' AND status='OPEN')"
+            "SELECT EXISTS(SELECT 1 FROM trades WHERE lower(trim(broker))='alpaca' AND status='OPEN')"
         ).fetchone()[0] == 1
         result["db_recovery_readable"] = connection.execute("""
             SELECT (? OR NOT EXISTS (

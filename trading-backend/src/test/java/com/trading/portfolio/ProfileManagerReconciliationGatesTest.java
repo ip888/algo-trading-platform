@@ -40,6 +40,54 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         return (boolean) m.invoke(profileManager, "[MAIN]");
     }
 
+    @Test void duplicateBrokerPositionRowsNeverRestoreOrCloseAnyLocalLot() throws Exception {
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        var position = new com.trading.api.model.Position("AAPL", 2, 200, 100, 0);
+        var variant = new com.trading.api.model.Position("aapl", 2, 200, 100, 0);
+        for (var positions : List.of(List.of(position, position), List.of(position, variant))) {
+            when(mockClient.getPositions()).thenReturn(positions);
+            assertFalse(invokeReconcile());
+        }
+        verify(mockDatabase, never()).getExitAmendment(anyLong());
+        verify(mockDatabase, never()).hasOpenTrade(anyString(), anyString());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockClient, never()).getOpenOrders(anyString());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void caseMismatchCannotTreatHeldLocalLotAsFlat() throws Exception {
+        setUpOrphan("AAPL", 100, 2);
+        var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("aapl", 2, 200, 100, 0)));
+        assertFalse(invokeReconcile());
+        assertTrue(portfolio.getPosition("AAPL").isPresent());
+        verify(mockClient, never()).getOpenOrders(anyString());
+        verify(mockClient, never()).getOrderByClientOrderId(anyString());
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
+    @Test void duplicateLocalHeldLotsNeverReportReconciled() throws Exception {
+        var first = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                new com.trading.api.model.Position("AAPL", 2, 200, 100, 0)));
+        for (String symbol : List.of("AAPL", "aapl")) {
+            var second = new TradeDatabase.ReconciliationLot(2, symbol, Instant.EPOCH, 100, 2, 0, "other", null);
+            when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(first, second));
+            assertFalse(invokeReconcile());
+        }
+        verify(mockDatabase, never()).getExitAmendment(anyLong());
+        verify(mockDatabase, never()).hasOpenTrade(anyString(), anyString());
+        verify(mockClient, never()).getOpenOrders(anyString());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void checkpointsPartialTargetWhileResidualStopIsUnverified() throws Exception {
         var lot = new TradeDatabase.ReconciliationLot(1, "AAPL", Instant.EPOCH, 100, 2, 0, "entry", null);
         when(mockClient.hasDurableSellSafety()).thenReturn(true);

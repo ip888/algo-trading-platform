@@ -2082,9 +2082,55 @@ public class ProfileManager implements Runnable {
      */
     private final java.util.Set<String> reportedNonLongPositions = new java.util.HashSet<>();
 
+    /**
+     * Never treat a case-mismatched symbol as broker-flat. Validate the snapshot
+     * before any reconciliation writes, recovery records, or tracking cleanup.
+     */
+    private static boolean mergeReconciliationSymbol(java.util.Map<String,String> identities, String symbol) {
+        if (symbol == null || symbol.isBlank() || !symbol.equals(symbol.strip())) return false;
+        String other = identities.putIfAbsent(symbol.toUpperCase(java.util.Locale.ROOT), symbol);
+        return other == null || symbol.equals(other);
+    }
+
     private boolean reconcilePortfolioWithBroker(String profilePrefix) {
         try {
             var brokerPositions = client.getPositions();
+            boolean durable = client.hasDurableSellSafety();
+            var lots = durable ? database.openReconciliationLots(brokerName)
+                    : java.util.List.<TradeDatabase.ReconciliationLot>of();
+            if (durable) {
+                if (brokerPositions == null || lots == null) return false;
+                var identities = new java.util.HashMap<String,String>();
+                var inventorySymbols = new java.util.HashSet<String>();
+                var localLotSymbols = new java.util.HashSet<String>();
+                for (var position : brokerPositions) {
+                    if (!mergeReconciliationSymbol(identities, position.symbol())
+                            || !inventorySymbols.add(position.symbol())) {
+                        logger.error("{} Ambiguous broker position identity; reconciliation deferred", profilePrefix);
+                        return false;
+                    }
+                }
+                for (var lot : lots) {
+                    if (!mergeReconciliationSymbol(identities, lot.symbol())
+                            || !localLotSymbols.add(lot.symbol())) {
+                        logger.error("{} Ambiguous local lot identity; reconciliation deferred", profilePrefix);
+                        return false;
+                    }
+                }
+                for (String symbol : portfolio.getActiveStoredSymbols()) {
+                    if (!mergeReconciliationSymbol(identities, symbol)) return false;
+                }
+                for (String pendingKey : riskGate.pendingExitOrders().keySet()) {
+                    String[] parts = pendingKey.split(":", 2);
+                    if (parts.length == 2 && brokerName.equals(parts[0])
+                            && !mergeReconciliationSymbol(identities, parts[1])) return false;
+                }
+                for (var exit : riskGate.urgentExitQueue().values()) {
+                    if (brokerName.equals(exit.broker()) && !mergeReconciliationSymbol(identities, exit.symbol())) {
+                        return false;
+                    }
+                }
+            }
             var brokerSymbols = new java.util.HashSet<String>();
             var unresolved = new java.util.HashSet<String>();
             for (var pos : brokerPositions) {
@@ -2101,9 +2147,7 @@ public class ProfileManager implements Runnable {
             }
 
             reportedNonLongPositions.retainAll(unresolved);
-            boolean durable = client.hasDurableSellSafety();
             if (durable) {
-                var lots = database.openReconciliationLots(brokerName);
                 var legacyHistoryCandidates = new java.util.HashSet<Long>();
                 for (var lot : lots) {
                     var amendment = database.getExitAmendment(lot.id());

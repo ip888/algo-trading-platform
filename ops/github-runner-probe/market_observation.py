@@ -165,29 +165,37 @@ def flatten_orders(orders):
     unique={}
     valid=True
     fields=('symbol','side','type','status','qty','filled_qty','stop_price','trail_price','trail_percent')
-    for parent in orders:
-        if not isinstance(parent,dict):valid=False;continue
-        legs=parent.get('legs') or []
-        if not isinstance(legs,list):valid=False;continue
-        for order in [parent]+legs:
-            if not isinstance(order,dict) or not isinstance(order.get('id'),str) or not order['id'].strip():
-                valid=False;continue
-            if order['id'] in unique and any(unique[order['id']].get(k)!=order.get(k) for k in fields):
-                valid=False
-            unique[order['id']]=order
+    pending=list(orders)
+    for order in pending:
+        if not isinstance(order,dict) or not isinstance(order.get('id'),str) or not order['id'].strip():
+            valid=False;continue
+        legs=order.get('legs')
+        if legs is not None:
+            if not isinstance(legs,list):valid=False;continue
+            pending.extend(legs)
+        if order['id'] in unique and any(unique[order['id']].get(k)!=order.get(k) for k in fields):
+            valid=False
+        unique[order['id']]=order
     return list(unique.values()),valid
 
 
 def protection(positions,orders,complete):
-    if positions is None or orders is None or not complete:return {'status':'unknown_order_or_position_coverage'}
+    if not isinstance(positions,list) or not isinstance(orders,list) or complete is not True:
+        return {'status':'unknown_order_or_position_coverage','reason':'snapshot_coverage_unavailable'}
     flattened,valid=flatten_orders(orders)
-    if not valid:return {'status':'unknown_order_identity'}
+    if not valid:return {'status':'unknown_order_identity','reason':'invalid_or_conflicting_order_identity'}
     findings=[]
+    seen_symbols=set()
     for pos in positions:
         try:
-            symbol=pos['symbol'];quantity=number(pos['qty'])
-            if quantity==0:continue
-            side='sell' if quantity>0 else 'buy'
+            symbol=pos['symbol']
+            if not isinstance(symbol,str) or not symbol.strip() or symbol.upper() in seen_symbols:
+                return {'status':'unknown_position_or_order_fields','reason':'invalid_or_duplicate_position_identity'}
+            seen_symbols.add(symbol.upper())
+            quantity=number(pos['qty'])
+            precise_quantity=Decimal(str(pos['qty']))
+            if precise_quantity==0:continue
+            side='sell' if precise_quantity>0 else 'buy'
             required=abs(quantity)
             stops=[]
             for order in flattened:
@@ -201,18 +209,21 @@ def protection(positions,orders,complete):
                 if not all(v.is_finite() for v in (qty,filled,price)):
                     raise ValueError()
                 if filled<0 or filled>=qty or (filled>0)!=partial or price<=0:
-                    return {'status':'attention_required'}
+                    return {'status':'attention_required','reason':'inconsistent_active_stop_fields'}
                 stops.append({'id':order['id'],'remaining':qty-filled,'type':order['type']})
             coverage=sum((o['remaining'] for o in stops),Decimal(0))
-            needed=abs(Decimal(str(pos['qty'])))
+            needed=abs(precise_quantity)
             status='observed' if len(stops)==1 and coverage==needed else 'insufficient' if coverage<needed else 'excess_or_ambiguous'
             for stop in stops:stop['remaining']=float(stop['remaining'])
             coverage=float(coverage)
             findings.append({'symbol':symbol,'position_quantity':required,'stop_quantity':coverage,
                              'status':status,'orders':stops})
-        except (KeyError,ValueError,TypeError,InvalidOperation):return {'status':'unknown_position_or_order_fields'}
+        except (KeyError,ValueError,TypeError,InvalidOperation):
+            return {'status':'unknown_position_or_order_fields','reason':'invalid_position_or_order_numeric_fields'}
     return {'status':'observed' if all(p['status']=='observed' for p in findings) else 'attention_required',
-            'positions':findings,'execution_guaranteed':False}
+            'positions':findings,'execution_guaranteed':False,
+            'snapshot_atomic':False}
+
 
 
 def market_summary(bars,session_info,now,feed):
@@ -723,3 +734,4 @@ def main():
 
 
 if __name__=='__main__':main()
+

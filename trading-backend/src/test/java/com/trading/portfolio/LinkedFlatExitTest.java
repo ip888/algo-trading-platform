@@ -278,8 +278,8 @@ class LinkedFlatExitTest {
         when(broker.getOrderById("parent")).thenReturn(parent);
 
         try (var db = new TradeDatabase(dir.resolve("legacy.db").toString())) {
-            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
             assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", entryId, 2, 99, 102));
+            db.recordTrade("SPY", "buy", "MAIN", "alpaca", opened, 100, 2, 99, 102);
             var lot = db.openReconciliationLots("alpaca").getFirst();
             assertTrue(FlatExitReconciliation.legacyBracketFill(broker, lot, observed,
                     db.getBrokerEntryIntent("alpaca", "SPY")).isEmpty());

@@ -1607,11 +1607,33 @@ public class TradeDatabase implements AutoCloseable {
 
     private boolean insertEntryIntent(String broker, String symbol, String clientOrderId, double quantity,
             double stopLoss, double takeProfit, SessionTripStore.Session session) {
+        // Recheck the one-position-per-symbol admission at the durable claim, not just
+        // from an earlier broker/DB snapshot. Alias and unknown-owner rows only veto;
+        // never normalize an identity into authorization or release a journal here.
         String insert = """
             INSERT OR IGNORE INTO broker_entry_intents(
                 broker, symbol, client_order_id, state, intended_qty, intended_stop, intended_take_profit)
             SELECT ?, ?, ?, 'SUBMITTING', ?, ?, ?
-            WHERE NOT EXISTS (SELECT 1 FROM urgent_exit_incidents WHERE broker = ? COLLATE NOCASE)
+            WHERE NOT EXISTS (SELECT 1 FROM urgent_exit_incidents
+                              WHERE trim(broker, ' ' || char(9,10,11,12,13)) = ? COLLATE NOCASE)
+              AND NOT EXISTS (SELECT 1 FROM (SELECT ? AS broker, ? AS symbol) requested
+                  WHERE requested.broker IS NULL OR requested.symbol IS NULL
+                     OR requested.broker='' OR requested.symbol=''
+                     OR trim(requested.broker, ' ' || char(9,10,11,12,13)) IS NOT requested.broker COLLATE BINARY
+                     OR trim(requested.symbol, ' ' || char(9,10,11,12,13)) IS NOT requested.symbol COLLATE BINARY
+                     OR EXISTS (SELECT 1 FROM broker_entry_intents e
+                          WHERE trim(e.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(e.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR e.broker IS NULL OR trim(e.broker, ' ' || char(9,10,11,12,13))=''))
+                     OR EXISTS (SELECT 1 FROM broker_exit_intents x
+                          WHERE trim(x.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(x.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR x.broker IS NULL OR trim(x.broker, ' ' || char(9,10,11,12,13))=''))
+                     OR EXISTS (SELECT 1 FROM trades t
+                          WHERE (t.status IS NULL OR t.status NOT IN ('CLOSED','CANCELLED'))
+                            AND trim(t.symbol, ' ' || char(9,10,11,12,13))=requested.symbol COLLATE NOCASE
+                            AND (trim(t.broker, ' ' || char(9,10,11,12,13))=requested.broker COLLATE NOCASE
+                                 OR t.broker IS NULL OR trim(t.broker, ' ' || char(9,10,11,12,13))='')))
             """;
         if (session != null) insert += """
             AND NOT EXISTS (SELECT 1 FROM session_risk_trips
@@ -1626,10 +1648,12 @@ public class TradeDatabase implements AutoCloseable {
             ps.setDouble(5, stopLoss);
             ps.setDouble(6, takeProfit);
             ps.setString(7, broker);
+            ps.setString(8, broker);
+            ps.setString(9, symbol);
             if (session != null) {
-                ps.setString(8, session.broker());
-                ps.setString(9, session.accountId());
-                ps.setString(10, session.tradingDate().toString());
+                ps.setString(10, session.broker());
+                ps.setString(11, session.accountId());
+                ps.setString(12, session.tradingDate().toString());
             }
             return ps.executeUpdate() == 1;
         } catch (SQLException e) {

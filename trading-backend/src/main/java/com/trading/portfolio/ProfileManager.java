@@ -2,6 +2,7 @@ package com.trading.portfolio;
 
 import com.trading.api.model.Bar;
 import com.trading.api.model.LiveBarQuality;
+import com.trading.api.model.Position;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.function.Supplier;
 import com.trading.ai.AnomalyDetector;
@@ -35,6 +36,7 @@ import com.trading.websocket.TradingWebSocketHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -1702,6 +1704,59 @@ public class ProfileManager implements Runnable {
         return Double.isFinite(sizedQuantity) && sizedQuantity > 0.0 ? Math.floor(sizedQuantity) : 0.0;
     }
 
+    /**
+     * The tracked client order identifier is the only ID available from submission.
+     * Do not book a BUY from a contradictory response (including another order
+     * with the same symbol or a different side). No accepted response is a fill.
+     */
+    static double verifiedBuyFillPrice(JsonNode order, String clientOrderId, String symbol, double expectedQuantity) {
+        if (order == null || !order.isObject() || !isCanonicalBuyIdentity(clientOrderId)
+            || !isCanonicalBuyIdentity(symbol) || !Double.isFinite(expectedQuantity) || expectedQuantity <= 0.0
+            || !clientOrderId.equals(order.path("client_order_id").textValue())
+            || !isCanonicalBuyIdentity(order.path("id").textValue())
+            || !symbol.equals(order.path("symbol").textValue())
+            || !"buy".equals(order.path("side").textValue())
+            || !"filled".equals(order.path("status").textValue())
+            || !exactBuyQuantity(order.path("qty"), expectedQuantity)
+            || !exactBuyQuantity(order.path("filled_qty"), expectedQuantity)) {
+            return Double.NaN;
+        }
+        try {
+            double price = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
+            return Double.isFinite(price) && price > 0.0 ? price : Double.NaN;
+        } catch (NumberFormatException malformed) {
+            return Double.NaN;
+        }
+    }
+
+    private static boolean isCanonicalBuyIdentity(String value) {
+        return value != null && !value.isBlank() && value.equals(value.strip());
+    }
+
+    private static boolean exactBuyQuantity(JsonNode node, double expectedQuantity) {
+        if (!node.isNumber() && !node.isTextual()) return false;
+        try {
+            // Decimal comparison avoids rounding away tiny order-quantity contradictions.
+            return new BigDecimal(node.asText()).compareTo(BigDecimal.valueOf(expectedQuantity)) == 0;
+        } catch (NumberFormatException malformed) {
+            return false;
+        }
+    }
+
+    /** One live lot per symbol; ambiguous or larger inventory belongs to reconciliation. */
+    static boolean confirmsWholeBuyPosition(List<Position> positions, String symbol, double expectedQuantity) {
+        if (positions == null || !isCanonicalBuyIdentity(symbol)
+            || !Double.isFinite(expectedQuantity) || expectedQuantity <= 0.0) return false;
+        Position matching = null;
+        for (Position position : positions) {
+            if (position == null || position.symbol() == null) return false;
+            if (!symbol.equalsIgnoreCase(position.symbol().strip())) continue;
+            if (matching != null || !symbol.equals(position.symbol())) return false;
+            matching = position;
+        }
+        return matching != null && matching.isConfirmedLong() && matching.quantity() == expectedQuantity;
+    }
+
     boolean claimFinalBuyIntent(String symbol, String orderId, double quantity, double stop, double target) {
         if (config.isCircuitBreakerEnabled()) {
             var breaker = riskGate.circuitBreakers().get(brokerName);
@@ -1965,11 +2020,9 @@ public class ProfileManager implements Runnable {
                         order == null ? "unknown" : order.path("status").asText("unknown"));
                     return;
                 }
-                double orderFilledQty = Double.parseDouble(order.path("filled_qty").asText("NaN"));
-                double orderFillPrice = Double.parseDouble(order.path("filled_avg_price").asText("NaN"));
-                if (!Double.isFinite(orderFilledQty) || Math.abs(orderFilledQty - positionSize) > 0.0000001
-                    || !Double.isFinite(orderFillPrice) || orderFillPrice <= 0.0) {
-                    logger.warn("{} {}: broker BUY fill quantities/prices not verified; deferring", profilePrefix, symbol);
+                double orderFillPrice = verifiedBuyFillPrice(order, submittedClientOrderId, symbol, positionSize);
+                if (!Double.isFinite(orderFillPrice)) {
+                    logger.warn("{} {}: broker BUY fill identity/quantities/price not verified; deferring", profilePrefix, symbol);
                     return;
                 }
                 verifiedFillPrice = orderFillPrice;
@@ -1979,11 +2032,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                final double expectedPositionSize = positionSize;
-                boolean fullyFilled = filledPositions.stream()
-                    .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol())
-                        && p.isConfirmedLong() && p.quantity() >= expectedPositionSize - 0.0000001);
-                if (!fullyFilled) {
+                if (!confirmsWholeBuyPosition(filledPositions, symbol, positionSize)) {
                     logger.warn("{} {}: order accepted but full position not confirmed at broker; delaying local recording until reconciliation",
                         profilePrefix, symbol);
                     return;

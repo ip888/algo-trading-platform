@@ -72,13 +72,22 @@ def execute(token, machine, source):
 
 
 def require_health(result, flat=False):
-    required = ["db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
-                "alpaca_live_read_access", "positions_response_valid", "orders_response_complete",
-                "bot_health_endpoint_ok"]
+    checks = (
+        ("db_readonly_opened", "sqlite_read"),
+        ("db_integrity_ok", "sqlite_integrity"),
+        ("db_trade_table_present", "sqlite_schema"),
+        ("bot_health_endpoint_ok", "application_health"),
+        ("alpaca_live_read_access", "live_read"),
+        ("positions_response_valid", "positions_response"),
+        ("orders_response_complete", "orders_response"),
+    )
     if flat:
-        required.append("account_flat")
-    if not all(result.get(key) is True for key in required):
-        fail("Release health gate failed" + ("; pre-deploy account must be flat with no open orders" if flat else ""))
+        checks += (("account_flat", "flat_precondition"),)
+    # Never include response values, identifiers or exception text.
+    for key, label in checks:
+        if result.get(key) is not True:
+            fail("Release health gate failed: " + label)
+
 
 
 def require_no_exit_obligations(result):
@@ -192,7 +201,9 @@ def prepare():
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
     # Even a normal main push requires empty reconciled journals before maintenance.
+    print("release_phase=before_maintenance", flush=True)
     require_prepare_state(initial)
+    print("release_phase=maintenance_requested", flush=True)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.
     drained=execute(token,machine,maintenance_source('prepare',deployment_id))
@@ -205,6 +216,7 @@ def prepare():
         fail("Release requires the existing protected dashboard admin credential")
     # Exposure and market status may change while completed cycles drain.
     checked = execute(token, machine, owned_probe_source(source, maintenance_id))
+    print("release_phase=after_drain", flush=True)
     require_prepare_state(checked)
     require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time

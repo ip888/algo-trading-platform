@@ -12,6 +12,32 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_cycle_contract_supports_both_binaries_and_rejects_early_beat(self):
+        import ast
+        import re
+        module = ast.parse(Path(release.__file__).with_name("maintenance.py").read_text())
+        fn = next(node for node in module.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "heartbeat_after_cycle")
+        ns = {"re": re}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "maintenance.py", "exec"), ns)
+        check = ns["heartbeat_after_cycle"]
+        direct = "public void run(); runTradingCycle: TradingBot.beat:"
+        wrapped = ("public void run(); runObservedCycleWithMutationScope: TradingBot.beat:"
+                   "\n  void runObservedCycleWithMutationScope(ObservedCycle);"
+                   " beginMutationScope: ProfileManager$ObservedCycle.run: recordCycle:")
+        self.assertTrue(check(direct))
+        self.assertTrue(check(wrapped))
+        for invalid in ("", "public void run(); TradingBot.beat: runTradingCycle:",
+                        wrapped.replace("ObservedCycle.run:", ""), wrapped.replace("recordCycle:", ""),
+                        wrapped.replace("TradingBot.beat:", ""), wrapped.replace("beginMutationScope:", "")):
+            self.assertFalse(check(invalid))
+
+    @patch("release.intraday_hotfix", return_value=True)
+    def test_recovery_unlocks_on_first_fresh_reconciled_cycle(self, mode):
+        self.check_verify_cycle_gate(recovery=True)
+        self.check_verify_cycle_gate(recovery=True, intent_failure={"db_open_trades_clear": False},
+                                     error="open lots")
+
     def test_legacy_exception_is_exact_read_only_and_disjoint(self):
         import hashlib
         source = Path(release.__file__).with_name("production_readonly.py").read_text()
@@ -709,7 +735,7 @@ class ReleaseGatesTest(unittest.TestCase):
                     error="reconciled urgent exits and protected amendments")
 
     def check_verify_cycle_gate(self, intent_failure=None,
-                                error="verified empty SQLite broker intent journals"):
+                                error="verified empty SQLite broker intent journals", recovery=False):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -725,6 +751,10 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy["alpaca_clock_fresh"] = True
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
+        if recovery:
+            healthy.update(db_recovery_readable=True, db_intents_terminal=True,
+                           db_broker_intents_clear=False, alpaca_market_open=True)
+            completed_at = [0, 10]
         sampled = []
         def read_probe(token, current_machine, source):
             if source == "unlock":
@@ -736,7 +766,7 @@ class ReleaseGatesTest(unittest.TestCase):
                 # unlock maintenance when the third cycle reports unsafe state.
                 sampled.append(clock[0])
                 return {**healthy, "profile_cycle_age_seconds": 1,
-                        **(intent_failure if len(sampled) >= 4 else {})}
+                        **(intent_failure if recovery or len(sampled) >= 4 else {})}
             heartbeat = completed_at[len(sampled)]
             sampled.append(heartbeat)
             return {**healthy, "profile_cycle_age_seconds": clock[0] - heartbeat}

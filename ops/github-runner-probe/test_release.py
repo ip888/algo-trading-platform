@@ -12,6 +12,76 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    @patch("release.time.sleep")
+    def test_stopped_machine_is_never_started_by_preflight(self, sleep):
+        machine = dict(self.machine(), state="stopped")
+        with patch.object(release, "credentials", return_value=("t", [machine])), patch.object(release, "execute") as run:
+            with self.assertRaisesRegex(release.ReleaseGateError, "did not return"):
+                release.await_preflight("t", [machine], "readonly")
+            run.assert_not_called()
+            self.assertEqual(sleep.call_count, 4)
+
+    def test_late_result_and_open_market_never_pass(self):
+        with patch.object(release.time, "monotonic", side_effect=[0, 1, 121]), patch.object(
+                release, "execute", return_value=self.wait_sample()):
+            with self.assertRaisesRegex(release.ReleaseGateError, "deadline"):
+                release.await_preflight("t", [self.machine()], "readonly")
+        with patch.object(release.time, "sleep") as sleep, patch.object(
+                release, "execute", return_value=self.wait_sample(alpaca_market_open=True, account_flat=False)):
+            with self.assertRaises(release.ReleaseGateError):
+                release.await_preflight("t", [self.machine()], "readonly")
+            sleep.assert_not_called()
+
+    def wait_sample(self, **changes):
+        good = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
+                              "alpaca_live_read_access", "positions_response_valid", "orders_response_complete",
+                              "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear",
+                              "db_broker_intents_clear", "db_open_trades_clear", "alpaca_clock_fresh",
+                              "admin_token_configured"), True)
+        return {**good, "alpaca_market_open": False, **changes}
+
+    @patch("release.time.sleep")
+    def test_wait_rechecks_fresh_state_before_acceptance(self, sleep):
+        machine = self.machine()
+        with patch.object(release, "credentials", return_value=("new", [machine])), patch.object(
+                release, "execute", side_effect=[self.wait_sample(account_flat=False), self.wait_sample()]) as run:
+            actual = release.await_preflight("old", [dict(machine, state="stopped")], "readonly")
+            self.assertEqual(actual, ("new", machine, "test-volume"))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(sleep.call_count, 2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args, ("new", machine, "readonly"))
+
+    @patch("release.time.sleep")
+    def test_wait_cannot_bypass_preflight(self, sleep):
+        machine = self.machine()
+        for field in ("db_broker_intents_clear", "db_open_trades_clear", "db_exit_obligations_clear",
+                      "alpaca_market_open", "alpaca_clock_fresh", "account_flat", "db_integrity_ok"):
+            with self.subTest(field=field), patch.object(release, "credentials", return_value=("t", [machine])), patch.object(
+                    release, "execute", side_effect=[self.wait_sample(account_flat=False), self.wait_sample(**{field:None})]):
+                with self.assertRaises(release.ReleaseGateError):
+                    release.await_preflight("t", [machine], "readonly")
+
+    @patch("release.time.sleep")
+    def test_wait_rejects_changed_identity_and_volume(self, sleep):
+        machine = self.machine()
+        for replacement in (dict(machine, id="other"), dict(machine, config={"mounts":[{"path":"/data","volume":"other"}]})):
+            with patch.object(release, "credentials", return_value=("t", [replacement])), patch.object(release,"execute") as run:
+                with self.assertRaisesRegex(release.ReleaseGateError, "changed"):
+                    release.await_preflight("t", [dict(machine,state="starting")], "readonly")
+                run.assert_not_called()
+
+    @patch("release.time.sleep")
+    def test_wait_is_bounded_and_never_enters_maintenance_on_exposure(self, sleep):
+        machine = self.machine()
+        with patch.dict("os.environ", {"GITHUB_SHA":"a"*40}), patch.object(release,"credentials",return_value=("t",[machine])), patch.object(
+                release,"execute",return_value=self.wait_sample(account_flat=False)) as run, patch.object(release,"maintenance_source") as hold:
+            with self.assertRaisesRegex(release.ReleaseGateError, "flat_precondition"):
+                release.prepare()
+            self.assertEqual(run.call_count,5)
+            self.assertEqual(sleep.call_count,4)
+            hold.assert_not_called()
+
     def test_health_gate_reports_only_fixed_labels_and_rejects_unknown(self):
         labels = dict(db_readonly_opened="sqlite_read", db_integrity_ok="sqlite_integrity",
                       db_trade_table_present="sqlite_schema", bot_health_endpoint_ok="application_health",

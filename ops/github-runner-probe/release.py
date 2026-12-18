@@ -30,11 +30,11 @@ def private_diagnostic(value):
         print(encrypted.stdout.decode(),end='')
 
 
-def select_machine(machines):
+def _single_machine(machines):
     if not isinstance(machines, list):
         fail("Machine inventory unavailable")
     active = [m for m in machines if m.get("state") not in ("destroyed", "destroying")]
-    if len(active) != 1 or active[0].get("state") != "started":
+    if len(active) != 1 or not active[0].get("id"):
         fail("Release requires exactly one existing started Machine")
     machine = active[0]
     mounts = machine.get("config", {}).get("mounts", [])
@@ -42,6 +42,13 @@ def select_machine(machines):
     if len(volumes) != 1:
         fail("Persistent /data volume not verified")
     return machine, volumes[0]
+
+
+def select_machine(machines):
+    machine, volume = _single_machine(machines)
+    if machine.get("state") != "started":
+        fail("Release requires exactly one existing started Machine")
+    return machine, volume
 
 
 def credentials():
@@ -190,19 +197,54 @@ def check_archive(token, machine, source, owner, backup_id):
         fail("Reviewed archive could not be verified")
 
 
+def await_preflight(token, machines, source):
+    """Bounded read-only wait before maintenance. Never start a stopped bot."""
+    first, volume = _single_machine(machines)
+    identity = first["id"], volume
+    deadline = time.monotonic() + 120
+    for attempt in range(5):
+        if attempt:
+            if time.monotonic() + 15 >= deadline:
+                fail("Preflight wait expired before maintenance")
+            time.sleep(15)
+            token, machines = credentials()
+        machine, current_volume = _single_machine(machines)
+        if (machine["id"], current_volume) != identity:
+            fail("Machine or persistent volume changed while waiting")
+        if time.monotonic() >= deadline:
+            fail("Preflight wait expired before maintenance")
+        if machine.get("state") in ("stopped", "starting"):
+            if attempt == 4:
+                fail("Machine did not return to started state before maintenance")
+            print("release_phase=waiting_for_machine", flush=True)
+            continue
+        select_machine(machines)
+        initial = execute(token, machine, source)
+        if time.monotonic() >= deadline:
+            fail("Preflight sample exceeded wait deadline")
+        if (attempt < 4 and initial.get("account_flat") is False
+                and initial.get("alpaca_market_open") is False
+                and initial.get("alpaca_clock_fresh") is True
+                and initial.get("admin_token_configured") is True):
+            require_health(initial)
+            print("release_phase=waiting_for_flat", flush=True)
+            continue
+        require_prepare_state(initial)
+        return token, machine, volume
+    fail("Preflight did not finish before maintenance")
+
+
 def prepare():
     sha = os.environ.get("GITHUB_SHA", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Exact release SHA is required")
     token, machines = credentials()
-    machine, volume = select_machine(machines)
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    initial = execute(token, machine, source)
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
     # Even a normal main push requires empty reconciled journals before maintenance.
     print("release_phase=before_maintenance", flush=True)
-    require_prepare_state(initial)
+    token, machine, volume = await_preflight(token, machines, source)
     print("release_phase=maintenance_requested", flush=True)
     # The previous version's pause API plus END-of-cycle heartbeats bridges the
     # first deployment. The persistent marker keeps the new process paused too.

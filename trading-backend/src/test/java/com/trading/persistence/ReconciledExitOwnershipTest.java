@@ -68,12 +68,20 @@ class ReconciledExitOwnershipTest {
         }
     }
 
-    @Test void newlyClaimedEntryIntentBlocksUnlinkedHistoryClose() {
+    @Test void newlyObservedEntryIntentBlocksUnlinkedHistoryClose() throws Exception {
         Path path = dir.resolve("legacy-race.db");
         try (var db = new TradeDatabase(path.toString())) {
             record(db, "SPY", "alpaca", null);
             var lot = db.openReconciliationLots("alpaca").getFirst();
-            assertTrue(db.claimBrokerEntryIntent("alpaca", "SPY", "legacy-entry", 2, 99, 102));
+            // The current admission gate refuses a second entry over this open lot.
+            // Inject the pre-upgrade/residual journal after the snapshot to preserve
+            // the separate CAS regression for stale unlinked exit evidence.
+            assertFalse(db.claimBrokerEntryIntent("alpaca", "SPY", "legacy-entry", 2, 99, 102));
+            update(path, """
+                    INSERT INTO broker_entry_intents
+                      (broker,symbol,client_order_id,state,intended_qty,intended_stop,intended_take_profit)
+                    VALUES ('alpaca','SPY','legacy-entry','SUBMITTING',2,99,102)
+                    """);
             assertFalse(db.closeReconciledLot("alpaca", lot, sold, 104));
             db.updateBrokerEntryIntent("alpaca", "SPY", "legacy-entry", "ACKNOWLEDGED");
             // Explicit linked legacy proof remains eligible.

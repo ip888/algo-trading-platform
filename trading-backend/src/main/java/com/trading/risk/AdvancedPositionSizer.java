@@ -50,7 +50,7 @@ public class AdvancedPositionSizer {
      */
     private double calculateDeployableCapital(double totalEquity) {
         double reservePercent = config.getSmartCapitalReservePercent();
-        double deployable = totalEquity * (1.0 - reservePercent);
+        double deployable = CapitalAllocation.deployableEquity(totalEquity, reservePercent);
         logger.debug("Capital: Total=${}, Reserve={}%, Deployable=${}", 
             String.format("%.2f", totalEquity), 
             String.format("%.0f", reservePercent * 100), 
@@ -77,17 +77,19 @@ public class AdvancedPositionSizer {
 
         // Calculate deployable capital (respecting reserve)
         double deployableEquity = calculateDeployableCapital(equity);
-
-        // Get or create symbol stats
-        SymbolStats stats = symbolStats.computeIfAbsent(symbol,
-            k -> new SymbolStats(config.getPositionSizingDefaultWinRate()));
-
-        // Update stats — prefer rolling regime-conditioned sample when regime is known
-        updateStatsFromDatabase(symbol, stats, regime);
+        if (deployableEquity <= 0.0 || !Double.isFinite(currentPrice)
+                || currentPrice <= 0.0) return 0.0;
         
         // Calculate base size using selected method (with deployable capital)
         double baseSize = switch (config.getPositionSizingMethod()) {
-            case "KELLY" -> calculateKellySize(deployableEquity, currentPrice, stats, stopLossPercent);
+            case "KELLY" -> {
+                // Only Kelly consumes historical statistics. In FIXED/VOLATILITY,
+                // avoid unnecessary database queries on the entry path.
+                SymbolStats stats = symbolStats.computeIfAbsent(symbol,
+                    k -> new SymbolStats(config.getPositionSizingDefaultWinRate()));
+                updateStatsFromDatabase(symbol, stats, regime);
+                yield calculateKellySize(deployableEquity, currentPrice, stats, stopLossPercent);
+            }
             case "VOLATILITY" -> calculateVolatilitySize(deployableEquity, currentPrice, volatility);
             case "FIXED" -> calculateFixedSize(deployableEquity, currentPrice);
             default -> calculateFixedSize(deployableEquity, currentPrice);
@@ -96,16 +98,11 @@ public class AdvancedPositionSizer {
         // Apply volatility adjustment
         double volatilityAdjusted = applyVolatilityAdjustment(baseSize, volatility);
         
-        // Apply maximum position size cap (use adaptive if available, with deployable capital)
-        double maxPercent = adaptiveManager != null ? 
-            adaptiveManager.getAdaptiveMaxPositionPercent() : 
-            config.getPositionSizingMaxPercent();
-        double maxSize = (deployableEquity * maxPercent) / currentPrice;
-        double cappedSize = Math.min(volatilityAdjusted, maxSize);
-        
-        // Apply minimum position size (with deployable capital)
-        double minSize = (deployableEquity * config.getPositionSizingMinPercent()) / currentPrice;
-        double finalSize = Math.max(cappedSize, minSize);
+        // Configured ceiling is hard; the minimum is an eligibility threshold,
+        // and can never increase a request after a risk or volatility reduction.
+        double maxPercent = effectiveMaxPositionPercent();
+        double finalSize = CapitalAllocation.boundedShares(volatilityAdjusted,
+            deployableEquity, currentPrice, maxPercent, config.getPositionSizingMinPercent());
         
         logger.debug("{}: Position sizing - Base: {}, Vol-Adj: {}, Max%: {}%, Final: {} shares",
             symbol, String.format("%.2f", baseSize),
@@ -114,6 +111,13 @@ public class AdvancedPositionSizer {
             String.format("%.2f", finalSize));
         
         return finalSize;
+    }
+
+    private double effectiveMaxPositionPercent() {
+        double configuredMax = config.getPositionSizingMaxPercent();
+        double adaptiveMax = adaptiveManager != null && config.isPositionSizingAutoTuningEnabled()
+            ? adaptiveManager.getAdaptiveMaxPositionPercent() : configuredMax;
+        return CapitalAllocation.boundedFraction(configuredMax, adaptiveMax);
     }
     
     /**
@@ -129,19 +133,24 @@ public class AdvancedPositionSizer {
         // Estimate average win/loss based on stop loss and typical R:R
         double avgLoss = stopLossPercent;
         double avgWin = stopLossPercent * config.getPositionSizingKellyRiskReward();
+        if (!CapitalAllocation.validFraction(winRate)
+                || !Double.isFinite(avgLoss) || !Double.isFinite(avgWin)
+                || avgLoss <= 0.0 || avgWin <= 0.0) return 0.0;
         
         // Kelly formula
         double kellyPercent = (winRate * avgWin - lossRate * avgLoss) / avgWin;
         
         // Apply Kelly fraction (use adaptive if available, otherwise config)
-        double kellyFraction = adaptiveManager != null ? 
-            adaptiveManager.getAdaptiveKellyFraction() : 
-            config.getPositionSizingKellyFraction();
+        double configuredFraction = config.getPositionSizingKellyFraction();
+        double adaptiveFraction = adaptiveManager != null && config.isPositionSizingAutoTuningEnabled()
+            ? adaptiveManager.getAdaptiveKellyFraction() : configuredFraction;
+        double kellyFraction = CapitalAllocation.boundedFraction(configuredFraction, adaptiveFraction);
         
         kellyPercent *= kellyFraction;
         
-        // Ensure Kelly is positive and reasonable
-        kellyPercent = Math.max(0.01, Math.min(kellyPercent, 0.25));
+        // A non-positive Kelly fraction is not a trade. Do not impose a floor
+        // that turns an unfavorable estimate into a positive order quantity.
+        kellyPercent = Math.max(0.0, Math.min(kellyPercent, 0.25));
         
         // Calculate position size
         double positionValue = equity * kellyPercent;
@@ -158,6 +167,10 @@ public class AdvancedPositionSizer {
      * Higher volatility = smaller position
      */
     private double calculateVolatilitySize(double equity, double currentPrice, double volatility) {
+        if (!Double.isFinite(volatility) || volatility < 0.0
+                || !CapitalAllocation.validFraction(config.getPositionSizingVolatilityRiskPercent())) {
+            return 0.0;
+        }
         // Target risk per trade
         double targetRisk = equity * config.getPositionSizingVolatilityRiskPercent();
 
@@ -176,24 +189,17 @@ public class AdvancedPositionSizer {
      * Returns 0 if {@code stopPrice} is invalid (>= entry); caller should fall back
      * to the conventional sizing path or skip the trade.
      *
-     * Result is still capped by max-position-percent and min-position-percent so a
-     * tight stop on a small ATR can't blow past portfolio limits.
+     * Result is still capped by max-position-percent. If that cap or the stop-risk
+     * target is below min-position-percent, skip instead of raising the risk budget.
      */
     public double calculateAtrPositionSize(String symbol, double equity,
                                            double currentPrice, double stopPrice) {
         double deployable = calculateDeployableCapital(equity);
         double riskPct = config.getAtrSizingRiskPercent();
+        if (!CapitalAllocation.validFraction(riskPct)) return 0.0;
         double raw = RiskManager.calculateVolTargetedSize(deployable, currentPrice, stopPrice, riskPct);
-        if (raw <= 0) return 0.0;
-
-        double maxPercent = adaptiveManager != null
-            ? adaptiveManager.getAdaptiveMaxPositionPercent()
-            : config.getPositionSizingMaxPercent();
-        double maxSize = (deployable * maxPercent) / currentPrice;
-        double minSize = (deployable * config.getPositionSizingMinPercent()) / currentPrice;
-
-        double sized = Math.min(raw, maxSize);
-        sized = Math.max(sized, minSize);
+        double sized = CapitalAllocation.boundedShares(raw, deployable, currentPrice,
+            effectiveMaxPositionPercent(), config.getPositionSizingMinPercent());
 
         logger.debug("{}: ATR sizing - risk={}%, entry={}, stop={}, raw={}, capped={} shares",
             symbol,
@@ -210,6 +216,7 @@ public class AdvancedPositionSizer {
      * Calculate fixed percentage position size
      */
     private double calculateFixedSize(double equity, double currentPrice) {
+        if (!CapitalAllocation.validFraction(config.getPositionSizingFixedPercent())) return 0.0;
         double positionValue = equity * config.getPositionSizingFixedPercent();
         return positionValue / currentPrice;
     }
@@ -221,6 +228,9 @@ public class AdvancedPositionSizer {
         if (!config.isPositionSizingVolatilityAdjustEnabled()) {
             return baseSize;
         }
+        if (!Double.isFinite(volatility) || volatility < 0.0
+                || !Double.isFinite(config.getPositionSizingVolatilityMultiplier())
+                || config.getPositionSizingVolatilityMultiplier() < 0.0) return 0.0;
         
         // Reduce size for high volatility
         // volatility of 0.02 (2%) = 0.8x multiplier
@@ -353,3 +363,4 @@ public class AdvancedPositionSizer {
         }
     }
 }
+

@@ -738,6 +738,17 @@ public class Config {
     public String getPositionSizingMethod() {
         return getProperty("POSITION_SIZING_METHOD", "KELLY");
     }
+
+    /**
+     * Automatic performance-based tuning of sizing parameters, distinct from
+     * ADAPTIVE_SIZING_ENABLED (the separate ML confidence sizing overlay).
+     * Set false for a strictly FIXED sizing policy (other explicit risk caps
+     * still apply). The historical enabled default is preserved to avoid
+     * silently lifting performance-based risk reductions on upgrade.
+     */
+    public boolean isPositionSizingAutoTuningEnabled() {
+        return getBooleanProperty("POSITION_SIZING_AUTO_TUNING_ENABLED", true);
+    }
     
     /**
      * Get Kelly Criterion fraction (safety factor).
@@ -1943,3 +1954,4 @@ public class Config {
             .map(String::trim).filter(s -> !s.isEmpty()).toList();
     }
 }
+

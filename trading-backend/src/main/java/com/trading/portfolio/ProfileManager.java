@@ -2377,27 +2377,42 @@ public class ProfileManager implements Runnable {
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var history = client.getOrderHistory(lot.symbol(), 50);
-                    if (history == null || !history.isArray()) continue;
+                    if (history == null || !history.isArray() || !Double.isFinite(lot.quantity())
+                            || lot.quantity() <= 0 || lot.entryTime() == null) continue;
+                    // History is only a migration fallback. Never trust the request's symbol
+                    // filter or pick the first of multiple possible executions.
+                    Instant fillTime = null;
+                    double fillPrice = 0;
+                    boolean ambiguous = false;
+                    Instant sampledAt = Instant.now();
                     for (var order : history) {
-                        if (!"sell".equals(order.path("side").asText(""))
-                                || !"filled".equals(order.path("status").asText(""))) continue;
-                        double fillPrice = order.path("filled_avg_price").asDouble(0);
-                        double filledQty = order.path("filled_qty").asDouble(0);
-                        String filledAtStr = order.path("filled_at").asText("");
-                        if (fillPrice <= 0 || filledAtStr.isEmpty() || Math.abs(filledQty - lot.quantity()) > 1e-6) continue;
-                        Instant fillTime;
+                        if (!"sell".equals(order.path("side").textValue())
+                                || !"filled".equals(order.path("status").textValue())) continue;
                         try {
-                            fillTime = Instant.parse(filledAtStr);
-                        } catch (java.time.DateTimeException invalid) {
-                            continue;
+                            Instant time = Instant.parse(order.path("filled_at").asText());
+                            if (time.isBefore(lot.entryTime())) continue;
+                            var expected = BigDecimal.valueOf(lot.quantity());
+                            double price = new BigDecimal(order.path("filled_avg_price").asText()).doubleValue();
+                            if (fillTime != null || time.isAfter(sampledAt)
+                                    || !lot.symbol().equals(order.path("symbol").textValue())
+                                    || !Double.isFinite(price) || price <= 0
+                                    || expected.compareTo(new BigDecimal(order.path("filled_qty").asText())) != 0
+                                    || (order.has("qty") && expected.compareTo(new BigDecimal(order.path("qty").asText())) != 0)) {
+                                ambiguous = true;
+                                break;
+                            }
+                            fillTime = time;
+                            fillPrice = price;
+                        } catch (java.time.DateTimeException | NumberFormatException invalid) {
+                            ambiguous = true;
+                            break;
                         }
-                        if (fillTime.isBefore(lot.entryTime()) || fillTime.isAfter(Instant.now())) continue;
-                        if (!database.closeReconciledLot(brokerName, lot, fillTime, fillPrice)) continue;
-                        unresolved.remove(lot.symbol());
-                        double pnl = (fillPrice - lot.price()) * lot.quantity();
-                        exitEvaluator.applyPostExitCooldown(lot.symbol(), fillPrice, pnl, profilePrefix, "reconciliation");
-                        break;
                     }
+                    if (ambiguous || fillTime == null
+                            || !database.closeReconciledLot(brokerName, lot, fillTime, fillPrice)) continue;
+                    unresolved.remove(lot.symbol());
+                    double pnl = (fillPrice - lot.price()) * lot.quantity();
+                    exitEvaluator.applyPostExitCooldown(lot.symbol(), fillPrice, pnl, profilePrefix, "reconciliation");
                 }
             }
             var internalSymbols = portfolio.getActiveStoredSymbols();

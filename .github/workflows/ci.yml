@@ -131,9 +131,14 @@ jobs:
           docker load -i "$RUNNER_TEMP/release-image.tar.gz"
           IMAGE="registry.fly.io/trading-bot-igor-waw:$GITHUB_SHA"
           docker tag "trading-backend:$GITHUB_SHA" "$IMAGE"
-          export FLY_API_TOKEN="${FLY_API_TOKEN:-${FLY_ACCESS_TOKEN:-${FLY_DEPLOY_TOKEN:-${FLY_TOKEN:-}}}}"
-          test -n "$FLY_API_TOKEN"
-          flyctl auth docker
+          python3 - <<'PY'
+          import os, subprocess, sys
+          sys.path.insert(0, "ops/github-runner-probe")
+          import release
+          token, _ = release.credentials()
+          subprocess.run(["flyctl", "auth", "docker"], check=True,
+                         env=dict(os.environ, FLY_API_TOKEN=token, FLY_ACCESS_TOKEN=token))
+          PY
           docker push "$IMAGE"
           PUSHED_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)
           [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]

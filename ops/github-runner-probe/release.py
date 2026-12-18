@@ -143,10 +143,12 @@ def require_prepare_state(result, *, handoff=False):
             # A paused startup may reconcile the journal. Only verified terminal
             # rows may remain before we hand control back to the operator.
             require_no_exit_obligations(result)
-            if result["db_open_trades_clear"] is not True and result.get("db_only_reviewed_legacy") is not True:
+            if result["db_open_trades_clear"] is not True and result.get("db_only_retired_open_rows") is not True:
                 if result.get("db_alpaca_lot_pending") is True:
                     fail("SQLite recovery awaits Alpaca lot reconciliation")
-                fail("SQLite recovery still has open lots")
+                if result.get("db_only_retired_open_rows") is None and "db_recovery_readable" in result and result.get("db_recovery_readable") is None:
+                    fail("SQLite recovery scope query unavailable")
+                fail("SQLite recovery still has open lots with unresolved broker, status or linkage")
             if result.get("db_recovery_readable") is None:
                 fail("SQLite recovery linkage query unavailable")
             if result.get("db_recovery_readable") is not True:

@@ -374,6 +374,7 @@ def verify():
     source = owned_probe_source(Path(__file__).with_name("production_readonly.py").read_text(),
                                 state.get("deployment_id"))
     consecutive = 0
+    required_cycles = 1 if intraday_hotfix(recovery=True) else 3
     last_gate='No stable production sample'
     verifying_since=time.monotonic()
     for attempt in range(12):
@@ -401,11 +402,13 @@ def verify():
             else:
                 consecutive += 1
                 verifying_since = time.monotonic()
-            if consecutive >= 3:
+            if consecutive >= required_cycles:
                 finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
                 if finished.get('maintenance_released') is not True:
                     fail('Maintenance completion was not confirmed')
-                print(json.dumps({"release_verified": True, "stable_health_samples": 3,
+                print(json.dumps({"release_verified": True, "stable_health_samples": consecutive,
+                                  "maintenance_released": True,
+                                  "operator_pause_preserved": finished.get("operator_pause_preserved"),
                                   "image_digest_verified": True, "persistent_volume_verified": True}))
                 return
         except ReleaseGateError as error:
@@ -418,7 +421,7 @@ def verify():
             verifying_since = time.monotonic()
         if attempt < 11:
             time.sleep(15)
-    fail("Post-deployment verification did not obtain three consecutive healthy samples: "+last_gate)
+    fail("Post-deployment verification missing healthy cycles: "+last_gate)
 
 
 if __name__ == "__main__":

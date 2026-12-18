@@ -2334,7 +2334,10 @@ public class TradeDatabase implements AutoCloseable {
                 AND t.observed_take_profit_id IS NULL AND t.observed_take_profit_qty IS 0.0
                 AND COALESCE(t.observed_take_profit_avg_price,0)=0
                 AND (SELECT COUNT(*) FROM trades l WHERE l.broker=t.broker COLLATE NOCASE
-                        AND l.symbol=t.symbol COLLATE NOCASE AND l.status='OPEN')=1)
+                        AND l.symbol=t.symbol COLLATE NOCASE AND l.status='OPEN')=1
+                AND NOT EXISTS (SELECT 1 FROM broker_exit_intents variant
+                    WHERE variant.broker=t.broker COLLATE NOCASE AND variant.symbol=t.symbol COLLATE NOCASE
+                        AND (variant.broker<>t.broker COLLATE BINARY OR variant.symbol<>t.symbol COLLATE BINARY)))
         """;
 
     private static void bindUrgentRetryOwner(java.sql.PreparedStatement stmt, int index,
@@ -2386,12 +2389,22 @@ public class TradeDatabase implements AutoCloseable {
     /** Only book the exact owned lot and exact already-consumed SELL; no symbol-wide close. */
     public boolean closeOwnedUrgentExit(String broker, String symbol, String clientId,
             UrgentRetryOwner owner, Instant filledAt, double fillPrice) {
+        return closeOwnedExit(broker, symbol, clientId, owner, filledAt, fillPrice, "urgent_exit");
+    }
+
+    public boolean closeOwnedEodExit(String broker, String symbol, String clientId,
+            UrgentRetryOwner owner, Instant filledAt, double fillPrice) {
+        return closeOwnedExit(broker, symbol, clientId, owner, filledAt, fillPrice, "eod_cleanup");
+    }
+
+    private boolean closeOwnedExit(String broker, String symbol, String clientId,
+            UrgentRetryOwner owner, Instant filledAt, double fillPrice, String exitReason) {
         if (owner == null || filledAt == null || filledAt.isBefore(owner.entryTime())
                 || !Double.isFinite(fillPrice) || fillPrice <= 0) return false;
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
-                    status='CLOSED', exit_reason='urgent_exit'
+                    status='CLOSED', exit_reason=?
                 WHERE id=? AND EXISTS (SELECT 1 FROM broker_exit_intents x
                   WHERE x.trade_id=trades.id AND x.broker=trades.broker AND x.symbol=trades.symbol
                     AND x.client_order_id=? AND x.quantity=trades.quantity AND x.state='CONSUMED')
@@ -2402,13 +2415,14 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(1, filledAt.toString());
             stmt.setDouble(2, fillPrice);
             stmt.setDouble(3, fillPrice);
-            stmt.setLong(4, owner.lotId());
-            stmt.setString(5, clientId);
-            stmt.setString(6, filledAt.toString());
-            bindUrgentRetryOwner(stmt, 7, broker, symbol, owner);
+            stmt.setString(4, exitReason);
+            stmt.setLong(5, owner.lotId());
+            stmt.setString(6, clientId);
+            stmt.setString(7, filledAt.toString());
+            bindUrgentRetryOwner(stmt, 8, broker, symbol, owner);
             return stmt.executeUpdate() == 1;
         } catch (SQLException unavailable) {
-            throw new IllegalStateException("Cannot book owned urgent SELL", unavailable);
+            throw new IllegalStateException("Cannot book owned SELL", unavailable);
         } finally {
             lock.unlockWrite(stamp);
         }

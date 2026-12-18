@@ -142,6 +142,18 @@ public class ResilientBrokerClient {
 
     public record OwnedUrgentSellFill(String clientOrderId, double price, java.time.Instant filledAt) {}
 
+    /** Exact full-lot EOD accounting; retain the normal circuit-breaker and deadline. */
+    public OwnedUrgentSellFill placeOwnedEodSellBefore(String symbol, double qty, java.time.Instant deadline,
+            com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
+        java.util.Objects.requireNonNull(deadline);
+        java.util.Objects.requireNonNull(owner);
+        if (!hasDurableSellSafety() || owner.quantity() != qty) {
+            throw new IllegalStateException("EOD lot ownership unavailable or quantity changed");
+        }
+        return java.util.Objects.requireNonNull(
+                submitSafelyTrackedSell(symbol, qty, "market", "day", null, false, deadline, owner));
+    }
+
     /** Retry only the original immutable lot captured by the fresh in-process trigger. */
     public OwnedUrgentSellFill placeOwnedUrgentSellBefore(String symbol, double qty, java.time.Instant deadline,
             com.trading.persistence.TradeDatabase.UrgentRetryOwner owner) {
@@ -252,7 +264,7 @@ public class ResilientBrokerClient {
             }
             double brokerQty = matchingPositions.getFirst().quantity();
             if (!Double.isFinite(qty) || qty <= 0 || !Double.isFinite(brokerQty)
-                    || Math.abs(brokerQty - qty) > 0.0000001) {
+                    || (owner == null ? Math.abs(brokerQty - qty) > 0.0000001 : brokerQty != qty)) {
                 // P0 containment: auto partial exits need a dedicated durable
                 // quantity-aware lifecycle. Until then, do not split a position
                 // across multiple overlapping SELL intents.

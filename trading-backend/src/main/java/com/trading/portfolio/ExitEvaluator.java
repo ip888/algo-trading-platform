@@ -1925,19 +1925,48 @@ final class ExitEvaluator {
                 logger.warn("{} 📊 EOD EXIT: {} - Qty: {}, Entry: ${}, Current: ${}, P&L: ${} ({}%)",
                     profilePrefix, symbol, qty, entryPrice, currentPrice, pnl, String.format("%.2f", pnlPercent));
 
-                try {
-                    requireUrgentExitReady(profilePrefix, symbol, qty, close);
-                    requireBeforeClose(close);
-
-                    logger.warn("{} 🔴 EOD SELL: {} - {} shares @ market", profilePrefix, symbol, qty);
-                    if (close != null && client.hasDurableSellSafety()) client.placeEodSellBefore(symbol, qty, close);
-                    else client.placeOrder(symbol, qty, "sell", "market", "day", null);
-                    currentPrice = filledExitPrice(symbol, currentPrice);
+                boolean durable = client.hasDurableSellSafety();
+                try (var scope = durable
+                        ? java.util.Objects.requireNonNull(client.beginMutationScope(), "Missing EOD mutation scope") : null) {
+                    if (durable) {
+                        if (close == null) throw new IllegalStateException("Verified regular-session deadline unavailable");
+                        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+                            requireBeforeClose(close);
+                            // A broker full-position SELL is not permission to
+                            // close an arbitrary current or replacement local lot.
+                            var owner = database.captureUrgentRetryOwner(brokerName, symbol, qty);
+                            if (owner == null) {
+                                database.rememberUrgentExit(brokerName, symbol, System.currentTimeMillis(),
+                                        "EOD full lot ownership unavailable");
+                                throw new IllegalStateException("EOD full lot ownership unavailable");
+                            }
+                            if (!prepareLiveExitLocked(profilePrefix, symbol, null, qty, close, owner)) {
+                                // A protective amendment is an attempt, not an exit fill.
+                                // The urgent journal remains until broker reconciliation.
+                                continue;
+                            }
+                            requireBeforeClose(close);
+                            logger.warn("{} 🔴 EOD SELL: {} - {} shares @ market", profilePrefix, symbol, qty);
+                            var fill = client.placeOwnedEodSellBefore(symbol, qty, close, owner);
+                            // Book exactly one consumed fill against the original
+                            // lot while mutation admission remains held.
+                            if (!database.closeOwnedEodExit(brokerName, symbol, fill.clientOrderId(), owner,
+                                    fill.filledAt(), fill.price())) {
+                                throw new IllegalStateException("EOD fill awaits exact lot reconciliation");
+                            }
+                            currentPrice = fill.price();
+                        }
+                    } else {
+                        requireUrgentExitReady(profilePrefix, symbol, qty, close);
+                        requireBeforeClose(close);
+                        logger.warn("{} 🔴 EOD SELL: {} - {} shares @ market", profilePrefix, symbol, qty);
+                        client.placeOrder(symbol, qty, "sell", "market", "day", null);
+                        currentPrice = filledExitPrice(symbol, currentPrice);
+                        database.closeTrade(symbol, Instant.now(), currentPrice, (currentPrice-entryPrice)*qty,
+                                brokerName, "eod_cleanup");
+                    }
                     pnl = (currentPrice-entryPrice)*qty;
-                    // Use the same verified execution price for accounting and reporting.
-                    // Persist first: a second network lookup or a failed SQLite write must
-                    // not clear local state or publish a successful close before reconciliation.
-                    database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "eod_cleanup");
+                    pnlPercent = ((currentPrice-entryPrice)/entryPrice)*100;
                     TradingWebSocketHandler.broadcastOrderUpdate(
                         profile.name(), symbol, qty, "sell", "market", "filled", currentPrice);
                     portfolio.setPosition(symbol, Optional.empty());

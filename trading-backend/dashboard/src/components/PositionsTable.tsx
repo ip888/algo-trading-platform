@@ -119,9 +119,9 @@ export const PositionsTable = () => {
                       fontWeight: 700,
                       padding: '1px 5px',
                       borderRadius: '3px',
-                      background: mobileBroker === 'tradier' ? '#22c55e22' : '#3b82f622',
-                      color: mobileBroker === 'tradier' ? '#22c55e' : '#3b82f6',
-                      border: `1px solid ${mobileBroker === 'tradier' ? '#22c55e44' : '#3b82f644'}`
+                      background: '#3b82f622',
+                      color: '#3b82f6',
+                      border: '1px solid #3b82f644'
                     }}>
                       {mobileBroker.toUpperCase()}
                     </span>
@@ -204,12 +204,11 @@ export const PositionsTable = () => {
                       fontWeight: 700,
                       padding: '2px 6px',
                       borderRadius: '4px',
-                      background: broker === 'tradier' ? '#22c55e22' : '#3b82f622',
-                      color: broker === 'tradier' ? '#22c55e' : '#3b82f6',
-                      border: `1px solid ${broker === 'tradier' ? '#22c55e44' : '#3b82f644'}`
+                      background: '#3b82f622',
+                      color: '#3b82f6',
+                      border: '1px solid #3b82f644'
                     }}>
                       {broker.toUpperCase()}
-                      {broker === 'tradier' && <span style={{ fontSize: '8px', marginLeft: '3px', color: '#f59e0b' }}>SBX</span>}
                     </span>
                   </td>
                   <td>{quantity.toFixed(4)}</td>

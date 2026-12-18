@@ -18,7 +18,6 @@ interface BrokerStatusResponse {
 
 const BROKER_COLORS: Record<string, string> = {
   alpaca: '#3b82f6',
-  tradier: '#22c55e',
 };
 
 const fmt = (n: number) =>

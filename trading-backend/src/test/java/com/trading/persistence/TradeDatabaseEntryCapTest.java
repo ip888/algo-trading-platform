@@ -147,8 +147,8 @@ class TradeDatabaseEntryCapTest {
         db.closeTrade("IWM", Instant.now(), 275.0, 6.0, "alpaca");
         db.recordTrade("SPY", "MACD", "ALPACA", "alpaca", Instant.now(), 700.0, 1.0, 693.0, 721.0);
         db.closeTrade("SPY", Instant.now(), 708.0, 8.0, "alpaca");
-        db.recordTrade("SLV", "RSI", "TRADIER", "tradier", Instant.now(), 71.0, 100.0, 70.0, 73.0);
-        db.closeTrade("SLV", Instant.now(), 70.0, -100.0, "tradier");
+        db.recordTrade("SLV", "RSI", "ALPACA", "alpaca", Instant.now(), 71.0, 100.0, 70.0, 73.0);
+        db.closeTrade("SLV", Instant.now(), 70.0, -100.0, "alpaca");
 
         var closed = db.getRecentClosedTrades(10);
         long wins   = closed.stream().filter(t -> t.get("pnl") instanceof Number n && n.doubleValue() > 0).count();

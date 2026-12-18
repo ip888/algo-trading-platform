@@ -16,16 +16,29 @@ def api(path,method='GET'):
     request=urllib.request.Request('http://127.0.0.1:8080'+path,method=method,headers=headers,data=data)
     with urllib.request.urlopen(request,timeout=5) as response:return json.load(response)
 
+def heartbeat_after_cycle(text):
+    def body(signature):
+        parts = text.split(signature, 1)
+        return re.split(r'\n  (?:public|private|protected) ', parts[1], maxsplit=1)[0] if len(parts)==2 else ''
+    method = body('public void run();')
+    before, beat, _ = method.partition('TradingBot.beat:')
+    if not beat:
+        return False
+    if 'runTradingCycle:' in before:
+        return True
+    if 'runObservedCycleWithMutationScope:' not in before:
+        return False
+    scope = body('void runObservedCycleWithMutationScope(')
+    return (0 <= scope.find('beginMutationScope:') < scope.find('ObservedCycle.run:')
+            < scope.find('recordCycle:'))
+
 if MODE=='prepare':
     # Verify the actual deployed bytecode, rather than assuming its heartbeat
     # contract matches source in GitHub. This also covers the first legacy release.
     code=subprocess.run(['/opt/java/bin/javap','-classpath','/app/app.jar','-c','-p',
         'com.trading.portfolio.ProfileManager'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
     text=code.stdout.decode(errors='replace')
-    method=text.split('public void run();',1)[-1]
-    method=re.split(r'\n  (?:public|private|protected) ',method,maxsplit=1)[0]
-    if code.returncode or 'runTradingCycle:' not in method or 'TradingBot.beat:' not in method \
-       or method.index('runTradingCycle:')>method.index('TradingBot.beat:'):
+    if code.returncode or not heartbeat_after_cycle(text):
         raise ValueError('Deployed heartbeat-after-cycle contract not verified')
     previous=api('/api/trading/paused')
     if type(previous.get('paused')) is not bool:raise ValueError('Pause state unknown')
@@ -75,8 +88,10 @@ elif MODE=='complete':
     marker.unlink()
     if not state['was_paused']:api('/api/trading/resume','POST')
     actual=api('/api/trading/paused')
-    if actual.get('paused') is not state['was_paused']:raise ValueError('Expected pause state not restored')
+    if actual.get('paused') is not state['was_paused'] or actual.get('maintenance') is not False:
+        raise ValueError('Expected pause state not restored')
     result={'completed':True,'maintenance_released':True,'operator_pause_preserved':state['was_paused']}
 else:
     raise ValueError('Unknown maintenance operation')
 print(json.dumps(result))
+

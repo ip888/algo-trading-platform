@@ -11,8 +11,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * other names while throttling repeated entries on a name that just punished
  * the strategy (the TLT-loses-4x pattern).
  *
- * Single instance is shared across brokers/profiles to ensure both Alpaca and
- * Tradier respect the cooldown for a given symbol.
+ * One shared cooldown per symbol across live profiles.
  */
 public final class PostLossCooldownTracker {
 

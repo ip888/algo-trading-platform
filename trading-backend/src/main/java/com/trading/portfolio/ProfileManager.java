@@ -1499,7 +1499,7 @@ public class ProfileManager implements Runnable {
             if (qty == 0) {
                 // DB gate: block entry if an open trade already exists in the DB for this symbol.
                 // This prevents duplicate entries after a restart when the in-memory portfolio
-                // is empty but broker positions aren't yet filled (e.g., Tradier sandbox pending orders).
+                // is empty but broker positions aren't yet filled.
                 if (database.hasOpenTrade(symbol, brokerName)) {
                     observed("DB_OPEN");
                     logger.info("{} {} skipping BUY — open DB record exists (pending/filled position)",
@@ -2499,9 +2499,6 @@ public class ProfileManager implements Runnable {
             }
 
             // Restore in-memory portfolio from open DB records.
-            // Critical for brokers where getPositions() returns only FILLED positions:
-            // Tradier sandbox never fills limit orders, so getPositions() is empty even
-            // though we hold pending orders. Without this, the bot sees qty=0 and re-buys.
             var openDbTrades = database.getOpenTradeRecords(brokerName);
             int restored = 0;
             for (var trade : openDbTrades) {

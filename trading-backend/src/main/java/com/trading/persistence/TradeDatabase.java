@@ -97,6 +97,13 @@ public class TradeDatabase implements AutoCloseable {
             try {
                 riskLockUrl = reservationUrl(connection, dbPath);
                 createTables();
+                // Retain historical rows on disk. Unscoped reads must not mix the retired
+                // account into live metrics, cooldowns, day-trade counts or exports.
+                // Preserve NULL and unfamiliar identities for investigation.
+                try (var statement = connection.createStatement()) {
+                    statement.execute("CREATE TEMP VIEW active_trades AS SELECT * FROM main.trades "
+                            + "WHERE lower(trim(broker)) IS NOT 'tradier'");
+                }
             } catch (SQLException | RuntimeException failure) {
                 try {
                     connection.close();
@@ -586,7 +593,7 @@ public class TradeDatabase implements AutoCloseable {
      * Get entry price for the most recent open trade of a symbol.
      */
     private double getOpenTradeEntryPrice(String symbol) {
-        String sql = "SELECT entry_price FROM trades WHERE symbol = ? AND status = 'OPEN' ORDER BY entry_time DESC LIMIT 1";
+        String sql = "SELECT entry_price FROM active_trades WHERE symbol = ? AND status = 'OPEN' ORDER BY entry_time DESC LIMIT 1";
         long stamp = lock.tryOptimisticRead();
         
         try (var stmt = connection.prepareStatement(sql)) {
@@ -895,7 +902,7 @@ public class TradeDatabase implements AutoCloseable {
     public java.util.List<java.util.Map<String, Object>> getRecentClosedTrades(int limit) {
         String sql = "SELECT symbol, strategy, profile, broker, entry_time, entry_price, quantity, " +
                      "exit_time, exit_price, pnl, stop_loss, take_profit, status " +
-                     "FROM trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?";
+                     "FROM active_trades WHERE status = 'CLOSED' ORDER BY exit_time DESC LIMIT ?";
         var trades = new java.util.ArrayList<java.util.Map<String, Object>>();
         long stamp = lock.readLock();
         try (var stmt = connection.prepareStatement(sql)) {
@@ -1001,7 +1008,7 @@ public class TradeDatabase implements AutoCloseable {
      * This is the key advantage of StampedLock - reads don't block each other or writers.
      */
     public double getTodayPnL() {
-        String sql = "SELECT COALESCE(SUM(pnl), 0) as total FROM trades " +
+        String sql = "SELECT COALESCE(SUM(pnl), 0) as total FROM active_trades " +
                      "WHERE status = 'CLOSED' AND DATE(exit_time) = DATE('now')";
         long stamp = lock.tryOptimisticRead();
         double result = queryDouble(sql, "total");
@@ -1013,7 +1020,7 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public double getTotalPnL() {
-        String sql = "SELECT COALESCE(SUM(pnl), 0) as total FROM trades WHERE status = 'CLOSED'";
+        String sql = "SELECT COALESCE(SUM(pnl), 0) as total FROM active_trades WHERE status = 'CLOSED'";
         
         // Try optimistic read first (no lock)
         long stamp = lock.tryOptimisticRead();
@@ -1037,7 +1044,7 @@ public class TradeDatabase implements AutoCloseable {
      * Get total trades count with optimistic read.
      */
     public int getTotalTrades() {
-        String sql = "SELECT COUNT(*) as count FROM trades WHERE status = 'CLOSED'";
+        String sql = "SELECT COUNT(*) as count FROM active_trades WHERE status = 'CLOSED'";
         
         long stamp = lock.tryOptimisticRead();
         int result = queryInt(sql, "count");
@@ -1071,7 +1078,7 @@ public class TradeDatabase implements AutoCloseable {
         double pnl = getTotalPnL();
         
         // Calculate win rate
-        String winSql = "SELECT COUNT(*) as count FROM trades WHERE status = 'CLOSED' AND pnl > 0";
+        String winSql = "SELECT COUNT(*) as count FROM active_trades WHERE status = 'CLOSED' AND pnl > 0";
         long stamp = lock.tryOptimisticRead();
         int wins = queryInt(winSql, "count");
         
@@ -1103,10 +1110,10 @@ public class TradeDatabase implements AutoCloseable {
      * Get statistics for a specific symbol.
      */
     public SymbolStatistics getSymbolStatistics(String symbol) {
-        String totalSql = "SELECT COUNT(*) as count FROM trades WHERE symbol = ? AND status = 'CLOSED'";
-        String winSql = "SELECT COUNT(*) as count FROM trades WHERE symbol = ? AND status = 'CLOSED' AND pnl > 0";
-        String avgWinSql = "SELECT AVG(pnl) as avg FROM trades WHERE symbol = ? AND status = 'CLOSED' AND pnl > 0";
-        String avgLossSql = "SELECT AVG(ABS(pnl)) as avg FROM trades WHERE symbol = ? AND status = 'CLOSED' AND pnl < 0";
+        String totalSql = "SELECT COUNT(*) as count FROM active_trades WHERE symbol = ? AND status = 'CLOSED'";
+        String winSql = "SELECT COUNT(*) as count FROM active_trades WHERE symbol = ? AND status = 'CLOSED' AND pnl > 0";
+        String avgWinSql = "SELECT AVG(pnl) as avg FROM active_trades WHERE symbol = ? AND status = 'CLOSED' AND pnl > 0";
+        String avgLossSql = "SELECT AVG(ABS(pnl)) as avg FROM active_trades WHERE symbol = ? AND status = 'CLOSED' AND pnl < 0";
         
         long stamp = lock.readLock();
         try {
@@ -1176,10 +1183,10 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     public SymbolStatistics getSymbolStatistics(String symbol, String regime, int minSamples) {
-        String totalSql = "SELECT COUNT(*) as count FROM trades WHERE symbol=? AND regime=? AND status='CLOSED'";
-        String winSql   = "SELECT COUNT(*) as count FROM trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl>0";
-        String avgWinSql  = "SELECT AVG(pnl) FROM trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl>0";
-        String avgLossSql = "SELECT AVG(ABS(pnl)) FROM trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl<0";
+        String totalSql = "SELECT COUNT(*) as count FROM active_trades WHERE symbol=? AND regime=? AND status='CLOSED'";
+        String winSql   = "SELECT COUNT(*) as count FROM active_trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl>0";
+        String avgWinSql  = "SELECT AVG(pnl) FROM active_trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl>0";
+        String avgLossSql = "SELECT AVG(ABS(pnl)) FROM active_trades WHERE symbol=? AND regime=? AND status='CLOSED' AND pnl<0";
 
         long stamp = lock.readLock();
         try {
@@ -1224,7 +1231,7 @@ public class TradeDatabase implements AutoCloseable {
      */
     public SymbolStatistics getRollingSymbolStatistics(String symbol, String regime, int maxTrades) {
         String sql = """
-            SELECT pnl FROM trades
+            SELECT pnl FROM active_trades
             WHERE symbol = ? AND regime = ? AND status = 'CLOSED'
             ORDER BY exit_time DESC
             LIMIT ?
@@ -1304,7 +1311,7 @@ public class TradeDatabase implements AutoCloseable {
      */
     public boolean hasBuyToday(String symbol, java.time.LocalDate date) {
         String sql = """
-            SELECT COUNT(*) as count FROM trades 
+            SELECT COUNT(*) as count FROM active_trades 
             WHERE symbol = ? 
             AND DATE(entry_time) = ? 
             AND status IN ('OPEN', 'CLOSED')
@@ -1333,7 +1340,7 @@ public class TradeDatabase implements AutoCloseable {
         int calendarDays = (int)(businessDays * 1.5);
         
         String sql = """
-            SELECT COUNT(*) as count FROM trades 
+            SELECT COUNT(*) as count FROM active_trades 
             WHERE status = 'CLOSED'
             AND DATE(entry_time) = DATE(exit_time)
             AND entry_time >= datetime('now', '-' || ? || ' days')
@@ -1391,7 +1398,7 @@ public class TradeDatabase implements AutoCloseable {
         try {
             String sql = "SELECT symbol, strategy, profile, broker, entry_time, entry_price, quantity, " +
                         "exit_time, exit_price, pnl, stop_loss, take_profit, status, exit_reason, entry_reason " +
-                        "FROM trades ORDER BY entry_time DESC LIMIT ?";
+                        "FROM active_trades ORDER BY entry_time DESC LIMIT ?";
 
             try (PreparedStatement stmt = connection.prepareStatement(sql)) {
                 stmt.setInt(1, limit);
@@ -1500,8 +1507,8 @@ public class TradeDatabase implements AutoCloseable {
     public java.util.List<java.util.Map<String, Object>> exportTrades(String status) {
         var trades = new java.util.ArrayList<java.util.Map<String, Object>>();
         String sql = status != null
-            ? "SELECT * FROM trades WHERE status = ? ORDER BY entry_time DESC"
-            : "SELECT * FROM trades ORDER BY entry_time DESC";
+            ? "SELECT * FROM active_trades WHERE status = ? ORDER BY entry_time DESC"
+            : "SELECT * FROM active_trades ORDER BY entry_time DESC";
 
         long stamp = lock.readLock();
         try (var stmt = status != null
@@ -3108,7 +3115,7 @@ public class TradeDatabase implements AutoCloseable {
         String sql = "SELECT COUNT(*) as total, " +
                      "SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins, " +
                      "SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) as losses " +
-                     "FROM trades WHERE status = 'CLOSED' AND DATE(exit_time) = DATE('now')";
+                     "FROM active_trades WHERE status = 'CLOSED' AND DATE(exit_time) = DATE('now')";
         long stamp = lock.readLock();
         try (var ps = connection.prepareStatement(sql);
              var rs = ps.executeQuery()) {
@@ -3281,7 +3288,7 @@ public class TradeDatabase implements AutoCloseable {
      * Returns null when there are no trades in the window.
      */
     public SymbolWindowStats getRecentSymbolStats(String symbol, String regime, int sinceDays, int limit) {
-        String sql = "SELECT pnl, entry_price, quantity FROM trades WHERE symbol = ? AND status = 'CLOSED' " +
+        String sql = "SELECT pnl, entry_price, quantity FROM active_trades WHERE symbol = ? AND status = 'CLOSED' " +
                      "AND COALESCE(strategy, '') != 'recovered' AND exit_time >= ? " +
                      (regime != null ? "AND regime = ? " : "") + "ORDER BY exit_time DESC LIMIT ?";
         long stamp = lock.readLock();

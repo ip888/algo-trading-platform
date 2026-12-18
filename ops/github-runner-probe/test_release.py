@@ -12,6 +12,22 @@ import release
 
 
 class ReleaseGatesTest(unittest.TestCase):
+    def test_health_gate_reports_only_fixed_labels_and_rejects_unknown(self):
+        labels = dict(db_readonly_opened="sqlite_read", db_integrity_ok="sqlite_integrity",
+                      db_trade_table_present="sqlite_schema", bot_health_endpoint_ok="application_health",
+                      alpaca_live_read_access="live_read", positions_response_valid="positions_response",
+                      orders_response_complete="orders_response", account_flat="flat_precondition")
+        good = dict.fromkeys(labels, True)
+        release.require_health(good, flat=True)
+        for key, label in labels.items():
+            for bad in (False, None, 1, "sensitive", [], {}):
+                with self.subTest(key=key, bad=bad), self.assertRaises(release.ReleaseGateError) as caught:
+                    release.require_health({**good, key: bad}, flat=True)
+                self.assertEqual(str(caught.exception), "Release health gate failed: " + label)
+            with self.assertRaises(release.ReleaseGateError):
+                release.require_health({k:v for k,v in good.items() if k != key}, flat=True)
+        release.require_health({**good, "account_flat": False}, flat=False)
+
     def test_oci_index_resolves_only_the_tested_linux_amd64_image(self):
         index='registry.fly.io/'+probe.APP+'@sha256:'+'a'*64
         actual='sha256:'+'b'*64

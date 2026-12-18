@@ -14,6 +14,17 @@ class SessionDiagnosticsTest {
     final Instant open = Instant.parse("2026-12-15T14:30:00Z");
     final Instant close = open.plusSeconds(23400);
 
+    @Test void distinguishesLocalHistoryFromChangedJournalWithoutExposingUnknownReasons() {
+        try (var db = new TradeDatabase(dir.resolve("urgent.db").toString())) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,0,0,0,0,0,
+                new ScanDetail(open,0,0,0,"URGENT_EXIT",
+                    "URGENT_LOCAL_HISTORY_UNRESOLVED,URGENT_JOURNAL_CHANGED,URGENT_PRIVATE_DETAILS"));
+            var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(5));
+            assertEquals(Map.of("URGENT_LOCAL_HISTORY_UNRESOLVED",1,"URGENT_JOURNAL_CHANGED",1,
+                "UNCLASSIFIED",1), data.get("rejections"));
+        }
+    }
+
     @Test void restartRetainsCoverageAndExcludesUnrelatedRows() {
         String file = dir.resolve("bot.db").toString();
         var db = new TradeDatabase(file);

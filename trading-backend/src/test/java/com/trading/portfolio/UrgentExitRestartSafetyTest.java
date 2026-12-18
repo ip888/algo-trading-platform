@@ -104,6 +104,7 @@ class UrgentExitRestartSafetyTest extends ProfileManagerTestBase {
                     null, null, null, null, null, null, null, 1000, null, null, null, null);
             assertTrue(evaluator.urgentIncidentBlocksEntries("[MAIN]"));
             assertEquals(1, db.unresolvedUrgentExits("alpaca").size());
+            assertEquals("URGENT_LOCAL_HISTORY_UNRESOLVED", evaluator.urgentIncidentReason());
             assertTrue(db.hasOpenTrade("SPY", "alpaca"), "The gate must not close or archive the lot");
             assertFalse(db.claimBrokerEntryIntent("alpaca", "QQQ", "new-buy", 1, 99, 101));
         }

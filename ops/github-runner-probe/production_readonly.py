@@ -22,9 +22,15 @@ def broker_clock_fresh(clock, now):
 
 expected_maintenance_id = None
 result = {}
+connection = None
 try:
     connection = sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5)
     connection.execute("PRAGMA query_only=ON")
+    # SQLite/Python does not implicitly keep a transaction across SELECTs.
+    # Evaluate integrity, journals, lots and exit obligations on one read-only
+    # snapshot. Otherwise concurrent reconciliation can combine incompatible
+    # pre/post-write states into a falsely clear release gate.
+    connection.execute("BEGIN")
     result["db_readonly_opened"] = True
     result["db_integrity_ok"] = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
     result["db_trade_table_present"] = connection.execute(
@@ -59,9 +65,11 @@ try:
         ).fetchone()[0] == 1
     except sqlite3.Error:
         result["db_exit_obligations_clear"] = None
-    connection.close()
 except Exception:
     result["db_readonly_opened"] = False
+finally:
+    if connection is not None:
+        connection.close()
 
 try:
     with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:

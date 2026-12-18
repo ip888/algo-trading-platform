@@ -1,5 +1,6 @@
 package com.trading.autonomous;
 
+import com.trading.api.ResilientBrokerClient;
 import com.trading.config.Config;
 import com.trading.persistence.TradeDatabase;
 import com.trading.websocket.TradingWebSocketHandler;
@@ -15,6 +16,7 @@ import java.nio.file.*;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 /**
  * Autonomous configuration-based self-healing system.
@@ -37,18 +39,29 @@ public class ConfigSelfHealer {
     private int totalHeals = 0;
 
     // Sandbox testing
-    private final ExecutorService sandboxExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService sandboxExecutor;
+    private final Supplier<String> ntfyTopic;
 
     public ConfigSelfHealer(Config config, ErrorDetector errorDetector, TradeDatabase database) {
+        this(config, errorDetector, database, Paths.get("config.properties"),
+            Paths.get("config.properties.backup.selfheal"),
+            new SandboxTester(Paths.get("target/alpaca-trading-bot-1.0.0.jar")),
+            Executors.newSingleThreadExecutor(), () -> System.getenv("NTFY_TOPIC"));
+    }
+
+    // Package-private dependency seam for isolated tests: no production files,
+    // sandbox process, or notification requests are needed to test admission.
+    ConfigSelfHealer(Config config, ErrorDetector errorDetector, TradeDatabase database,
+                     Path configPath, Path backupPath, SandboxTester sandboxTester,
+                     ExecutorService sandboxExecutor, Supplier<String> ntfyTopic) {
         this.config = config;
         this.errorDetector = errorDetector;
         this.database = database;
-        this.configPath = Paths.get("config.properties");
-        this.backupPath = Paths.get("config.properties.backup.selfheal");
-
-        // Initialize full sandbox tester
-        Path botJar = Paths.get("target/alpaca-trading-bot-1.0.0.jar");
-        this.sandboxTester = new SandboxTester(botJar);
+        this.configPath = configPath;
+        this.backupPath = backupPath;
+        this.sandboxTester = sandboxTester;
+        this.sandboxExecutor = sandboxExecutor;
+        this.ntfyTopic = ntfyTopic;
 
         logger.info("🔧 ConfigSelfHealer initialized (Max heals: {}/hour, {}/total)",
             MAX_HEALS_PER_HOUR, MAX_TOTAL_HEALS);
@@ -73,81 +86,94 @@ public class ConfigSelfHealer {
                 new HealResult(false, "No known fix pattern", null));
         }
         
-        logger.info("🔧 SELF-HEAL: Attempting to fix {} ({})", 
+        return CompletableFuture.supplyAsync(() -> {
+            // Admission belongs to the worker thread, not the submitting
+            // profile thread. A queued task may start after admission closes.
+            var admitted = ResilientBrokerClient.tryBeginBackgroundMutationScope();
+            if (admitted.isEmpty()) {
+                logger.info("Self-healing deferred: mutation admission closed");
+                return new HealResult(false, ResilientBrokerClient.BACKGROUND_MUTATION_DEFERRED, null);
+            }
+            try (var scope = admitted.orElseThrow()) {
+                return healAdmitted(analysis);
+            }
+        }, sandboxExecutor);
+    }
+
+    private HealResult healAdmitted(ErrorDetector.ErrorAnalysis analysis) {
+        logger.info("🔧 SELF-HEAL: Attempting to fix {} ({})",
             analysis.pattern().name(), analysis.pattern().suggestedFix());
-        
-        // Broadcast to UI
+
+        // Report an applying attempt only after the worker owns admission.
         TradingWebSocketHandler.broadcastActivity(
-            String.format("🔧 AUTO-HEAL: Detected %s (%d occurrences) - Applying fix...", 
+            String.format("🔧 AUTO-HEAL: Detected %s (%d occurrences) - Applying fix...",
                 analysis.pattern().name(), analysis.occurrenceCount()),
             "WARN"
         );
-        
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                // Step 1: Backup current config
-                backupConfig();
-                
-                // Step 2: Apply configuration adjustments
-                Map<String, String> adjustments = analysis.pattern().configAdjustments();
-                applyConfigAdjustments(adjustments);
-                
-                // Step 3: Test in sandbox
-                boolean testPassed = testInSandbox(analysis);
-                
-                if (testPassed) {
-                    // Step 4: Promote to production
-                    logger.info("✅ Sandbox test passed, promoting fix to production");
-                    recordHeal(analysis.pattern().name());
 
-                    // Reset error counts since we fixed it
-                    errorDetector.resetCounts(analysis.pattern().name());
+        try {
+            // Step 1: Backup current config
+            backupConfig();
+            
+            // Step 2: Apply configuration adjustments
+            Map<String, String> adjustments = analysis.pattern().configAdjustments();
+            applyConfigAdjustments(adjustments);
+            
+            // Step 3: Test in sandbox
+            boolean testPassed = testInSandbox(analysis);
+            
+            if (testPassed) {
+                // Step 4: Promote to production
+                logger.info("✅ Sandbox test passed, promoting fix to production");
+                recordHeal(analysis.pattern().name());
 
-                    // Broadcast success
-                    TradingWebSocketHandler.broadcastActivity(
-                        String.format("✅ AUTO-HEAL SUCCESS: Fixed %s - Config updated",
-                            analysis.pattern().name()),
-                        "SUCCESS"
-                    );
-                    recordHealAudit(analysis.pattern().name(), adjustments, true,
-                        "Fix applied and tested successfully");
+                // Reset error counts since we fixed it
+                errorDetector.resetCounts(analysis.pattern().name());
 
-                    return new HealResult(true, "Fix applied and tested successfully", adjustments);
-                } else {
-                    // Step 5: Rollback if test failed
-                    logger.error("❌ Sandbox test failed, rolling back changes");
-                    rollbackConfig();
-
-                    // Broadcast failure
-                    TradingWebSocketHandler.broadcastActivity(
-                        String.format("❌ AUTO-HEAL FAILED: %s - Sandbox test failed, rolled back",
-                            analysis.pattern().name()),
-                        "ERROR"
-                    );
-                    recordHealAudit(analysis.pattern().name(), adjustments, false,
-                        "Sandbox test failed, rolled back");
-
-                    return new HealResult(false, "Sandbox test failed, rolled back", null);
-                }
-            } catch (Exception e) {
-                logger.error("❌ Self-healing failed", e);
-                try {
-                    rollbackConfig();
-                } catch (IOException rollbackError) {
-                    logger.error("❌ Rollback failed!", rollbackError);
-                }
-                recordHealAudit(analysis.pattern().name(), analysis.pattern().configAdjustments(), false,
-                    "Healing failed: " + e.getMessage());
-
+                // Broadcast success
                 TradingWebSocketHandler.broadcastActivity(
-                    String.format("❌ AUTO-HEAL ERROR: %s - %s",
-                        analysis.pattern().name(), e.getMessage()),
+                    String.format("✅ AUTO-HEAL SUCCESS: Fixed %s - Config updated",
+                        analysis.pattern().name()),
+                    "SUCCESS"
+                );
+                recordHealAudit(analysis.pattern().name(), adjustments, true,
+                    "Fix applied and tested successfully");
+
+                return new HealResult(true, "Fix applied and tested successfully", adjustments);
+            } else {
+                // Step 5: Rollback if test failed
+                logger.error("❌ Sandbox test failed, rolling back changes");
+                rollbackConfig();
+
+                // Broadcast failure
+                TradingWebSocketHandler.broadcastActivity(
+                    String.format("❌ AUTO-HEAL FAILED: %s - Sandbox test failed, rolled back",
+                        analysis.pattern().name()),
                     "ERROR"
                 );
-                
-                return new HealResult(false, "Healing failed: " + e.getMessage(), null);
+                recordHealAudit(analysis.pattern().name(), adjustments, false,
+                    "Sandbox test failed, rolled back");
+
+                return new HealResult(false, "Sandbox test failed, rolled back", null);
             }
-        }, sandboxExecutor);
+        } catch (Exception e) {
+            logger.error("❌ Self-healing failed", e);
+            try {
+                rollbackConfig();
+            } catch (IOException rollbackError) {
+                logger.error("❌ Rollback failed!", rollbackError);
+            }
+            recordHealAudit(analysis.pattern().name(), analysis.pattern().configAdjustments(), false,
+                "Healing failed: " + e.getMessage());
+
+            TradingWebSocketHandler.broadcastActivity(
+                String.format("❌ AUTO-HEAL ERROR: %s - %s",
+                    analysis.pattern().name(), e.getMessage()),
+                "ERROR"
+            );
+            
+            return new HealResult(false, "Healing failed: " + e.getMessage(), null);
+        }
     }
     
     /**
@@ -308,7 +334,7 @@ public class ConfigSelfHealer {
             logger.warn("Failed to write self-heal audit record: {}", e.getMessage());
         }
 
-        String ntfyTopic = System.getenv("NTFY_TOPIC");
+        String ntfyTopic = this.ntfyTopic.get();
         if (ntfyTopic == null || ntfyTopic.isBlank()) {
             return;
         }

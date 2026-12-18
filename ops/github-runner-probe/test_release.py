@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import sqlite3
+import tempfile
 import unittest
 from unittest.mock import patch
 import probe
@@ -116,6 +117,7 @@ class ReleaseGatesTest(unittest.TestCase):
                     db.execute("INSERT INTO broker_entry_intents VALUES (1)")
                 if table_with_intent == "broker_exit_intents":
                     db.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                db.commit()
                 output = io.StringIO()
                 with patch.object(sqlite3, "connect", return_value=db), \
                         patch("urllib.request.urlopen", side_effect=OSError), \
@@ -159,6 +161,7 @@ class ReleaseGatesTest(unittest.TestCase):
                 db.execute("CREATE TABLE trades (id INTEGER" + ("" if case == "missing" else ", status TEXT") + ")")
                 if case not in ("empty", "missing"):
                     db.execute("INSERT INTO trades VALUES (1, ?)", (None if case == "null" else case,))
+                db.commit()
                 output = io.StringIO()
                 with patch.object(sqlite3, "connect", return_value=db), \
                         patch("urllib.request.urlopen", side_effect=OSError), \
@@ -195,6 +198,7 @@ class ReleaseGatesTest(unittest.TestCase):
                     db.execute("INSERT INTO trades VALUES (?, ?)", (1, None if case == "null" else case.upper()))
                 if case in ("closed", "open", "orphan", "null", "cancelled"):
                     db.execute("INSERT INTO protected_exit_amendments VALUES (1)")
+                db.commit()
                 output = io.StringIO()
                 with patch.object(sqlite3, "connect", return_value=db), \
                         patch("urllib.request.urlopen", side_effect=OSError), \
@@ -203,6 +207,54 @@ class ReleaseGatesTest(unittest.TestCase):
                 result = json.loads(output.getvalue())
                 self.assertIs(result["db_exit_obligations_clear"], expected)
                 self.assertIs(result["db_broker_intents_clear"], True)
+
+    def test_readonly_probe_cannot_combine_incompatible_database_snapshots(self):
+        # Before the interleaving: an OPEN lot, no intent. After: a CLOSED
+        # lot and a retained SELL intent. Neither state is clear for release.
+        # WAL lets the writer commit without changing the reader's snapshot.
+        script = Path(release.__file__).with_name("production_readonly.py")
+        with tempfile.TemporaryDirectory() as temp:
+            database = Path(temp) / "synthetic.db"
+            writer = sqlite3.connect(database)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.executescript("""
+                    CREATE TABLE trades (id INTEGER, status TEXT);
+                    CREATE TABLE broker_entry_intents (id INTEGER);
+                    CREATE TABLE broker_exit_intents (id INTEGER);
+                    CREATE TABLE urgent_exit_incidents (id INTEGER);
+                    CREATE TABLE protected_exit_amendments (lot_id INTEGER);
+                    INSERT INTO trades VALUES (1, 'OPEN');
+                """)
+                writer.commit()
+                interleaved = []
+
+                class InterleavingReader(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        cursor = super().execute(sql, *args)
+                        if "SELECT NOT EXISTS (SELECT 1 FROM broker_entry_intents)" in sql:
+                            with writer:
+                                writer.execute("UPDATE trades SET status='CLOSED'")
+                                writer.execute("INSERT INTO broker_exit_intents VALUES (1)")
+                            interleaved.append(True)
+                        return cursor
+
+                reader = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
+                                         factory=InterleavingReader)
+                output = io.StringIO()
+                with patch.object(sqlite3, "connect", return_value=reader), \
+                        patch("urllib.request.urlopen", side_effect=OSError), \
+                        patch.object(Path, "read_bytes", side_effect=OSError), contextlib.redirect_stdout(output):
+                    runpy.run_path(str(script))
+                result = json.loads(output.getvalue())
+                self.assertEqual(interleaved, [True])
+                self.assertIs(result["db_readonly_opened"], True)
+                self.assertIs(result["db_broker_intents_clear"], True)
+                self.assertIs(result["db_open_trades_clear"], False)
+                self.assertEqual(writer.execute("SELECT status FROM trades").fetchone()[0], "CLOSED")
+                self.assertEqual(writer.execute("SELECT COUNT(*) FROM broker_exit_intents").fetchone()[0], 1)
+            finally:
+                writer.close()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
     def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
@@ -475,4 +527,5 @@ class ReleaseGatesTest(unittest.TestCase):
                       {"stdout": '{"completed":true}', "exit_signal": 9}, {"stdout": "not json"}):
             with self.subTest(reply=reply), patch.object(probe, "http", return_value=(200, reply)), self.assertRaises(RuntimeError):
                 release.execute("dummy-token", self.machine(), "print('test')")
+
 

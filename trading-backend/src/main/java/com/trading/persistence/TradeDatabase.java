@@ -2117,13 +2117,15 @@ public class TradeDatabase implements AutoCloseable {
 
     public boolean checkpointAmendedPartialTakeProfit(String broker, ReconciliationLot lot, ExitAmendment amendment,
                                                         String orderId, double quantity, double averagePrice) {
-        if (amendment == null || amendment.lotId() != lot.id()) return false;
+        if (lot == null || amendment == null || amendment.lotId() != lot.id()) return false;
         return checkpointPartialTakeProfit(broker, lot, orderId, quantity, averagePrice, amendment);
     }
 
     private boolean checkpointPartialTakeProfit(String broker, ReconciliationLot lot, String orderId,
                                                 double quantity, double averagePrice, ExitAmendment amendment) {
-        if (lot.entryClientId() == null || orderId == null || orderId.isBlank()
+        if (!validReconciliationLot(lot) || lot.entryClientId() == null || lot.entryClientId().isBlank()
+                || lot.exitClientId() != null || orderId == null || orderId.isBlank()
+                || (lot.observedTargetId() != null && !lot.observedTargetId().equals(orderId))
                 || !Double.isFinite(quantity) || quantity <= 0 || quantity >= lot.quantity()
                 || !Double.isFinite(averagePrice) || averagePrice <= 0) return false;
         long stamp = lock.writeLock();
@@ -2131,11 +2133,13 @@ public class TradeDatabase implements AutoCloseable {
                 UPDATE trades SET observed_take_profit_id=?, observed_take_profit_qty=?,
                     observed_take_profit_avg_price=?
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND entry_client_order_id=?
-                  AND quantity=? AND COALESCE(partial_qty_sold,0)=0
-                  AND (observed_take_profit_id IS NULL OR observed_take_profit_id=?)
+                  AND quantity=? AND entry_time=? AND entry_price=? AND COALESCE(partial_qty_sold,0)=0
+                  AND observed_take_profit_id IS ?
                   AND observed_take_profit_qty=? AND observed_take_profit_avg_price IS ?
-                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
-                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x WHERE x.broker=trades.broker AND x.symbol=trades.symbol)
+                  AND (SELECT count(*) FROM trades WHERE symbol=? COLLATE NOCASE
+                        AND broker=? COLLATE NOCASE AND status='OPEN')=1
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
+                        WHERE x.broker=trades.broker COLLATE NOCASE AND x.symbol=trades.symbol COLLATE NOCASE)
                 """ + reconciliationAmendmentCondition(amendment))) {
             stmt.setString(1, orderId);
             stmt.setDouble(2, quantity);
@@ -2145,38 +2149,67 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(6, lot.symbol());
             stmt.setString(7, lot.entryClientId());
             stmt.setDouble(8, lot.quantity());
-            stmt.setString(9, orderId);
+            stmt.setString(9, lot.entryTime().toString());
+            stmt.setDouble(10, lot.price());
             // Compare decimal proceeds, then atomically require the same checkpoint.
             // A caller may still hold a lot snapshot from before the previous fill.
             try (var read = connection.prepareStatement(
-                    "SELECT observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
+                    "SELECT observed_take_profit_id, observed_take_profit_qty, observed_take_profit_avg_price FROM trades WHERE id=?")) {
                 read.setLong(1, lot.id());
                 try (var row = read.executeQuery()) {
                     if (!row.next()) return false;
-                    double previous = row.getDouble(1);
+                    String previousId = row.getString(1);
+                    double previous = row.getDouble(2);
                     if (row.wasNull() || !Double.isFinite(previous) || previous < 0 || previous > quantity) return false;
-                    double price = row.getDouble(2);
+                    double price = row.getDouble(3);
                     boolean missing = row.wasNull();
+                    if (previous < lot.observedTargetQty()) return false;
                     if (previous > 0) {
-                        if (missing || !Double.isFinite(price) || price <= 0) return false;
+                        if (!orderId.equals(previousId) || missing || !Double.isFinite(price) || price <= 0) return false;
                         var before = java.math.BigDecimal.valueOf(previous).multiply(java.math.BigDecimal.valueOf(price));
+                        if (lot.observedTargetQty() > 0) {
+                            var snapshotProceeds = java.math.BigDecimal.valueOf(lot.observedTargetQty())
+                                    .multiply(java.math.BigDecimal.valueOf(lot.observedTargetPrice()));
+                            if (before.compareTo(snapshotProceeds) != Double.compare(previous, lot.observedTargetQty())) {
+                                return false;
+                            }
+                        }
                         var after = java.math.BigDecimal.valueOf(quantity).multiply(java.math.BigDecimal.valueOf(averagePrice));
                         if (after.compareTo(before) != Double.compare(quantity, previous)) return false;
+                    } else if (previousId != null || (!missing && price != 0)) {
+                        // Never silently normalize a malformed half-present checkpoint.
+                        return false;
                     }
-                    stmt.setDouble(10, previous);
-                    if (missing) stmt.setNull(11, java.sql.Types.REAL);
-                    else stmt.setDouble(11, price);
+                    stmt.setString(11, previousId);
+                    stmt.setDouble(12, previous);
+                    if (missing) stmt.setNull(13, java.sql.Types.REAL);
+                    else stmt.setDouble(13, price);
                 }
             }
-            stmt.setString(12, lot.symbol());
-            stmt.setString(13, broker);
-            bindReconciliationAmendment(stmt, 14, amendment);
+            stmt.setString(14, lot.symbol());
+            stmt.setString(15, broker);
+            bindReconciliationAmendment(stmt, 16, amendment);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot checkpoint broker take-profit evidence", e);
         } finally {
             lock.unlockWrite(stamp);
         }
+    }
+
+    private static boolean validReconciliationLot(ReconciliationLot lot) {
+        if (lot == null || lot.entryTime() == null || lot.symbol() == null || lot.symbol().isBlank()
+                || lot.alreadySold() != 0 || !Double.isFinite(lot.price()) || lot.price() <= 0
+                || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
+                || (lot.entryClientId() != null && lot.entryClientId().isBlank())
+                || (lot.exitClientId() != null && lot.exitClientId().isBlank())) return false;
+        if (lot.observedTargetId() == null) {
+            return lot.observedTargetQty() == 0 && lot.observedTargetPrice() == 0;
+        }
+        return !lot.observedTargetId().isBlank() && lot.entryClientId() != null && lot.exitClientId() == null
+                && Double.isFinite(lot.observedTargetQty()) && lot.observedTargetQty() > 0
+                && lot.observedTargetQty() < lot.quantity()
+                && Double.isFinite(lot.observedTargetPrice()) && lot.observedTargetPrice() > 0;
     }
 
     public boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt, double fillPrice) {
@@ -2190,27 +2223,44 @@ public class TradeDatabase implements AutoCloseable {
 
     public boolean closeReconciledAmendedLot(String broker, ReconciliationLot lot, ExitAmendment amendment,
                                              Instant filledAt, double fillPrice) {
-        if (amendment == null || amendment.lotId() != lot.id()) return false;
+        if (lot == null || amendment == null || amendment.lotId() != lot.id()) return false;
         return closeReconciledLot(broker, lot, filledAt, fillPrice, null, amendment);
     }
 
     private boolean closeReconciledLot(String broker, ReconciliationLot lot, Instant filledAt,
                                        double fillPrice, String legacyEntryId, ExitAmendment amendment) {
+        if (!validReconciliationLot(lot) || filledAt == null || filledAt.isBefore(lot.entryTime())
+                || !Double.isFinite(fillPrice) || fillPrice <= 0
+                || (legacyEntryId != null && (legacyEntryId.isBlank() || lot.entryClientId() != null
+                        || lot.exitClientId() != null || lot.observedTargetId() != null))
+                || (amendment != null && (lot.entryClientId() == null || lot.exitClientId() != null))) return false;
+        boolean unlinkedHistory = lot.entryClientId() == null && lot.exitClientId() == null
+                && legacyEntryId == null;
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""
                 UPDATE trades SET exit_time=?, exit_price=?, pnl=(?-entry_price)*quantity,
                     status='CLOSED', exit_reason='reconciliation', entry_client_order_id=COALESCE(entry_client_order_id, ?)
                 WHERE id=? AND broker=? AND symbol=? AND status='OPEN' AND quantity=? AND coalesce(partial_qty_sold,0)=0
+                  AND entry_client_order_id IS ? AND entry_time=? AND entry_price=?
                   AND observed_take_profit_id IS ? AND observed_take_profit_qty=?
                   AND COALESCE(observed_take_profit_avg_price,0)=?
-                  AND (SELECT count(*) FROM trades WHERE symbol=? AND broker=? AND status='OPEN')=1
-                  AND (? IS NULL OR (entry_client_order_id IS NULL AND entry_time=? AND entry_price=?
+                  AND (SELECT count(*) FROM trades WHERE symbol=? COLLATE NOCASE
+                        AND broker=? COLLATE NOCASE AND status='OPEN')=1
+                  AND (SELECT count(*) FROM broker_exit_intents x
+                        WHERE x.broker=trades.broker COLLATE NOCASE AND x.symbol=trades.symbol COLLATE NOCASE)=?
+                  AND (? IS NULL OR EXISTS (SELECT 1 FROM broker_exit_intents x
+                        WHERE x.trade_id=trades.id AND x.broker=trades.broker AND x.symbol=trades.symbol
+                          AND x.client_order_id=? AND x.quantity=trades.quantity))
+                  AND (?=0 OR NOT EXISTS (SELECT 1 FROM broker_entry_intents e
+                        WHERE e.broker=trades.broker COLLATE NOCASE AND e.symbol=trades.symbol COLLATE NOCASE))
+                  AND (? IS NULL OR (entry_client_order_id IS NULL
                       AND EXISTS (SELECT 1 FROM broker_entry_intents e
                                   WHERE e.broker=trades.broker AND e.symbol=trades.symbol
                                     AND e.client_order_id=? AND e.state='ACKNOWLEDGED' AND e.intended_qty=trades.quantity)
                       AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.entry_client_order_id=?)
-                      AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x
-                                      WHERE x.broker=trades.broker AND x.symbol=trades.symbol)))
+                      AND (SELECT count(*) FROM broker_entry_intents e
+                            WHERE e.broker=trades.broker COLLATE NOCASE
+                              AND e.symbol=trades.symbol COLLATE NOCASE)=1))
                 """ + reconciliationAmendmentCondition(amendment))) {
             stmt.setString(1, filledAt.toString());
             stmt.setDouble(2, fillPrice);
@@ -2220,17 +2270,22 @@ public class TradeDatabase implements AutoCloseable {
             stmt.setString(6, broker);
             stmt.setString(7, lot.symbol());
             stmt.setDouble(8, lot.quantity());
-            stmt.setString(9, lot.observedTargetId());
-            stmt.setDouble(10, lot.observedTargetQty());
-            stmt.setDouble(11, lot.observedTargetPrice());
-            stmt.setString(12, lot.symbol());
-            stmt.setString(13, broker);
-            stmt.setString(14, legacyEntryId);
-            stmt.setString(15, lot.entryTime().toString());
-            stmt.setDouble(16, lot.price());
-            stmt.setString(17, legacyEntryId);
-            stmt.setString(18, legacyEntryId);
-            bindReconciliationAmendment(stmt, 19, amendment);
+            stmt.setString(9, lot.entryClientId());
+            stmt.setString(10, lot.entryTime().toString());
+            stmt.setDouble(11, lot.price());
+            stmt.setString(12, lot.observedTargetId());
+            stmt.setDouble(13, lot.observedTargetQty());
+            stmt.setDouble(14, lot.observedTargetPrice());
+            stmt.setString(15, lot.symbol());
+            stmt.setString(16, broker);
+            stmt.setInt(17, lot.exitClientId() == null ? 0 : 1);
+            stmt.setString(18, lot.exitClientId());
+            stmt.setString(19, lot.exitClientId());
+            stmt.setInt(20, unlinkedHistory ? 1 : 0);
+            stmt.setString(21, legacyEntryId);
+            stmt.setString(22, legacyEntryId);
+            stmt.setString(23, legacyEntryId);
+            bindReconciliationAmendment(stmt, 24, amendment);
             return stmt.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot close reconciled lot", e);

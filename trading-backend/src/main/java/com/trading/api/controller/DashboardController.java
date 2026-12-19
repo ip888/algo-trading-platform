@@ -721,8 +721,7 @@ public final class DashboardController {
             status.put("scalpEnabled", config.isScalpStrategyEnabled());
             status.put("scalpDailyCount", profileManager.getScalpDailyCount());
             status.put("scalpDailyMax", config.getScalpMaxDailyTrades());
-            status.put("capitalReserveEnabled", true);
-            status.put("capitalReservePercent", 0.25);
+            putCapitalReserveStatus(status, config.getSmartCapitalReservePercent());
             status.put("opportunityTrackingEnabled", true);
             
             // Active positions
@@ -736,6 +735,12 @@ public final class DashboardController {
         }
     }
     
+    static void putCapitalReserveStatus(Map<String,Object> status, double configuredReserve) {
+        // Retain the status endpoint's fractional convention (unlike getAccountData).
+        status.put("capitalReserveEnabled", configuredReserve > 0);
+        status.put("capitalReservePercent", configuredReserve);
+    }
+
     /**
      * Broker-truth reconciliation: today's Alpaca equity change vs the P&L the bot's own DB booked
      * for trades closed today. The two only match cleanly when the account is flat (open positions
@@ -1635,4 +1640,3 @@ public final class DashboardController {
         }
     }
 }
-

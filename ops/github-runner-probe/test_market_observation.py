@@ -241,6 +241,40 @@ class ProtectionObservationTest(unittest.TestCase):
         self.assertEqual('unknown_order_identity',market.protection(self.positions(),[dict(self.stop(),legs={1:2})],True)['status'])
 
 
+    def test_falsey_malformed_nested_legs_are_not_flat_without_evidence(self):
+        for malformed in ({}, '', 0, False):
+            with self.subTest(malformed=malformed):
+                result=market.protection(self.positions(),[dict(self.stop(),legs=malformed)],True)
+                self.assertEqual('unknown_order_identity',result['status'])
+                self.assertEqual('invalid_or_conflicting_order_identity',result['reason'])
+
+    def test_nested_working_stops_are_not_ignored(self):
+        extra=self.stop(id='extra')
+        intermediate={'id':'intermediate','symbol':'AAPL','side':'buy','type':'market','status':'filled','legs':[extra]}
+        parent={'id':'parent','symbol':'AAPL','side':'buy','type':'market','status':'filled','legs':[intermediate]}
+        result=market.protection(self.positions(),[self.stop(),parent],True)
+        self.assertEqual('attention_required',result['status'])
+        self.assertEqual('excess_or_ambiguous',result['positions'][0]['status'])
+        self.assertFalse(result['snapshot_atomic'])
+
+    def test_duplicate_or_invalid_position_identity_is_unknown(self):
+        for positions in (self.positions()+self.positions(), [{'symbol':'','qty':'0'}]):
+            with self.subTest(positions=positions):
+                result=market.protection(positions,[self.stop()],True)
+                self.assertEqual('unknown_position_or_order_fields',result['status'])
+                self.assertEqual('invalid_or_duplicate_position_identity',result['reason'])
+
+    def test_unknown_is_not_coerced_to_success_and_reasons_stay_private(self):
+        result=market.protection([],[],1)
+        self.assertEqual('unknown_order_or_position_coverage',result['status'])
+        self.assertEqual('snapshot_coverage_unavailable',result['reason'])
+        result=market.protection(self.positions(),[self.stop(filled_qty='1')],True)
+        self.assertEqual('attention_required',result['status'])
+        self.assertEqual('inconsistent_active_stop_fields',result['reason'])
+        self.assertNotIn('reason',runner.PUBLIC_STATUS)
+        self.assertNotIn('snapshot_atomic',runner.PUBLIC_STATUS)
+
+
 class MarketAndEquityObservationTest(unittest.TestCase):
     def info(self):return {'open':'2026-12-01T14:30:00Z','close':'2026-12-01T21:00:00Z'}
     def bars(self):
@@ -349,3 +383,4 @@ class EncryptedRunnerTest(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+

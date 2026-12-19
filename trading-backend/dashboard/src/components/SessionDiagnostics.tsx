@@ -22,6 +22,7 @@ interface Session {
   cycleStops: Counts;
   rejections: Counts;
   explanation: string;
+  capitalUtilizationAvailable?: boolean;
   postClose?: {status: string; outcome: string | null; observedAt: string | null};
 }
 
@@ -67,6 +68,7 @@ export function SessionDiagnostics() {
       <div>{data.explanation}</div>
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
       {reasons(data.rejections) && <div>Skipped checks · {reasons(data.rejections)}</div>}
+      {data.capitalUtilizationAvailable === false && <div>Capital utilization requires an owner-only account snapshot.</div>}
     </>}
     {data?.postClose && <div style={{marginTop:8,color:data.postClose.status === 'OBSERVED' &&
       data.postClose.outcome === 'EOD_BROKER_FLAT' ? '#5eead4' :

@@ -396,6 +396,43 @@ class ProfileManagerReconciliationGatesTest extends ProfileManagerTestBase {
         assertFalse(((RiskGate) getField("riskGate")).lastExitPrices().containsKey("ORCL"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "foreign", "missing", "almost", "nan", "duplicate", "requested", "invalidPrice", "future",
+            "canceledPartial", "fullPage"})
+    void unsafeLegacyHistoryCannotCloseLotOrClearUrgentIncident(String kind) throws Exception {
+        setUpOrphan("ORCL", 107.66, 2.0);
+        var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getOpenOrders("ORCL")).thenReturn(MAPPER.createArrayNode());
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        var history = MAPPER.createArrayNode();
+        var sell = history.addObject().put("symbol","ORCL").put("side","sell").put("status","filled")
+                .put("filled_qty","2").put("filled_avg_price","106.825").put("filled_at","2026-01-01T15:00:00Z");
+        switch (kind) {
+            case "foreign" -> sell.put("symbol","OTHER");
+            case "missing" -> sell.remove("symbol");
+            case "almost" -> sell.put("filled_qty","1.9999999");
+            case "nan" -> sell.put("filled_qty","NaN");
+            case "duplicate" -> history.add(sell.deepCopy().put("id","another"));
+            case "canceledPartial" -> history.add(sell.deepCopy().put("status","canceled")
+                    .put("filled_qty","1").put("filled_at","2026-01-01T14:59:00Z"));
+            case "fullPage" -> {
+                for (int i = 1; i < 50; i++) history.addObject().put("symbol","ORCL").put("side","buy");
+            }
+            case "requested" -> sell.put("qty","3");
+            case "invalidPrice" -> sell.put("filled_avg_price","NaN");
+            case "future" -> sell.put("filled_at",Instant.now().plusSeconds(3600).toString());
+            default -> fail(kind);
+        }
+        when(mockClient.getOrderHistory("ORCL", 50)).thenReturn(history);
+        assertFalse(invokeReconcile());
+        verify(mockClient).getOrderHistory("ORCL", 50);
+        verify(mockDatabase, never()).closeReconciledLot(anyString(), any(), any(), anyDouble());
+        verify(mockDatabase, never()).resolveUrgentExit(any());
+        verify(mockClient, never()).cancelOrder(anyString());
+    }
+
     @Test void legacyLotWithNoEntryClientIdStaysBlockedWithoutAMatchingHistoricalFill() throws Exception {
         setUpOrphan("ORCL", 107.66, 2.0);
         var lot = new TradeDatabase.ReconciliationLot(655, "ORCL", Instant.EPOCH, 107.66, 2.0, 0, null, null);

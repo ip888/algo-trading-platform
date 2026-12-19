@@ -1,0 +1,191 @@
+package com.trading.portfolio;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.trading.analysis.MarketRegimeDetector.MarketRegime;
+import com.trading.risk.AdvancedPositionSizer;
+import com.trading.risk.RiskManager;
+import com.trading.scoring.MLEntryScorer;
+import com.trading.sizing.AdaptivePositionSizer;
+import org.junit.jupiter.api.Test;
+import org.mockito.MockMakers;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class EntryAffordabilityTest extends ProfileManagerTestBase {
+    private static ObjectNode account(double equity, double cash, double buyingPower, double nonMarginBuyingPower) {
+        return MAPPER.createObjectNode()
+            .put("id", "fixture-account")
+            .put("equity", Double.toString(equity))
+            .put("cash", Double.toString(cash))
+            .put("buying_power", Double.toString(buyingPower))
+            .put("non_marginable_buying_power", Double.toString(nonMarginBuyingPower));
+    }
+
+    private static double affordable(double requested, double reference, Double limit, double sizingEquity,
+            ObjectNode funds, double reserve) {
+        return ProfileManager.finalAffordableWholeShares(requested, requested, reference, limit,
+            reference * .98, reference * 1.03, sizingEquity, funds, reserve);
+    }
+
+    @Test void notionalCapUsesSharesAndDollarsInTheirOwnUnits() {
+        assertEquals(4.75, PositionSizer.capQuantityToNotional(100, 500 * .95, 100), 1e-9);
+        // A cheap stock can have more shares than available dollars; that is not a violation.
+        assertEquals(20, PositionSizer.capQuantityToNotional(20, 10 * .95, 0.10), 1e-9);
+        assertEquals(0, PositionSizer.capQuantityToNotional(Double.NaN, 100, 10));
+        assertEquals(0, PositionSizer.capQuantityToNotional(10, Double.POSITIVE_INFINITY, 10));
+        assertEquals(0, PositionSizer.capQuantityToNotional(10, 100, 0));
+        assertEquals(0, PositionSizer.capQuantityToNotional(10, -100, 10));
+    }
+
+    private PositionSizer sizer() throws Exception {
+        setUpCommon();
+        var advanced = mock(AdvancedPositionSizer.class, withSettings().mockMaker(MockMakers.SUBCLASS));
+        when(advanced.calculatePositionSize(anyString(), anyDouble(), anyDouble(), anyDouble(), anyDouble(),
+            anyString())).thenReturn(100.0);
+        var risk = new RiskManager(10_000, advanced);
+        var adaptive = mock(AdaptivePositionSizer.class, withSettings().mockMaker(MockMakers.SUBCLASS));
+        when(adaptive.calculateSize(anyDouble(), anyDouble(), anyDouble())).thenReturn(200.0);
+        when(adaptive.adjustForCorrelation(anyDouble(), anyDouble())).thenReturn(200.0);
+        var ml = mock(MLEntryScorer.class, withSettings().mockMaker(MockMakers.SUBCLASS));
+        when(ml.scoreEntry(anyString(), anyDouble(), anyList())).thenReturn(75.0);
+        when(mockClient.getBars(anyString(), anyString(), anyInt())).thenReturn(java.util.List.of());
+        when(mockConfig.getVixScaledStopLoss(anyDouble())).thenReturn(1.0);
+        when(mockConfig.getVixScaledTakeProfit(anyDouble())).thenReturn(2.0);
+        return new PositionSizer(mockConfig, mockDatabase, mockClient, risk, ml, adaptive,
+            null, null, null, null, portfolio, (RiskGate) getField("riskGate"), mainProfile(), symbol -> 0.0);
+    }
+
+    @Test void sizingPipelineUsesBufferedBuyingPowerAsNotional() throws Exception {
+        var sizer = sizer();
+        var result = sizer.evaluate("SPY", 100, 10_000, 500, 15,
+            MarketRegime.WEAK_BULL, null, "[TEST]");
+        assertInstanceOf(PositionSizer.Sized.class, result);
+        assertEquals(4.75, ((PositionSizer.Sized) result).quantity(), 1e-9);
+    }
+
+    @Test void adaptiveSizingDollarsAreConvertedToShares() throws Exception {
+        var sizer = sizer();
+        when(mockConfig.isAdaptiveSizingEnabled()).thenReturn(true);
+        var result = sizer.evaluate("SPY", 100, 10_000, 10_000, 15,
+            MarketRegime.WEAK_BULL, null, "[TEST]");
+        assertInstanceOf(PositionSizer.Sized.class, result);
+        assertEquals(2.0, ((PositionSizer.Sized) result).quantity(), 1e-9);
+    }
+
+    @Test void finalCapUsesCashReserveAndNonMarginBuyingPower() {
+        var funds = account(10_000, 1_000, 40_000, 10_000);
+        assertEquals(9, affordable(100, 100, null, 10_000, funds, .01));
+        funds.put("non_marginable_buying_power", "300");
+        assertEquals(2, affordable(100, 100, null, 10_000, funds, .01));
+        // Never grow an already risk-sized quantity even if funds permit more.
+        assertEquals(1, affordable(1, 100, null, 10_000, funds, .01));
+    }
+
+    @Test void finalCapUsesWireLimitAndDoesNotRoundSharesUp() {
+        var funds = account(10_000, 500, 1_000, 1_000);
+        assertEquals(5, affordable(10, 100, 100.004, 10_000, funds, 0));
+        assertEquals(4, affordable(10, 100, 100.006, 10_000, funds, 0));
+        assertEquals(0, affordable(0.99, 100, null, 10_000, funds, 0));
+    }
+
+    @Test void finalLimitDoesNotExpandApprovedNotionalOrStopRisk() {
+        var funds = account(10_000, 4_000, 4_000, 4_000);
+        // Approved share count 8, reference $100 and stop $99 => $8 approved stop risk.
+        // At the $101 wire entry, each share would risk $2 => no more than 4 shares.
+        assertEquals(4, ProfileManager.finalAffordableWholeShares(8, 8, 100, 101.0,
+            99, 104, 10_000, funds, 0));
+        // Limit wire price must be between the bracket trigger levels.
+        assertEquals(0, ProfileManager.finalAffordableWholeShares(8, 8, 100, 104.0,
+            99, 104, 10_000, funds, 0));
+        // A fraction of a cent at the stop is rounded down on the wire; don't inflate approved risk.
+        assertEquals(7, ProfileManager.finalAffordableWholeShares(8, 8, 100, null,
+            99.004, 104, 10_000, funds, 0));
+    }
+
+    @Test void finalCapScalesDownApprovedBudgetsWhenFreshEquityDrops() {
+        var funds = account(5_000, 4_000, 4_000, 4_000);
+        assertEquals(4, ProfileManager.finalAffordableWholeShares(8, 8, 100, null,
+            99, 104, 10_000, funds, 0));
+        funds.put("equity", "20000");
+        assertEquals(8, ProfileManager.finalAffordableWholeShares(8, 8, 100, null,
+            99, 104, 10_000, funds, 0));
+    }
+
+    @Test void finalCapRejectsUnavailableOrMalformedFunds() {
+        var funds = account(10_000, 500, 1_000, 1_000);
+        funds.remove("non_marginable_buying_power");
+        assertEquals(0, affordable(10, 100, null, 10_000, funds, 0));
+        funds.put("non_marginable_buying_power", "NaN");
+        assertEquals(0, affordable(10, 100, null, 10_000, funds, 0));
+        funds.put("non_marginable_buying_power", "0");
+        assertEquals(0, affordable(10, 100, null, 10_000, funds, 0));
+        assertEquals(0, affordable(10, 100, Double.NaN, 10_000, funds, 0));
+    }
+
+    @Test void refreshedFundsAreDistinctFromValidButInsufficientFunds() throws Exception {
+        setUpCommon();
+        setField("sessionRiskAccountId", "fixture-account");
+        var funds = account(10_000, 500, 1_000, 1_000);
+        when(mockClient.getAccount()).thenReturn(funds);
+        assertEquals(5, profileManager.refreshFinalBuyQuantity(10, 10, 100, null, 98, 103, 10_000));
+        funds.put("non_marginable_buying_power", "0");
+        assertEquals(0, profileManager.refreshFinalBuyQuantity(10, 10, 100, null, 98, 103, 10_000));
+        funds.remove("non_marginable_buying_power");
+        assertTrue(Double.isNaN(profileManager.refreshFinalBuyQuantity(10, 10, 100, null, 98, 103, 10_000)));
+        funds.put("non_marginable_buying_power", "1000");
+        funds.put("id", "contradictory-account");
+        assertTrue(Double.isNaN(profileManager.refreshFinalBuyQuantity(10, 10, 100, null, 98, 103, 10_000)));
+        when(mockClient.getAccount()).thenThrow(new IllegalStateException("fixture network failure"));
+        assertTrue(Double.isNaN(profileManager.refreshFinalBuyQuantity(10, 10, 100, null, 98, 103, 10_000)));
+        verify(mockClient, times(5)).getAccount();
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    private void prepareBuyCandidate(ObjectNode funds) throws Exception {
+        var sizer = sizer();
+        setField("positionSizer", sizer);
+        setField("sessionRiskAccountId", "fixture-account");
+        when(mockConfig.getEffectiveMaxPositions(anyDouble())).thenReturn(5);
+        when(mockConfig.getMaxPositionsAtOnce()).thenReturn(5);
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+        when(mockClient.getAccount()).thenReturn(funds);
+        when(mockDatabase.claimBrokerEntryIntent(anyString(), anyString(), anyString(),
+            anyDouble(), anyDouble(), anyDouble())).thenReturn(true);
+    }
+
+    private void invokeRealBuyCandidate() throws Exception {
+        var buy = ProfileManager.class.getDeclaredMethod("handleBuy", String.class,
+            com.trading.api.model.Bar.class, double.class, double.class, double.class,
+            MarketRegime.class, String.class);
+        buy.setAccessible(true);
+        buy.invoke(profileManager, "SPY", freshBar(100), 10_000.0, 5_000.0, 15.0,
+            MarketRegime.WEAK_BULL, "[TEST]");
+    }
+
+    @Test void actualBuyPathClaimsAndAttemptsOnlyFreshlyAffordableQuantity() throws Exception {
+        prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        invokeRealBuyCandidate();
+        // Mock broker acknowledgement deliberately remains null. This proves the actual
+        // order-attempt path is reached while leaving the durable intent unresolved.
+        verify(mockDatabase).claimBrokerEntryIntent(eq("alpaca"), eq("SPY"), anyString(),
+            eq(2.0), eq(99.0), eq(102.0));
+        verify(mockClient).placeBracketOrderTracked(eq("SPY"), eq(2.0), eq("buy"),
+            eq(102.0), eq(99.0), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    @Test void actualBuyPathCannotClaimOrSubmitWithoutNonMarginFunds() throws Exception {
+        var funds = account(10_000, 500, 1_000, 300);
+        funds.remove("non_marginable_buying_power");
+        prepareBuyCandidate(funds);
+        invokeRealBuyCandidate();
+        // Assert the final check was reached, eliminating a vacuous early-filter pass.
+        verify(mockClient).getAccount();
+        verify(mockDatabase, never()).claimBrokerEntryIntent(anyString(), anyString(), anyString(),
+            anyDouble(), anyDouble(), anyDouble());
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
+}

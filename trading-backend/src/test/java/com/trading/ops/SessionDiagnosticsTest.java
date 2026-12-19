@@ -14,6 +14,17 @@ class SessionDiagnosticsTest {
     final Instant open = Instant.parse("2026-12-15T14:30:00Z");
     final Instant close = open.plusSeconds(23400);
 
+    @Test void distinguishesLocalHistoryFromChangedJournalWithoutExposingUnknownReasons() {
+        try (var db = new TradeDatabase(dir.resolve("urgent.db").toString())) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,0,0,0,0,0,
+                new ScanDetail(open,0,0,0,"URGENT_EXIT",
+                    "URGENT_LOCAL_HISTORY_UNRESOLVED,URGENT_JOURNAL_CHANGED,URGENT_PRIVATE_DETAILS"));
+            var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(5));
+            assertEquals(Map.of("URGENT_LOCAL_HISTORY_UNRESOLVED",1,"URGENT_JOURNAL_CHANGED",1,
+                "UNCLASSIFIED",1), data.get("rejections"));
+        }
+    }
+
     @Test void restartRetainsCoverageAndExcludesUnrelatedRows() {
         String file = dir.resolve("bot.db").toString();
         var db = new TradeDatabase(file);
@@ -29,6 +40,7 @@ class SessionDiagnosticsTest {
         try {
             var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(90));
             assertEquals("PARTIAL",data.get("status"));
+            assertEquals("PARTIAL",data.get("entryObservation"));
             assertEquals(5,data.get("evaluated"));
             assertEquals(3,data.get("hold"));
             assertEquals(1,data.get("buy"));
@@ -52,7 +64,44 @@ class SessionDiagnosticsTest {
             assertEquals(0,data.get("evaluated"));
             assertEquals(1,data.get("failed"));
             assertEquals("CYCLE_ERROR",data.get("lastOutcome"));
+            assertEquals("NO_EVALUATIONS",data.get("entryObservation"));
         } finally { db.close(); }
+    }
+
+    @Test void anonymousDiagnosticsNeverExposeFinancialValuesOrUnclassifiedCodes() {
+        try (var db = new TradeDatabase(dir.resolve("public-privacy.db").toString())) {
+            var at = open.plusSeconds(1);
+            db.recordEvaluationCycle("alpaca", "ALPACA", at, true, 1, 0, 0, 0, 0,
+                new ScanDetail(at, 1, 0, 0, "PRIVATE_ORDER_ID",
+                    "FINAL_AFFORDABILITY,SECRET_FINANCIAL_TEXT,ENTRY_STALE"));
+            var data = SessionDiagnostics.read(db, "alpaca", open, close, at);
+            assertEquals(false, data.get("capitalUtilizationAvailable"));
+            assertFalse(data.keySet().stream().anyMatch(key -> key.matches("(?i).*equity|.*balance|.*buyingpower|.*grossExposure|.*Band.*|.*cash")));
+            assertEquals("BUY_WITHOUT_ATTEMPT_RECORDED", data.get("entryObservation"));
+            assertEquals(Map.of("FINAL_AFFORDABILITY", 1, "ENTRY_STALE", 1, "UNCLASSIFIED", 1), data.get("rejections"));
+            assertEquals("UNCLASSIFIED", data.get("lastOutcome"));
+            assertFalse(data.toString().contains("SECRET_FINANCIAL_TEXT"));
+            assertFalse(data.toString().contains("PRIVATE_ORDER_ID"));
+            assertEquals("DELAYED", SessionDiagnostics.read(db, "alpaca", open, close,
+                at.plusSeconds(301)).get("entryObservation"));
+        }
+    }
+
+    @Test void attemptsAreNotConfirmedOrdersAndNoDetailsRemainUnknown() {
+        try (var db = new TradeDatabase(dir.resolve("entry-observation.db").toString())) {
+            assertEquals("NO_DATA", SessionDiagnostics.read(db, "alpaca", open, close, open).get("entryObservation"));
+            var at = open.plusSeconds(1);
+            db.recordEvaluationCycle("alpaca", "ALPACA", at, true, 1, 1, 0, 0, 0);
+            assertEquals("UNKNOWN", SessionDiagnostics.read(db, "alpaca", open, close, at).get("entryObservation"));
+        }
+        try (var db = new TradeDatabase(dir.resolve("entry-attempt.db").toString())) {
+            db.recordEvaluationCycle("alpaca", "ALPACA", open, true, 1, 0, 0, 0, 0,
+                new ScanDetail(open, 1, 0, 1, "SCANNED", ""));
+            var data = SessionDiagnostics.read(db, "alpaca", open, close, open);
+            assertEquals("BUY_ATTEMPT_RECORDED", data.get("entryObservation"));
+            assertTrue(data.get("explanation").toString().contains("attempted"));
+            assertTrue(data.get("explanation").toString().contains("Check Alpaca"));
+        }
     }
 
     @Test @org.junit.jupiter.api.Timeout(20)

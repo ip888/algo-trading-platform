@@ -1629,7 +1629,15 @@ final class ExitEvaluator {
                 else if (!orders.isEmpty()) reason = "URGENT_ORDERS_UNRESOLVED";
                 else if (held) reason = "URGENT_POSITION_HELD";
                 else if (!entryIntentIsTerminal(symbol)) reason = "URGENT_ENTRY_INTENT_UNRESOLVED";
-                else if (!database.resolveUrgentExit(incident)) reason = "URGENT_JOURNAL_CHANGED";
+                else if (!database.resolveUrgentExit(incident)) {
+                    // Zero affected rows also occurs when local trade history vetoes resolution.
+                    // Re-read only for diagnostics. Never retry the delete or authorize an entry.
+                    var current = database.unresolvedUrgentExits(brokerName);
+                    reason = incident.generation() == null || incident.generation().isBlank()
+                            ? "URGENT_STATE_UNKNOWN"
+                            : current.contains(incident) ? "URGENT_LOCAL_HISTORY_UNRESOLVED"
+                                                        : "URGENT_JOURNAL_CHANGED";
+                }
                 if (reason != null) {
                     if (!unresolved) urgentIncidentReason = reason;
                     unresolved = true;

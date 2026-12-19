@@ -30,3 +30,14 @@ it('shows after-close problem separately from the regular session status', async
   render(<SessionDiagnostics />);
   expect(await screen.findByText(/After-close check.*EOD MISSED CLOSE/)).toBeTruthy();
 });
+
+it('does not infer utilization when only public cycle evidence is available', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true, json:async()=>({
+    status:'OBSERVED', evaluated:1, completed:1, failed:0, partial:false,
+    detailedCycles:1, cycleStops:{}, rejections:{FINAL_AFFORDABILITY:1}, buy:1, sell:0, buyAttempts:0,
+    capitalUtilizationAvailable:false
+  })}));
+  render(<SessionDiagnostics />);
+  expect(await screen.findByText(/Capital utilization requires an owner-only account snapshot/)).toBeTruthy();
+  expect(screen.getByText(/FINAL AFFORDABILITY × 1/)).toBeTruthy();
+});

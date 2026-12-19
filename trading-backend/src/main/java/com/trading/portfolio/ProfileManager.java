@@ -1705,6 +1705,82 @@ public class ProfileManager implements Runnable {
     }
 
     /**
+     * Final whole-share cap against a newly read account and the actual selected entry price.
+     * The wire limit is rounded to cents. Use the more conservative of it and the reference
+     * price; for market orders the reference plus the existing buying-power buffer is only
+     * an estimate (the broker remains authoritative for the actual execution price).
+     */
+    static double finalAffordableWholeShares(double requestedShares, double riskSizedShares,
+            double referencePrice, Double limitPrice, double stopLoss, double takeProfit,
+            double sizingEquity, JsonNode freshAccount, double reservePct) {
+        if (!finalFundsAvailable(freshAccount) || !Double.isFinite(sizingEquity) || sizingEquity <= 0.0
+                || !Double.isFinite(referencePrice) || referencePrice <= 0.0
+                || !Double.isFinite(riskSizedShares) || riskSizedShares <= 0.0
+                || !Double.isFinite(stopLoss) || stopLoss <= 0.0 || stopLoss >= referencePrice
+                || !Double.isFinite(takeProfit) || takeProfit <= referencePrice
+                || (limitPrice != null && (!Double.isFinite(limitPrice) || limitPrice <= 0.0))) {
+            return 0.0;
+        }
+        double wireLimit = limitPrice == null ? referencePrice : BigDecimal.valueOf(limitPrice)
+            .setScale(2, java.math.RoundingMode.HALF_UP).doubleValue();
+        if (wireLimit <= 0.0) return 0.0;
+        double costPrice = Math.max(referencePrice, wireLimit);
+        double wireStop = BigDecimal.valueOf(stopLoss).setScale(2, java.math.RoundingMode.HALF_UP).doubleValue();
+        double wireTarget = BigDecimal.valueOf(takeProfit).setScale(2, java.math.RoundingMode.HALF_UP).doubleValue();
+        if (wireStop <= 0.0 || wireStop >= Math.min(referencePrice, wireLimit) || wireTarget <= costPrice) {
+            return 0.0;
+        }
+        double equity = accountAmount(freshAccount, "equity");
+        double cash = accountAmount(freshAccount, "cash");
+        double buyingPower = accountAmount(freshAccount, "buying_power");
+        double nonMarginBuyingPower = accountAmount(freshAccount, "non_marginable_buying_power");
+        double maxShares = com.trading.risk.CapitalAllocation.maxCashFundedShares(
+            costPrice, equity, cash, Math.min(buyingPower, nonMarginBuyingPower), reservePct);
+        double sizingTierBudget = sizingEquity *
+            com.trading.risk.CapitalTierManager.getParameters(sizingEquity).maxPositionPercent();
+        double freshTierBudget = equity *
+            com.trading.risk.CapitalTierManager.getParameters(equity).maxPositionPercent();
+        // Never expand the amount or the loss-at-stop budget approved by earlier fixed,
+        // adaptive, VIX, ATR, and risk-parity sizing. If equity dropped while sizing, scale
+        // those budgets down; count a rounded-down stop conservatively as additional risk.
+        double equityScale = Math.min(1.0, equity / sizingEquity);
+        double approvedNotional = riskSizedShares * referencePrice * equityScale;
+        double approvedStopRisk = riskSizedShares * (referencePrice - stopLoss) * equityScale;
+        double boundedNotional = Math.min(approvedNotional, Math.min(sizingTierBudget, freshTierBudget));
+        double costStopDistance = costPrice - Math.min(stopLoss, wireStop);
+        double capitalCapped = PositionSizer.capQuantityToNotional(requestedShares, boundedNotional, costPrice);
+        double riskCapped = PositionSizer.capQuantityToNotional(capitalCapped, approvedStopRisk, costStopDistance);
+        return wholeShareQuantity(Math.min(maxShares, riskCapped));
+    }
+
+    private static boolean finalFundsAvailable(JsonNode account) {
+        double equity = accountAmount(account, "equity");
+        double cash = accountAmount(account, "cash");
+        double buyingPower = accountAmount(account, "buying_power");
+        double nonMarginBuyingPower = accountAmount(account, "non_marginable_buying_power");
+        return Double.isFinite(equity) && equity > 0.0 && Double.isFinite(cash)
+            && Double.isFinite(buyingPower) && buyingPower >= 0.0
+            && Double.isFinite(nonMarginBuyingPower) && nonMarginBuyingPower >= 0.0;
+    }
+
+    /** NaN means funds unavailable; zero means the known funds cannot support a whole-share buy. */
+    double refreshFinalBuyQuantity(double requestedShares, double riskSizedShares, double referencePrice,
+            Double limitPrice, double stopLoss, double takeProfit, double sizingEquity) {
+        JsonNode freshAccount;
+        try {
+            freshAccount = client.getAccount();
+        } catch (RuntimeException unavailable) {
+            return Double.NaN;
+        }
+        if (!finalFundsAvailable(freshAccount) || !isCanonicalBuyIdentity(sessionRiskAccountId)
+                || !sessionRiskAccountId.equals(freshAccount.path("id").textValue())) {
+            return Double.NaN;
+        }
+        return finalAffordableWholeShares(requestedShares, riskSizedShares, referencePrice, limitPrice,
+            stopLoss, takeProfit, sizingEquity, freshAccount, config.getSmartCapitalReservePercent());
+    }
+
+    /**
      * The tracked client order identifier is the only ID available from submission.
      * Do not book a BUY from a contradictory response (including another order
      * with the same symbol or a different side). No accepted response is a fill.
@@ -1841,7 +1917,8 @@ public class ProfileManager implements Runnable {
             return;
         }
         var sized = (PositionSizer.Sized) sizing;
-        double positionSize = sized.quantity();
+        double riskSizedShares = sized.quantity();
+        double positionSize = riskSizedShares;
         double stopLoss = sized.stopLoss();
         double takeProfit = sized.takeProfit();
 
@@ -1914,13 +1991,6 @@ public class ProfileManager implements Runnable {
                 return;
             }
             
-            // Broadcast order attempt to UI
-            TradingWebSocketHandler.broadcastActivity(
-                String.format("[%s] 🔄 Attempting to BUY %s: %.3f shares @ $%.2f (Cost: $%.2f)",
-                    profile.name(), symbol, positionSize, currentPrice, orderValue),
-                "INFO"
-            );
-
             // Determine optimal order type (limit vs market) based on conditions
             var orderCtx = new OrderContext(
                 symbol, "buy", currentPrice, equity, currentVix, regime,
@@ -1928,6 +1998,26 @@ public class ProfileManager implements Runnable {
             );
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
+
+            // Refresh actual affordability after sizing and after choosing the entry price.
+            // Never raise the proposed quantity or rely on the possibly stale cycle BUYING_POWER.
+            // This runs only on a genuine live Alpaca candidate, before a durable intent is claimed.
+            if ("alpaca".equalsIgnoreCase(brokerName)) {
+                double affordable = refreshFinalBuyQuantity(positionSize, riskSizedShares, currentPrice,
+                    entryLimitPrice, stopLoss, takeProfit, equity);
+                if (!Double.isFinite(affordable)) {
+                    observed("FINAL_FUNDS_UNAVAILABLE");
+                    return;
+                }
+                if (affordable <= 0.0 || affordable * currentPrice < 10.0) {
+                    observed("FINAL_AFFORDABILITY");
+                    return;
+                }
+                if (affordable < positionSize) {
+                    logger.info("{} {}: reducing order to current cash/buying-power budget", profilePrefix, symbol);
+                    positionSize = affordable;
+                }
+            }
 
             if (com.trading.bot.TradingBot.isTradingPaused()) {
                 observed("PAUSED");
@@ -1952,6 +2042,11 @@ public class ProfileManager implements Runnable {
             }
             submittedClientOrderId = clientOrderId;
             logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
+            TradingWebSocketHandler.broadcastActivity(
+                String.format("[%s] 🔄 Attempting to BUY %s: %.3f shares @ $%.2f (Estimated cost: $%.2f)",
+                    profile.name(), symbol, positionSize, currentPrice, positionSize * currentPrice),
+                "INFO"
+            );
             attempts++;
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
@@ -2282,27 +2377,51 @@ public class ProfileManager implements Runnable {
                     var open = client.getOpenOrders(lot.symbol());
                     if (open == null || !open.isArray() || !open.isEmpty()) continue;
                     var history = client.getOrderHistory(lot.symbol(), 50);
-                    if (history == null || !history.isArray()) continue;
+                    if (history == null || !history.isArray() || history.size() >= 50
+                            || !Double.isFinite(lot.quantity())
+                            || lot.quantity() <= 0 || lot.entryTime() == null) continue;
+                    // History is only a migration fallback. Never trust the request's symbol
+                    // filter or pick the first of multiple possible executions.
+                    Instant fillTime = null;
+                    double fillPrice = 0;
+                    boolean ambiguous = false;
+                    Instant sampledAt = Instant.now();
                     for (var order : history) {
-                        if (!"sell".equals(order.path("side").asText(""))
-                                || !"filled".equals(order.path("status").asText(""))) continue;
-                        double fillPrice = order.path("filled_avg_price").asDouble(0);
-                        double filledQty = order.path("filled_qty").asDouble(0);
-                        String filledAtStr = order.path("filled_at").asText("");
-                        if (fillPrice <= 0 || filledAtStr.isEmpty() || Math.abs(filledQty - lot.quantity()) > 1e-6) continue;
-                        Instant fillTime;
+                        if ("buy".equals(order.path("side").textValue())) continue;
                         try {
-                            fillTime = Instant.parse(filledAtStr);
-                        } catch (java.time.DateTimeException invalid) {
-                            continue;
+                            // Canceled orders can still include executions. Ignore only proven
+                            // zero-fill terminal sells or executions strictly before entry.
+                            String status = order.path("status").asText("");
+                            if (!"sell".equals(order.path("side").textValue())) {
+                                ambiguous = true;
+                                break;
+                            }
+                            if (("canceled".equals(status) || "expired".equals(status) || "rejected".equals(status))
+                                    && new BigDecimal(order.path("filled_qty").asText()).signum() == 0) continue;
+                            Instant time = Instant.parse(order.path("filled_at").asText());
+                            if (time.isBefore(lot.entryTime())) continue;
+                            var expected = BigDecimal.valueOf(lot.quantity());
+                            double price = new BigDecimal(order.path("filled_avg_price").asText()).doubleValue();
+                            if (!"filled".equals(status) || fillTime != null || time.isAfter(sampledAt)
+                                    || !lot.symbol().equals(order.path("symbol").textValue())
+                                    || !Double.isFinite(price) || price <= 0
+                                    || expected.compareTo(new BigDecimal(order.path("filled_qty").asText())) != 0
+                                    || (order.has("qty") && expected.compareTo(new BigDecimal(order.path("qty").asText())) != 0)) {
+                                ambiguous = true;
+                                break;
+                            }
+                            fillTime = time;
+                            fillPrice = price;
+                        } catch (java.time.DateTimeException | NumberFormatException invalid) {
+                            ambiguous = true;
+                            break;
                         }
-                        if (fillTime.isBefore(lot.entryTime()) || fillTime.isAfter(Instant.now())) continue;
-                        if (!database.closeReconciledLot(brokerName, lot, fillTime, fillPrice)) continue;
-                        unresolved.remove(lot.symbol());
-                        double pnl = (fillPrice - lot.price()) * lot.quantity();
-                        exitEvaluator.applyPostExitCooldown(lot.symbol(), fillPrice, pnl, profilePrefix, "reconciliation");
-                        break;
                     }
+                    if (ambiguous || fillTime == null
+                            || !database.closeReconciledLot(brokerName, lot, fillTime, fillPrice)) continue;
+                    unresolved.remove(lot.symbol());
+                    double pnl = (fillPrice - lot.price()) * lot.quantity();
+                    exitEvaluator.applyPostExitCooldown(lot.symbol(), fillPrice, pnl, profilePrefix, "reconciliation");
                 }
             }
             var internalSymbols = portfolio.getActiveStoredSymbols();
@@ -2966,4 +3085,3 @@ public class ProfileManager implements Runnable {
     }
 
 }
-

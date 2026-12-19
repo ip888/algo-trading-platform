@@ -112,7 +112,7 @@ def require_release_state(result):
         fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
-def intraday_hotfix(*, recovery=False):
+def release_requested(prefix):
     """Only opt in for the specific push carrying this release request."""
     if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != "refs/heads/main"
             or os.getenv("GITHUB_JOB") != "production-deploy"):
@@ -123,23 +123,36 @@ def intraday_hotfix(*, recovery=False):
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         head = event["head_commit"]
-        prefix = "[intraday-hotfix] " + ("[sqlite-recovery] " if recovery else "")
         return (event["ref"] == "refs/heads/main" and event["after"] == sha == head["id"]
                 and head["message"].startswith(prefix))
     except (OSError, KeyError, TypeError, AttributeError, ValueError):
         return False
 
 
+def intraday_hotfix(*, recovery=False):
+    return release_requested("[intraday-hotfix] " + ("[sqlite-recovery] " if recovery else ""))
+
+
+def closed_market_recovery():
+    # A distinct explicit mode for retaining verified terminal journals without
+    # enabling an intraday release or reducing the normal stability samples.
+    return release_requested("[closed-market-recovery] ")
+
+
 def require_prepare_state(result, *, handoff=False):
-    if intraday_hotfix(recovery=True):
+    closed_recovery = closed_market_recovery()
+    if intraday_hotfix(recovery=True) or closed_recovery:
         require_health(result, flat=True)
         # The three original EXISTS queries establish readable journals and lots.
         # The additional recovery query validates row contents and joins against
-        # the target schema. Evaluate that only after the new process starts.
+        # the target schema. Closed-market recovery requires that before and
+        # after restart; intraday recovery may establish it during paused startup.
         for key in ("db_broker_intents_clear", "db_open_trades_clear", "db_exit_obligations_clear"):
             if type(result.get(key)) is not bool:
                 fail("SQLite recovery query unavailable: " + key)
-        if not handoff:
+        if not handoff or closed_recovery:
+            # Closed-market recovery requires terminal linkage both before and
+            # after deployment. Intraday recovery permits paused reconciliation.
             # A paused startup may reconcile the journal. Only verified terminal
             # rows may remain before we hand control back to the operator.
             require_no_exit_obligations(result)

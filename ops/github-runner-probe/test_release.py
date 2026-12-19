@@ -38,6 +38,13 @@ class ReleaseGatesTest(unittest.TestCase):
         self.check_verify_cycle_gate(recovery=True, intent_failure={"db_open_trades_clear": False},
                                      error="open lots")
 
+    @patch("release.closed_market_recovery", return_value=True)
+    def test_closed_market_recovery_requires_three_distinct_cycles(self, mode):
+        self.check_verify_cycle_gate(closed_recovery=True)
+        self.check_verify_cycle_gate(closed_recovery=True,
+                                     intent_failure={"db_intents_terminal": False},
+                                     error="terminal intent linkage")
+
     def test_retired_history_is_read_only_and_disjoint(self):
         source = Path(release.__file__).with_name("production_readonly.py").read_text()
         allowed = ("", "UPDATE trades SET id=8",
@@ -170,6 +177,40 @@ class ReleaseGatesTest(unittest.TestCase):
                         release.require_prepare_state({**good, key: value})
             with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "pull_request"}):
                 self.assertFalse(release.intraday_hotfix())
+
+    def test_closed_market_recovery_requires_terminal_state_and_closed_market_before_and_after(self):
+        sha = "a" * 40
+        ref = "refs/heads/main"
+        event = dict(ref=ref, after=sha, head_commit=dict(
+            id=sha, message="[closed-market-recovery] weekend rollout"))
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {
+                "GITHUB_JOB": "production-deploy", "GITHUB_EVENT_NAME": "push",
+                "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_PATH": root + "/event"}):
+            path = Path(root) / "event"
+            path.write_text(json.dumps(event))
+            self.assertTrue(release.closed_market_recovery())
+            self.assertFalse(release.intraday_hotfix())
+            self.assertFalse(release.intraday_hotfix(recovery=True))
+            good = self.wait_sample(db_broker_intents_clear=False,
+                                    db_open_trades_clear=False,
+                                    db_only_retired_open_rows=True,
+                                    db_recovery_readable=True, db_intents_terminal=True)
+            for handoff in (True, False):
+                release.require_prepare_state(good, handoff=handoff)
+                for key in ("db_only_retired_open_rows", "db_recovery_readable", "db_intents_terminal",
+                            "db_exit_obligations_clear", "account_flat", "db_integrity_ok",
+                            "alpaca_clock_fresh", "orders_response_complete"):
+                    for bad in (None, False, 1):
+                        with self.subTest(handoff=handoff, key=key, bad=bad):
+                            with self.assertRaises(release.ReleaseGateError):
+                                release.require_prepare_state({**good, key: bad}, handoff=handoff)
+                for market in (None, True, 0, "false"):
+                    with self.assertRaises(release.ReleaseGateError):
+                        release.require_prepare_state({**good, "alpaca_market_open": market}, handoff=handoff)
+            path.write_text(json.dumps({**event, "after": "b"*40}))
+            self.assertFalse(release.closed_market_recovery())
+            with self.assertRaises(release.ReleaseGateError):
+                release.require_prepare_state(good, handoff=True)
 
     @patch("release.intraday_hotfix", side_effect=lambda recovery=False: not recovery)
     @patch("release.time.sleep")
@@ -732,7 +773,8 @@ class ReleaseGatesTest(unittest.TestCase):
                     error="reconciled urgent exits and protected amendments")
 
     def check_verify_cycle_gate(self, intent_failure=None,
-                                error="verified empty SQLite broker intent journals", recovery=False):
+                                error="verified empty SQLite broker intent journals", recovery=False,
+                                closed_recovery=False):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -748,6 +790,10 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy["alpaca_clock_fresh"] = True
         clock = [0]
         completed_at = [0, 10, 10, 10, 50, 65]
+        if closed_recovery:
+            healthy.update(db_recovery_readable=True, db_intents_terminal=True,
+                           db_broker_intents_clear=False, db_open_trades_clear=False,
+                           db_only_retired_open_rows=True)
         if recovery:
             healthy.update(db_recovery_readable=True, db_intents_terminal=True,
                            db_broker_intents_clear=False, alpaca_market_open=True)

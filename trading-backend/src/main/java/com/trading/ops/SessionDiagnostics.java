@@ -8,6 +8,35 @@ import java.util.*;
 public final class SessionDiagnostics {
     private SessionDiagnostics() {}
 
+    private static final Set<String> OUTCOMES = Set.of("SCANNED", "CYCLE_ERROR", "URGENT_EXIT",
+        "RECONCILIATION", "EMERGENCY", "PAUSED", "HEARTBEAT", "BREAKER_UNKNOWN", "BREAKER_TRIPPED",
+        "PORTFOLIO_STOP", "MARKET_CLOSED", "ENTRY_WINDOW", "DRAWDOWN", "EOD_CALENDAR_UNKNOWN",
+        "MARKET_CLOCK_UNKNOWN_OR_CLOSED", "EOD_CLOCK_UNKNOWN_OR_CLOSED", "EOD_UNKNOWN",
+        "EOD_UNRESOLVED", "EOD_COMPLETE", "EOD_MISSED_CLOSE", "EOD_BROKER_FLAT",
+        "EOD_FLAT_RECONCILIATION_UNKNOWN", "EOD_CLOSE_UNKNOWN");
+    private static final Set<String> REASONS = Set.of("BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
+        "DB_OPEN", "OFF_TARGET", "ENTRY_CAP", "POSITION_CAP", "EXISTING_POSITION", "SCALP_ONLY",
+        "EOD_ENTRY_WINDOW", "PAUSED", "PENDING_BUY", "ENTRY_FILTER", "SIZING", "FRACTIONAL",
+        "MIN_NOTIONAL", "FINAL_RISK", "FINAL_AFFORDABILITY", "FINAL_FUNDS_UNAVAILABLE",
+        "URGENT_STATE_UNKNOWN", "URGENT_SELL_INTENT_PENDING", "URGENT_AMENDMENT_PENDING",
+        "URGENT_ORDERS_UNKNOWN", "URGENT_ORDERS_UNRESOLVED", "URGENT_POSITION_HELD",
+        "URGENT_ENTRY_INTENT_UNRESOLVED", "URGENT_JOURNAL_CHANGED", "URGENT_LOCAL_HISTORY_UNRESOLVED");
+
+    private static String publicOutcome(String value) {
+        return value != null && OUTCOMES.contains(value) ? value : "UNCLASSIFIED";
+    }
+
+    private static String publicReason(String value) {
+        if (REASONS.contains(value)) return value;
+        // Fixed bar-stage/quality names only, never a permissive pattern accepting identifiers.
+        for (String stage : List.of("ANALYSIS", "SCALP", "ENTRY", "SIZED", "SUBMISSION", "FINAL")) {
+            for (var quality : com.trading.api.model.LiveBarQuality.values()) {
+                if (value.equals(stage + "_" + quality.name())) return value;
+            }
+        }
+        return "UNCLASSIFIED";
+    }
+
     public static Map<String,Object> read(TradeDatabase db, String broker, Instant open, Instant close, Instant now) {
         if (now.isBefore(open)) return Map.of("status", "PRE_MARKET", "open", open.toString());
         int cycles = 0, failed = 0, evaluated = 0, holds = 0, missing = 0, stale = 0, errors = 0;
@@ -32,23 +61,27 @@ public final class SessionDiagnostics {
             buys += row.buys();
             sells += row.sells();
             attempts += row.attempts();
-            if (!"SCANNED".equals(row.outcome())) stops.merge(row.outcome(), 1, Integer::sum);
-            for (String code : row.reasons().split(",")) {
-                if (!code.isBlank()) rejects.merge(code, 1, Integer::sum);
+            if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
+            for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
+                if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
             }
         }
         boolean partial = details.size() != cycles + failed || buys + sells + holds != evaluated;
         Instant end = now.isBefore(close) ? now : close;
-        boolean lag = last == null || last.isBefore(end.minusSeconds(300)) || last.isAfter(now);
+        boolean lag = last == null || last.isBefore(end.minusSeconds(300)) || last.isAfter(now)
+                || (!details.isEmpty() && details.getLast().end().isAfter(now));
         String status = cycles + failed == 0 ? "NO_DATA" : lag ? "DELAYED" : partial ? "PARTIAL" : "OBSERVED";
         String explanation;
-        if (cycles + failed == 0) explanation = "No cycle telemetry yet.";
-        else if (evaluated == 0) explanation = "No strategy evaluations recorded. Check cycle stops and rejected bars.";
-        else if (attempts > 0) explanation = "Buy submission attempted. Check Alpaca for order status and fills.";
-        else if (holds == evaluated) explanation = "All recorded evaluations returned HOLD.";
-        else if (details.isEmpty()) explanation = "Buy and sell counts unavailable for these cycles.";
-        else if (buys == 0) explanation = "No BUY signal in the detailed cycles.";
-        else explanation = "BUY signals recorded without a submission attempt in the detailed cycles.";
+        String entryObservation;
+        if (cycles + failed == 0) { explanation = "No cycle telemetry yet."; entryObservation = "NO_DATA"; }
+        else if (details.isEmpty()) { explanation = "Buy and sell counts unavailable for these cycles."; entryObservation = "UNKNOWN"; }
+        else if (lag) { explanation = "Cycle telemetry is delayed. Recorded evidence may no longer represent current activity."; entryObservation = "DELAYED"; }
+        else if (partial) { explanation = "Partial cycle coverage; signal and submission counts describe only recorded evidence."; entryObservation = "PARTIAL"; }
+        else if (evaluated == 0) { explanation = "No strategy evaluations recorded. Check cycle stops and rejected bars."; entryObservation = "NO_EVALUATIONS"; }
+        else if (attempts > 0) { explanation = "Buy submission attempted. Check Alpaca for order status and fills."; entryObservation = "BUY_ATTEMPT_RECORDED"; }
+        else if (holds == evaluated) { explanation = "All recorded evaluations returned HOLD."; entryObservation = "ALL_HOLD"; }
+        else if (buys == 0) { explanation = "No BUY signal in the detailed cycles."; entryObservation = "NO_BUY_SIGNAL_RECORDED"; }
+        else { explanation = "BUY signals recorded without a submission attempt in the detailed cycles."; entryObservation = "BUY_WITHOUT_ATTEMPT_RECORDED"; }
         if (attempts == 0 && (evaluated == 0 || buys > 0)) {
             var counts = evaluated == 0 && !stops.isEmpty() ? stops : rejects;
             if (!counts.isEmpty()) {
@@ -76,7 +109,11 @@ public final class SessionDiagnostics {
         result.put("buyAttempts", details.isEmpty() ? null : attempts);
         result.put("cycleStops", stops);
         result.put("rejections", rejects);
-        result.put("lastOutcome", details.isEmpty() ? null : details.getLast().outcome());
+        result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));
+        result.put("entryObservation", entryObservation);
+        // This GET endpoint is anonymous. Even ratios or coarse utilization bands are
+        // private account evidence, not suitable for persistence by public diagnostics.
+        result.put("capitalUtilizationAvailable", false);
         result.put("explanation", explanation);
         if (!now.isBefore(close)) result.put("postClose", postClose(db, broker, close, now));
         return result;

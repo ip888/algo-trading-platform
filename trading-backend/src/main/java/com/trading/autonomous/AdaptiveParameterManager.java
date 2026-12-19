@@ -2,6 +2,7 @@ package com.trading.autonomous;
 
 import com.trading.config.Config;
 import com.trading.persistence.TradeDatabase;
+import com.trading.risk.CapitalAllocation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -105,9 +106,12 @@ public class AdaptiveParameterManager {
             logger.info("   Win Rate: {}%", String.format("%.1f", stats.winRate() * 100));
             logger.info("   Total P&L: ${}", String.format("%.2f", stats.totalPnL()));
             
-            // Adjust based on performance
-            adjustKellyFraction(stats);
-            adjustPositionLimits(stats);
+            // Respect an explicit fixed-policy opt-out from sizing adaptation.
+            // Timeframe tuning is an independent existing feature.
+            if (config.isPositionSizingAutoTuningEnabled()) {
+                adjustKellyFraction(stats);
+                adjustPositionLimits(stats);
+            }
             adjustTimeframeRequirements(stats, newTrades);
             
             // Update tracking
@@ -131,13 +135,15 @@ public class AdaptiveParameterManager {
         
         if (winRate >= HIGH_WIN_RATE && profitable) {
             // Excellent performance - increase aggressiveness
-            adaptiveKellyFraction = Math.min(0.30, adaptiveKellyFraction + 0.05);
+            adaptiveKellyFraction = boundedKelly(Math.max(oldKelly,
+                Math.min(0.30, oldKelly + 0.05)));
             logger.info("📈 Kelly Fraction INCREASED: {} → {} (Win Rate: {}%)",
                 String.format("%.2f", oldKelly), String.format("%.2f", adaptiveKellyFraction), String.format("%.1f", winRate * 100));
                 
         } else if (winRate >= GOOD_WIN_RATE && profitable) {
             // Good performance - slight increase
-            adaptiveKellyFraction = Math.min(0.25, adaptiveKellyFraction + 0.02);
+            adaptiveKellyFraction = boundedKelly(Math.max(oldKelly,
+                Math.min(0.25, oldKelly + 0.02)));
             logger.info("📈 Kelly Fraction increased: {} → {} (Win Rate: {}%)",
                 String.format("%.2f", oldKelly), String.format("%.2f", adaptiveKellyFraction), String.format("%.1f", winRate * 100));
                 
@@ -148,13 +154,15 @@ public class AdaptiveParameterManager {
                 
         } else if (winRate >= LOW_WIN_RATE) {
             // Below target - decrease slightly
-            adaptiveKellyFraction = Math.max(0.15, adaptiveKellyFraction - 0.03);
+            adaptiveKellyFraction = boundedKelly(Math.min(oldKelly,
+                Math.max(0.15, oldKelly - 0.03)));
             logger.warn("📉 Kelly Fraction decreased: {} → {} (Win Rate: {}%)",
                 String.format("%.2f", oldKelly), String.format("%.2f", adaptiveKellyFraction), String.format("%.1f", winRate * 100));
                 
         } else {
             // Poor performance - significant decrease
-            adaptiveKellyFraction = Math.max(0.10, adaptiveKellyFraction - 0.05);
+            adaptiveKellyFraction = boundedKelly(Math.min(oldKelly,
+                Math.max(0.10, oldKelly - 0.05)));
             logger.warn("⚠️  Kelly Fraction DECREASED: {} → {} (Win Rate: {}%)",
                 String.format("%.2f", oldKelly), String.format("%.2f", adaptiveKellyFraction), String.format("%.1f", winRate * 100));
         }
@@ -169,7 +177,8 @@ public class AdaptiveParameterManager {
         
         if (winRate >= HIGH_WIN_RATE) {
             // High win rate - allow larger positions
-            adaptiveMaxPositionPercent = Math.min(0.25, adaptiveMaxPositionPercent + 0.02);
+            adaptiveMaxPositionPercent = boundedMax(Math.max(oldMax,
+                Math.min(0.25, oldMax + 0.02)));
             logger.info("📈 Max Position increased: {}% → {}%",
                 String.format("%.0f", oldMax * 100), String.format("%.0f", adaptiveMaxPositionPercent * 100));
                 
@@ -179,7 +188,8 @@ public class AdaptiveParameterManager {
             
         } else {
             // Low win rate - reduce position sizes
-            adaptiveMaxPositionPercent = Math.max(0.10, adaptiveMaxPositionPercent - 0.03);
+            adaptiveMaxPositionPercent = boundedMax(Math.min(oldMax,
+                Math.max(0.10, oldMax - 0.03)));
             logger.warn("📉 Max Position decreased: {}% → {}%",
                 String.format("%.0f", oldMax * 100), String.format("%.0f", adaptiveMaxPositionPercent * 100));
         }
@@ -220,18 +230,28 @@ public class AdaptiveParameterManager {
         }
     }
     
-    /**
-     * Get current adaptive Kelly Fraction (overrides config).
-     */
+    private double boundedKelly(double candidate) {
+        return CapitalAllocation.boundedFraction(config.getPositionSizingKellyFraction(), candidate);
+    }
+
+    private double boundedMax(double candidate) {
+        return CapitalAllocation.boundedFraction(config.getPositionSizingMaxPercent(), candidate);
+    }
+
+    /** Current Kelly fraction, never above the configured ceiling. */
     public double getAdaptiveKellyFraction() {
-        return adaptiveKellyFraction;
+        return config.isPositionSizingAutoTuningEnabled()
+            ? boundedKelly(adaptiveKellyFraction)
+            : boundedKelly(config.getPositionSizingKellyFraction());
     }
     
     /**
-     * Get current adaptive max position percent (overrides config).
+     * Current position cap, never above the configured ceiling.
      */
     public double getAdaptiveMaxPositionPercent() {
-        return adaptiveMaxPositionPercent;
+        return config.isPositionSizingAutoTuningEnabled()
+            ? boundedMax(adaptiveMaxPositionPercent)
+            : boundedMax(config.getPositionSizingMaxPercent());
     }
     
     /**
@@ -269,3 +289,4 @@ public class AdaptiveParameterManager {
         evaluateAndAdjust();
     }
 }
+

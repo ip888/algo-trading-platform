@@ -215,7 +215,7 @@ class ReleaseGatesTest(unittest.TestCase):
     @patch("release.intraday_hotfix", side_effect=lambda recovery=False: not recovery)
     @patch("release.time.sleep")
     def test_hotfix_waits_only_for_known_transient_journal(self, sleep, mode):
-        good = self.wait_sample(alpaca_market_open=True)
+        good = self.wait_sample(alpaca_market_open=True, session_start_verified=True)
         pending = {**good, "db_broker_intents_clear": False}
         with patch.object(release, "credentials", return_value=("t", [self.machine()])), patch.object(
                 release, "execute", side_effect=[pending, good]) as run:
@@ -757,6 +757,50 @@ class ReleaseGatesTest(unittest.TestCase):
             self.check_verify_cycle_gate(intent_failure={"db_open_trades_clear": value},
                                          error="no unreconciled or unknown SQLite trade status")
 
+    def test_intraday_requires_empty_history_or_matching_checkpoint(self):
+        import ast
+        from datetime import datetime, timezone
+        source = Path(release.__file__).with_name("production_readonly.py").read_text()
+        fn = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
+                  and node.name == "assess_session_start")
+        ns = {"datetime": datetime, "timezone": timezone}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "risk-preflight", "exec"), ns)
+        check = ns["assess_session_start"]
+        a = dict(id="demo", status="ACTIVE", trading_blocked=False, account_blocked=False,
+                 last_equity="100", cash="100.00", equity="100")
+        clock = {"timestamp":"2026-12-21T14:30:00-05:00"}
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("CREATE TABLE trades(broker,status,entry_time,exit_time);"
+                             "CREATE TABLE broker_entry_intents(broker,updated_at);"
+                             "CREATE TABLE broker_exit_intents(broker,created_at);"
+                             "CREATE TABLE session_risk_checkpoints(broker,account,day);"
+                             "CREATE TABLE session_risk_trips(broker,trading_date);")
+            def empty(path):
+                self.assertIn("after=2026-12-21T04:59:59Z", path)
+                return []
+            self.assertTrue(check(empty, a, clock, db))
+            self.assertFalse(check(empty, dict(a, cash="99"), clock, db))
+            db.execute("INSERT INTO trades VALUES ('alpaca','CLOSED','2026-12-18T15:30:00Z','2026-12-18T17:00:00Z')")
+            self.assertTrue(check(empty, a, clock, db))
+            db.execute("INSERT INTO broker_entry_intents VALUES ('alpaca','2026-12-21T05:00:00Z')")
+            self.assertFalse(check(empty, a, clock, db))
+            for evidence in (None, {}, [1]):
+                for endpoint in ("orders", "activities"):
+                    self.assertFalse(check(lambda p: evidence if endpoint in p else [], a, clock, db))
+            db.execute("INSERT INTO session_risk_checkpoints VALUES ('alpaca','demo','2026-12-21')")
+            self.assertTrue(check(None, a, clock, db))
+            self.assertFalse(check(None, dict(a, id="other"), clock, db))
+            db.execute("INSERT INTO session_risk_trips VALUES ('alpaca','2026-12-21')")
+            self.assertFalse(check(None, a, clock, db))
+
+    def test_healthy_heartbeat_cannot_mask_an_entry_block(self):
+        for state in (None, True, "BLOCKED", "OPEN_READY", "EVALUATING", "NOT_TESTED"):
+            self.check_verify_cycle_gate(intent_failure={"entry_state": state}, error="Trading readiness")
+        with patch("release.intraday_hotfix", return_value=True):
+            for state in (None, "NEXT_SESSION_PENDING", "PREOPEN_ARMED", "BLOCKED"):
+                self.check_verify_cycle_gate(recovery=True, intent_failure={"entry_state": state},
+                                             error="Trading readiness")
+
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()
 
@@ -789,6 +833,7 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy["alpaca_market_open"] = False
         healthy["alpaca_clock_fresh"] = True
         clock = [0]
+        healthy["entry_state"] = "OPEN_READY" if recovery else "NEXT_SESSION_PENDING"
         completed_at = [0, 10, 10, 10, 50, 65]
         if closed_recovery:
             healthy.update(db_recovery_readable=True, db_intents_terminal=True,
@@ -802,7 +847,8 @@ class ReleaseGatesTest(unittest.TestCase):
         def read_probe(token, current_machine, source):
             if source == "unlock":
                 self.assertEqual(len(completed_at), len(sampled))
-                return {"maintenance_released": True}
+                return {"maintenance_released": True, "operator_pause_preserved": False,
+                        "evaluation_confirmed": recovery}
             self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", source)
             if intent_failure is not None:
                 # The two healthy completed cycles at 15 and 30 seconds cannot

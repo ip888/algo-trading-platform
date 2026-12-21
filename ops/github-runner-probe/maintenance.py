@@ -82,7 +82,10 @@ if MODE=='prepare':
 elif MODE=='complete':
     state=json.loads(marker.read_text())
     if state.get('deployment_id')!=DEPLOYMENT_ID:raise ValueError('Maintenance owner mismatch')
-    if api('/api/health').get('status')!='healthy':raise ValueError('Bot is not healthy')
+    health=api('/api/health')
+    entry=health.get('releaseEntryState')
+    if health.get('status')!='healthy' or entry not in ('OPEN_READY','PREOPEN_ARMED','NEXT_SESSION_PENDING'):
+        raise ValueError('Bot entry readiness was lost')
     # Maintain the in-memory pause while removing its persistent counterpart.
     api('/api/trading/pause','POST')
     marker.unlink()
@@ -91,6 +94,17 @@ elif MODE=='complete':
     if actual.get('paused') is not state['was_paused'] or actual.get('maintenance') is not False:
         raise ValueError('Expected pause state not restored')
     result={'completed':True,'maintenance_released':True,'operator_pause_preserved':state['was_paused']}
+    if entry=='OPEN_READY' and not state['was_paused']:
+        # A maintenance cycle cannot have evaluated a strategy. Require a real resumed cycle.
+        deadline=time.monotonic()+42
+        result['evaluation_confirmed']=False
+        while time.monotonic()<deadline:
+            time.sleep(2)
+            resumed=api('/api/health')
+            if resumed.get('status')=='healthy' and resumed.get('releaseEntryState')=='EVALUATING':
+                pause=api('/api/trading/paused')
+                result['evaluation_confirmed']=pause.get('paused') is False and pause.get('maintenance') is False
+                break
 else:
     raise ValueError('Unknown maintenance operation')
 print(json.dumps(result))

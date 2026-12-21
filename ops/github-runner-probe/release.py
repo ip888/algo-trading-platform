@@ -255,6 +255,20 @@ def check_archive(token, machine, source, owner, backup_id):
         fail("Reviewed archive could not be verified")
 
 
+def prepare_source(source):
+    if intraday_hotfix():
+        return source.replace("check_session_start = False", "check_session_start = True", 1)
+    return source
+
+
+def require_handoff(result):
+    require_prepare_state(result, handoff=True)
+    if result.get("alpaca_market_open") is True:
+        if result.get("session_start_verified") is not True:
+            fail("Intraday baseline cannot be established safely")
+        require_prepare_state(result)
+
+
 def await_preflight(token, machines, source):
     """Bounded read-only wait before maintenance. Never start a stopped bot."""
     first, volume = _single_machine(machines)
@@ -299,7 +313,7 @@ def await_preflight(token, machines, source):
             require_health(initial)
             print("release_phase=waiting_for_flat", flush=True)
             continue
-        require_prepare_state(initial, handoff=True)
+        require_handoff(initial)
         return token, machine, volume
     fail("Preflight did not finish before maintenance")
 
@@ -309,7 +323,7 @@ def prepare():
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Exact release SHA is required")
     token, machines = credentials()
-    source = Path(__file__).with_name("production_readonly.py").read_text()
+    source = prepare_source(Path(__file__).with_name("production_readonly.py").read_text())
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
     # Explicit recovery carries readable journals across the paused restart.
@@ -329,7 +343,7 @@ def prepare():
     # Exposure and market status may change while completed cycles drain.
     checked = execute(token, machine, owned_probe_source(source, maintenance_id))
     print("release_phase=after_drain", flush=True)
-    require_prepare_state(checked, handoff=True)
+    require_handoff(checked)
     require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
@@ -372,10 +386,19 @@ def predeploy():
     if machine["id"] != state["machine"] or volume != state["volume"]:
         fail("Machine or persistent volume changed unexpectedly")
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    source = owned_probe_source(source, state.get("deployment_id"))
+    source = owned_probe_source(prepare_source(source), state.get("deployment_id"))
     checked = execute(token, machine, source)
-    require_prepare_state(checked, handoff=True)
+    require_handoff(checked)
     require_maintenance_hold(checked)
+
+
+def require_entry_readiness(result):
+    state = result.get("entry_state")
+    if result.get("alpaca_market_open") is True and state == "OPEN_READY":
+        return
+    if result.get("alpaca_market_open") is False and state in ("PREOPEN_ARMED", "NEXT_SESSION_PENDING"):
+        return
+    fail("Trading readiness missing or inconsistent with the broker clock")
 
 
 def verify():
@@ -408,6 +431,7 @@ def verify():
             checked=execute(token,machine,source)
             require_prepare_state(checked)
             require_maintenance_hold(checked)
+            require_entry_readiness(checked)
             # Count each completed heartbeat at most once, even if a healthy
             # endpoint returns the same cycle throughout several polls.
             try:
@@ -421,16 +445,26 @@ def verify():
                 finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
                 if finished.get('maintenance_released') is not True:
                     fail('Maintenance completion was not confirmed')
+                if finished.get("operator_pause_preserved") is not False:
+                    fail("Operator pause preserved or unknown, trading activation not confirmed")
+                if checked["entry_state"] == "OPEN_READY" and finished.get("evaluation_confirmed") is not True:
+                    fail("Maintenance released but no fresh strategy evaluation was observed")
                 print(json.dumps({"release_verified": True, "stable_health_samples": consecutive,
+                                  "entry_state": checked["entry_state"],
+                                  "evaluation_confirmed": finished.get("evaluation_confirmed") is True,
                                   "maintenance_released": True,
                                   "operator_pause_preserved": finished.get("operator_pause_preserved"),
                                   "image_digest_verified": True, "persistent_volume_verified": True}))
                 return
         except ReleaseGateError as error:
+            if consecutive >= required_cycles:
+                raise  # Never retry maintenance completion after a possibly successful handoff.
             last_gate=str(error)
             consecutive = 0
             verifying_since = time.monotonic()
         except RuntimeError:
+            if consecutive >= required_cycles:
+                raise
             last_gate='Production verification request did not complete'
             consecutive = 0
             verifying_since = time.monotonic()

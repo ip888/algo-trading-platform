@@ -36,6 +36,52 @@ def only_retired_open_rows(db):
         )
     """).fetchone()[0] == 1
 
+def assess_session_start(get, account, clock, db):
+    """Preflight only. Never start a release on an unprovable intraday baseline."""
+    from decimal import Decimal
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    if (account.get('status') != 'ACTIVE' or account.get('trading_blocked') is not False
+            or account.get('account_blocked') is not False or not isinstance(account.get('id'), str)
+            or not account['id'].strip()):
+        return False
+    moment = datetime.fromisoformat(clock['timestamp'].replace('Z', '+00:00'))
+    try:
+        local = moment.astimezone(ZoneInfo('America/New_York'))
+    except ZoneInfoNotFoundError:
+        # UTC midnight includes extra history before the NY day during the regular session.
+        local = moment.astimezone(timezone.utc)
+    day = local.date().isoformat()
+    if db.execute("SELECT 1 FROM session_risk_trips WHERE broker='alpaca' AND trading_date=?", (day,)).fetchone():
+        return False
+    rows = db.execute("SELECT account FROM session_risk_checkpoints WHERE broker='alpaca' AND day=?", (day,)).fetchall()
+    if rows:
+        return rows == [(account['id'],)]
+    baseline = Decimal(str(account['last_equity']))
+    if not baseline.is_finite() or baseline <= 0 or any(
+            Decimal(str(account[k])) != baseline for k in ('equity','cash')):
+        return False
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    cutoff = start.isoformat()
+    # Mirror the application's insert-only predicate before entering maintenance.
+    if db.execute("""
+        SELECT 1 FROM trades WHERE lower(trim(broker)) IS NOT 'tradier' AND
+          (status IS NULL OR status NOT IN ('CLOSED','CANCELLED')
+           OR julianday(entry_time) IS NULL OR julianday(entry_time)>=julianday(?)
+           OR (exit_time IS NOT NULL AND (julianday(exit_time) IS NULL OR julianday(exit_time)>=julianday(?))))
+        UNION ALL SELECT 1 FROM broker_entry_intents WHERE broker='alpaca' COLLATE NOCASE
+          AND (julianday(updated_at) IS NULL OR julianday(updated_at)>=julianday(?))
+        UNION ALL SELECT 1 FROM broker_exit_intents WHERE broker='alpaca' COLLATE NOCASE
+          AND (julianday(created_at) IS NULL OR julianday(created_at)>=julianday(?))
+        LIMIT 1
+    """, (cutoff,) * 4).fetchone():
+        return False
+    after = (start-timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return (get('/v2/orders?status=all&limit=1&after='+after) == []
+            and get('/v2/account/activities?page_size=1&after='+after) == [])
+
+
+check_session_start = False
 expected_maintenance_id = None
 result = {}
 connection = None
@@ -133,6 +179,9 @@ try:
     with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:
         health = json.load(response)
         result["bot_health_endpoint_ok"] = response.status == 200 and health.get("status") == "healthy"
+        entry = health.get("releaseEntryState")
+        if entry in ("OPEN_READY", "PREOPEN_ARMED", "NEXT_SESSION_PENDING"):
+            result["entry_state"] = entry
 except Exception:
     result["bot_health_endpoint_ok"] = False
 
@@ -181,6 +230,14 @@ try:
         is_open = clock.get("is_open") if isinstance(clock, dict) else None
         result["alpaca_market_open"] = is_open if type(is_open) is bool else None
         result["alpaca_clock_fresh"] = broker_clock_fresh(clock, datetime.now(timezone.utc))
+        if check_session_start and is_open is True and result["alpaca_clock_fresh"] and result["account_flat"]:
+            try:
+                with sqlite3.connect("file:/data/trades.db?mode=ro", uri=True, timeout=5) as risk_db:
+                    risk_db.execute("PRAGMA query_only=ON")
+                    risk_db.execute("BEGIN")
+                    result["session_start_verified"] = assess_session_start(get, account, clock, risk_db)
+            except Exception:
+                result["session_start_verified"] = False
     except Exception:
         result["alpaca_market_open"] = None
         result["alpaca_clock_fresh"] = False

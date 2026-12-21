@@ -203,6 +203,9 @@ public class ProfileManager implements Runnable {
 
     private int buys, sells, attempts;
     private String cycleOutcome = "SCANNED";
+    private String releaseCandidate = "NOT_TESTED";
+    private record EntryCheck(Instant at, String state) {}
+    private volatile EntryCheck lastEntryCheck;
     private List<String> reasons = new ArrayList<>();
 
     private void observed(String reason) {
@@ -550,6 +553,7 @@ public class ProfileManager implements Runnable {
             buys = sells = attempts = 0;
             reasons.clear();
             cycleOutcome = "SCANNED";
+            releaseCandidate = "NOT_TESTED";
             evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
             boolean completed = false;
             try {
@@ -557,7 +561,82 @@ public class ProfileManager implements Runnable {
                 completed = true;
             } finally {
                 recordCycle(completed);
+                String result = evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
+                lastEntryCheck = new EntryCheck(Instant.now(), completed ? result : "BLOCKED");
             }
+        }
+    }
+
+    /** The health probe reads the last completed cycle without contacting the broker. */
+    public String releaseEntryState() {
+        var checked = lastEntryCheck;
+        if (checked == null || checked.at().isBefore(Instant.now().minusSeconds(75))
+                || com.trading.bot.TradingBot.isEmergencyTriggered()
+                || com.trading.bot.TradingBot.isHeartbeatPaused()
+                || isPortfolioStopLossHaltActive() || isMaxDrawdownHaltActive()) return "BLOCKED";
+        if ("OPEN_READY".equals(checked.state()) || "PREOPEN_ARMED".equals(checked.state())) {
+            var breaker = riskGate.circuitBreakers().get(brokerName);
+            if (breaker == null || breaker.shouldHaltEntries()) return "BLOCKED";
+        }
+        return checked.state();
+    }
+
+    private boolean deployPaused() {
+        return com.trading.bot.DeploymentMaintenance.isActive();
+    }
+
+    private boolean accountCanEnter(JsonNode account) {
+        return isCanonicalBuyIdentity(account.path("id").textValue()) && finalFundsAvailable(account)
+                && accountAmount(account, "buying_power") > 0
+                && "ACTIVE".equals(account.path("status").asText())
+                && account.path("trading_blocked").isBoolean() && !account.path("trading_blocked").booleanValue()
+                && account.path("account_blocked").isBoolean() && !account.path("account_blocked").booleanValue();
+    }
+
+    // Run before the closed-market return. Cannot scan symbols or send orders.
+    private void prepareClosedSession(boolean beforeOpen, boolean reconciled, String prefix) {
+        if (!reconciled || !config.isCircuitBreakerEnabled() || !"alpaca".equalsIgnoreCase(brokerName)) return;
+        var breaker = riskGate.circuitBreakers().get(brokerName);
+        if (breaker == null || (!beforeOpen && !deployPaused())) return;
+        try {
+            var funds = readCycleFunds(client::getAccount, () -> {});
+            var account = funds.account();
+            String id = account.path("id").textValue();
+            if (!isCanonicalBuyIdentity(id)) return;
+            if (beforeOpen) {
+                breaker.observeLiveSession(database, id, funds.equity(), true);
+                if (breaker.shouldHaltEntries()) {
+                    cycleOutcome = "PREOPEN_RISK_BLOCKED";
+                    return;
+                }
+            } else if (!breaker.reserveForNextSession(database, id)) return;
+            if (deployPaused() && accountCanEnter(account) && !exitEvaluator.urgentIncidentBlocksEntries(prefix)
+                    && !database.hasUnresolvedBrokerIntents(brokerName)
+                    && !portfolioRiskManager.shouldHaltTrading(funds.equity())
+                    && !riskManager.shouldHaltTrading(funds.equity())) {
+                releaseCandidate = beforeOpen ? "PREOPEN_ARMED" : "NEXT_SESSION_PENDING";
+            }
+        } catch (RuntimeException unavailable) {
+            cycleOutcome = "SESSION_PREPARATION_FAILED";
+            logger.warn("Session risk preparation unavailable, will retry");
+        }
+    }
+
+    private void recoverIdleDeployment(CircuitBreakerState breaker, CycleFunds funds,
+                                       boolean reconciled, String prefix) {
+        if (!reconciled || !breaker.needsIdleProof() || !deployPaused()
+                || !(client.getDelegate() instanceof com.trading.api.AlpacaClient alpaca)) return;
+        try {
+            var start = Instant.now();
+            var day = start.atZone(EOD_ET).toLocalDate();
+            if (accountCanEnter(funds.account()) && !database.hasUnresolvedBrokerIntents(brokerName)
+                    && !exitEvaluator.urgentIncidentBlocksEntries(prefix) && portfolio.getActivePositionCount() == 0
+                    && isGoodEntryTime() && alpaca.verifiedIdleDay(day, funds.account())
+                    && Instant.now().isBefore(start.plusSeconds(30)) && deployPaused() && isGoodEntryTime()) {
+                breaker.bindVerifiedIdleSession(database, funds.account().path("id").textValue(), day, funds.equity());
+            }
+        } catch (Exception unknown) {
+            logger.warn("Cannot verify idle deployment, retaining session risk hold");
         }
     }
 
@@ -683,6 +762,7 @@ public class ProfileManager implements Runnable {
             if (breaker != null) {
                 try {
                     breaker.observeLiveSession(database, sessionRiskAccountId, accountEquity, reconciliationReady);
+                    recoverIdleDeployment(breaker, funds, reconciliationReady, profilePrefix);
                 } catch (RuntimeException failure) {
                     logger.error("{} Session risk recovery failed; entries blocked for the session", profilePrefix, failure);
                 }
@@ -757,6 +837,16 @@ public class ProfileManager implements Runnable {
             return;
         }
         if (com.trading.bot.TradingBot.isTradingPaused()) {
+            // Exercise the downstream gates under maintenance without permitting a BUY.
+            if (deployPaused() && config.isCircuitBreakerEnabled() && !targetSymbols.isEmpty()
+                    && accountCanEnter(account) && !com.trading.bot.TradingBot.isHeartbeatPaused()
+                    && riskGate.circuitBreakers().get(brokerName) != null && !isAnyCircuitBreakerTripped()
+                    && !portfolioRiskManager.shouldHaltTrading(equity) && !riskManager.shouldHaltTrading(equity)
+                    && guardedRegularMarketOpen() && isGoodEntryTime()
+                    && targetSymbols.stream().filter(symbol -> !config.getSymbolBlacklist().contains(symbol.toUpperCase(Locale.ROOT)))
+                        .limit(5).anyMatch(symbol -> client.getLatestBar(symbol).filter(LiveBarQuality::usable).isPresent())) {
+                releaseCandidate = "OPEN_READY";
+            }
             logger.info("{} TRADING PAUSED — skipping new entries this cycle", profilePrefix);
             cycleOutcome = "PAUSED";
             return;
@@ -1104,6 +1194,14 @@ public class ProfileManager implements Runnable {
         return EodPhase.LIQUIDATE;
     }
 
+    static EodPhase prepareSessionPhase(EodSession session, Instant now, boolean deployment, Runnable arm) {
+        var phase = eodPhase(session, now);
+        if (phase == EodPhase.BEFORE_OPEN && (deployment || !now.isBefore(session.open().minus(Duration.ofMinutes(30))))) {
+            arm.run();
+        }
+        return phase;
+    }
+
     private boolean processScheduledEod(String profilePrefix, boolean reconciliationReady) {
         if (!config.isEodExitEnabled() || !profile.isMainProfile()) return false;
         if (!client.hasDurableSellSafety()) {
@@ -1131,15 +1229,23 @@ public class ProfileManager implements Runnable {
         }
         if (calendar.isEmpty()) {
             cycleOutcome = "MARKET_CLOSED";
+            prepareClosedSession(false, reconciliationReady, profilePrefix);
             return true;
         }
         var session = calendar.get();
         // Use a fresh instant after a potentially slow calendar call.
         now = Instant.now();
-        switch (eodPhase(session, now)) {
-            case BEFORE_OPEN -> { cycleOutcome = "MARKET_CLOSED"; return true; }
+        switch (prepareSessionPhase(session, now, deployPaused(), () -> {
+            cycleOutcome = "MARKET_CLOSED";
+            prepareClosedSession(true, reconciliationReady, profilePrefix);
+        })) {
+            case BEFORE_OPEN -> {
+                if ("SCANNED".equals(cycleOutcome)) cycleOutcome = "MARKET_CLOSED";
+                return true;
+            }
             case AFTER_CLOSE -> {
                 cycleOutcome = observeEodAfterClose(profilePrefix, date, now, reconciliationReady);
+                if ("EOD_BROKER_FLAT".equals(cycleOutcome)) prepareClosedSession(false, reconciliationReady, profilePrefix);
                 return true; // Never attempt a new EOD/ordinary exit outside the regular session.
             }
             case BEFORE_DEADLINE -> {

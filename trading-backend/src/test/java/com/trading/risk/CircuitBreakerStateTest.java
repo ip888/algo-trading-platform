@@ -50,6 +50,50 @@ class CircuitBreakerStateTest {
         }
     }
 
+    @Test void openingTransitionAndVerifiedIdleRecovery() {
+        var day = java.time.LocalDate.parse("2026-12-03");
+        try (var db = new com.trading.persistence.TradeDatabase(":memory:")) {
+            var early = premarket();
+            early.observeLiveSession(db, "acct", 1000, true);
+            assertFalse(early.shouldHaltEntries());
+            assertTrue(db.loadOwnedCheckpoint("alpaca", "acct", day).isPresent());
+            early.observeLiveSession(db, "acct", 900, true);
+            assertEquals(CircuitBreakerState.TripReason.SESSION_DRAWDOWN, early.tripReason());
+            assertFalse(early.bindVerifiedIdleSession(db, "acct", day, 900));
+        }
+        try (var db = new com.trading.persistence.TradeDatabase(":memory:")) {
+            var late = midday();
+            late.observeLiveSession(db, "acct", 1000, true);
+            assertEquals(CircuitBreakerState.TripReason.SESSION_HISTORY_UNVERIFIED, late.tripReason());
+            assertTrue(late.needsIdleProof());
+            assertFalse(late.bindVerifiedIdleSession(db, "other", day, 1000));
+            assertFalse(late.bindVerifiedIdleSession(db, "acct", day.plusDays(1), 1000));
+            assertFalse(late.bindVerifiedIdleSession(db, "acct", day, 1100));
+            assertTrue(late.shouldHaltEntries());
+            assertTrue(late.bindVerifiedIdleSession(db, "acct", day, 1000));
+            assertFalse(late.shouldHaltEntries());
+            assertFalse(late.bindVerifiedIdleSession(db, "acct", day, 1000));
+            late.recordTrade(-1);
+            assertEquals(1, db.loadOwnedCheckpoint("alpaca", "acct", day).orElseThrow().state().losses());
+        }
+    }
+
+    @Test void lateProofCannotEraseAnInterveningTripOrCheckpoint() {
+        var day = java.time.LocalDate.parse("2026-12-03");
+        for (boolean trip : new boolean[]{false, true}) {
+            try (var db = new com.trading.persistence.TradeDatabase(":memory:")) {
+                var late = midday();
+                late.observeLiveSession(db, "acct", 1000, true);
+                if (trip) db.syncSessionTrip("alpaca", "acct", day, CircuitBreakerState.TripReason.CONSECUTIVE_LOSSES);
+                else db.saveRiskCheckpoint("alpaca", "acct", day, "other",
+                        new com.trading.persistence.SessionRiskCheckpoint(1000, 990, 2));
+                assertFalse(late.bindVerifiedIdleSession(db, "acct", day, 1000));
+                assertTrue(late.shouldHaltEntries());
+                if (!trip) assertEquals(2, db.loadOwnedCheckpoint("alpaca", "acct", day).orElseThrow().state().losses());
+            }
+        }
+    }
+
     private CircuitBreakerState premarket() {
         return new CircuitBreakerState(3, 0.05, java.time.Clock.fixed(
                 java.time.Instant.parse("2026-12-03T13:00:00Z"), java.time.ZoneOffset.UTC));

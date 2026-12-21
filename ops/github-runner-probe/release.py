@@ -442,13 +442,19 @@ def verify():
                 consecutive += 1
                 verifying_since = time.monotonic()
             if consecutive >= required_cycles:
+                handoff_started = time.time()
                 finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
                 if finished.get('maintenance_released') is not True:
                     fail('Maintenance completion was not confirmed')
                 if finished.get("operator_pause_preserved") is not False:
                     fail("Operator pause preserved or unknown, trading activation not confirmed")
                 if checked["entry_state"] == "OPEN_READY" and finished.get("evaluation_confirmed") is not True:
-                    fail("Maintenance released but no fresh strategy evaluation was observed")
+                    # The machine exec is bounded to 60s. Keep waiting outside that mutation,
+                    # using only the public diagnostics of this specific service.
+                    from verify_resume import wait_for_evaluation
+                    if not wait_for_evaluation(handoff_started):
+                        fail("Maintenance released but no fresh strategy evaluation was observed")
+                    finished["evaluation_confirmed"] = True
                 print(json.dumps({"release_verified": True, "stable_health_samples": consecutive,
                                   "entry_state": checked["entry_state"],
                                   "evaluation_confirmed": finished.get("evaluation_confirmed") is True,

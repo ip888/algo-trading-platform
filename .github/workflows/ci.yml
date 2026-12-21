@@ -79,10 +79,34 @@ jobs:
     name: Build release image
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      acceptance_only: ${{ steps.scope.outputs.acceptance_only }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+      - name: Distinguish acceptance tooling from an application rollout
+        id: scope
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PREVIOUS: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          previous = os.environ['PREVIOUS']
+          parent = subprocess.check_output(['git', 'rev-parse', 'HEAD^']).decode().strip()
+          only = False
+          if previous == parent:
+              files = set(subprocess.check_output(['git','diff','--no-renames','--name-only','-z',parent,'HEAD']).split(b'\0')) - {b''}
+              allowed = {b'.github/workflows/ci.yml', b'ops/github-runner-probe/release.py',
+                         b'ops/github-runner-probe/test_release.py', b'ops/github-runner-probe/verify_resume.py',
+                         b'ops/github-runner-probe/test_verify_resume.py'}
+              only = b'ops/github-runner-probe/verify_resume.py' in files and files <= allowed
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('acceptance_only=' + str(only).lower(), file=out)
+          PY
       - name: Test operational scripts
         run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
       - name: Build the release image without broker credentials
@@ -100,10 +124,21 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  production-acceptance:
+    name: Verify running production without restarting the Machine
+    needs: [java-tests, dashboard-tests, container-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.container-build.outputs.acceptance_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm a new live evaluation with maintenance released
+        run: python3 ops/github-runner-probe/verify_resume.py
+
   production-deploy:
     name: Deploy and verify production
     needs: [java-tests, dashboard-tests, container-build]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.container-build.outputs.acceptance_only == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:

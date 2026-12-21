@@ -1064,17 +1064,28 @@ public class ProfileManager implements Runnable {
             logger.debug("{} Could not check rebalancing: {}", profilePrefix, e.getMessage());
         }
         
-        // Broadcast updates for dashboard widgets
-        broadcastProfileUpdate(equity);
-        // Broadcast account data (equity, buying power, profit targets from config)
-        broadcastAccountData(equity);
-        // Broadcast system status and market analysis for dashboard
-        broadcastSystemStatus(isMarketOpen, currentVix);
-        broadcastMarketAnalysis();  // Populate Asset Rankings widget
-        
-        // Broadcast Real-Time Focus Dashboard data
-        broadcastBotStatusData(isMarketOpen, currentVix);
-        broadcastProfitTargetsData();
+        // Only UI work below. Never gate order management or reconciliation on a viewer.
+        double dashboardVix = currentVix;
+        try {
+            publishDashboard(TradingWebSocketHandler.getConnectedClients(),
+                    () -> marketAnalyzer.analyze(portfolio.getSymbols()),
+                    analysis -> {
+                        broadcastProfileUpdate(equity);
+                        double dashboardBuyingPower = broadcastAccountData(equity);
+                        broadcastSystemStatus(isMarketOpen, dashboardVix, analysis, dashboardBuyingPower);
+                        broadcastMarketAnalysis(analysis);
+                        broadcastBotStatusData(isMarketOpen, dashboardVix);
+                        broadcastProfitTargetsData();
+                    });
+        } catch (Exception e) {
+            logger.debug("[{}] Dashboard refresh failed", profile.name(), e);
+        }
+    }
+
+    static void publishDashboard(int viewers,
+            java.util.function.Supplier<MarketAnalyzer.MarketAnalysis> snapshot,
+            java.util.function.Consumer<MarketAnalyzer.MarketAnalysis> publish) {
+        if (viewers > 0) publish.accept(snapshot.get());
     }
     
     // Resolve a broker calendar row, preserving the configured lead time on early closes.
@@ -1360,9 +1371,8 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private void broadcastMarketAnalysis() {
+    private void broadcastMarketAnalysis(MarketAnalyzer.MarketAnalysis analysis) {
         try {
-            var analysis = marketAnalyzer.analyze(portfolio.getSymbols());
             var assetScores = analysis.assetScores();
             
             // Broadcast individual symbol updates for Asset Rankings widget
@@ -1386,21 +1396,13 @@ public class ProfileManager implements Runnable {
     }
 
     
-    private void broadcastSystemStatus(boolean isMarketOpen, double currentVix) {
+    private void broadcastSystemStatus(boolean isMarketOpen, double currentVix,
+                                       MarketAnalyzer.MarketAnalysis analysis, double buyingPower) {
         try {
-            var analysis = marketAnalyzer.analyze(portfolio.getSymbols());
             var stats = database.getTradeStatistics();
             boolean volatilityOk = currentVix < 30.0;
             
-            // Fetch current buying power from Alpaca
-            double buyingPower = 0.0;
-            try {
-                var account = client.getAccount();
-                buyingPower = account.get("buying_power").asDouble();
-            } catch (Exception e) {
-                logger.debug("[{}] Failed to fetch buying power", profile.name(), e);
-            }
-            
+
             // Broadcast system status for System Status widget
             TradingWebSocketHandler.broadcastSystemStatus(
                 isMarketOpen,
@@ -2778,12 +2780,12 @@ public class ProfileManager implements Runnable {
         );
     }
     
-    private void broadcastAccountData(double profileEquity) {
+    private double broadcastAccountData(double profileEquity) {
+        double buyingPower = 0.0;
         try {
             // Fetch TOTAL account data from Alpaca
             double totalEquity = profileEquity;
             double lastEquity = profileEquity; // Previous day's equity
-            double buyingPower = 0.0;
             double cash = 0.0;
             
             try {
@@ -2819,6 +2821,7 @@ public class ProfileManager implements Runnable {
         } catch (Exception e) {
             logger.debug("[{}] Failed to broadcast account data", profile.name(), e);
         }
+        return buyingPower;
     }
     
     public void stop() {

@@ -25,6 +25,25 @@ class SessionDiagnosticsTest {
         }
     }
 
+    @Test void scanTimingUsesObservedCompletionsAndSkipsOpeningWindow() {
+        try (var db = new TradeDatabase(dir.resolve("timing.db").toString())) {
+            var empty = SessionDiagnostics.read(db,"alpaca",open,close,open);
+            assertNull(empty.get("scannedCycles"));
+            int offset = 0;
+            for (String outcome : new String[]{"ENTRY_WINDOW","SCANNED","SCANNED","ENTRY_WINDOW","ENTRY_WINDOW"}) {
+                Instant time = open.plusSeconds(++offset * 60L);
+                db.recordEvaluationCycle("alpaca","ALPACA",time,true,0,0,0,0,0,
+                        new ScanDetail(time,0,0,0,outcome,""));
+            }
+            var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(310));
+            assertEquals(2, data.get("scannedCycles"));
+            assertEquals(open.plusSeconds(120).toString(), data.get("firstScanCompleted"));
+            assertEquals(open.plusSeconds(180).toString(), data.get("lastScanCompleted"));
+            assertEquals(open.plusSeconds(240).toString(), data.get("firstEntryWindowStopAfterScan"));
+            assertEquals(Map.of("ENTRY_WINDOW",3), data.get("cycleStops"));
+        }
+    }
+
     @Test void restartRetainsCoverageAndExcludesUnrelatedRows() {
         String file = dir.resolve("bot.db").toString();
         var db = new TradeDatabase(file);

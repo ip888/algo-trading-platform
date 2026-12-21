@@ -209,7 +209,8 @@ public class TradeDatabase implements AutoCloseable {
                   AND NOT EXISTS (SELECT 1 FROM broker_exit_intents WHERE broker='alpaca' COLLATE NOCASE
                         AND (julianday(created_at) IS NULL OR julianday(created_at)>=julianday(?)))
                   AND NOT EXISTS (SELECT 1 FROM urgent_exit_incidents WHERE broker='alpaca' COLLATE NOCASE)
-                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments)
+                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a
+                      LEFT JOIN trades t ON t.id=a.lot_id WHERE t.id IS NULL OR t.status IS NOT 'CLOSED')
                 """)) {
             if (!writer.equals(riskOwners.get(account)) || !Double.isFinite(equity) || equity <= 0) return false;
             String midnight = day.atStartOfDay(java.time.ZoneId.of("America/New_York")).toInstant().toString();

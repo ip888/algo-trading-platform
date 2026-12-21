@@ -62,6 +62,20 @@ def assess_session_start(get, account, clock, db):
             Decimal(str(account[k])) != baseline for k in ('equity','cash')):
         return False
     start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    cutoff = start.isoformat()
+    # Mirror the application's insert-only predicate before entering maintenance.
+    if db.execute("""
+        SELECT 1 FROM trades WHERE lower(trim(broker)) IS NOT 'tradier' AND
+          (status IS NULL OR status NOT IN ('CLOSED','CANCELLED')
+           OR julianday(entry_time) IS NULL OR julianday(entry_time)>=julianday(?)
+           OR (exit_time IS NOT NULL AND (julianday(exit_time) IS NULL OR julianday(exit_time)>=julianday(?))))
+        UNION ALL SELECT 1 FROM broker_entry_intents WHERE broker='alpaca' COLLATE NOCASE
+          AND (julianday(updated_at) IS NULL OR julianday(updated_at)>=julianday(?))
+        UNION ALL SELECT 1 FROM broker_exit_intents WHERE broker='alpaca' COLLATE NOCASE
+          AND (julianday(created_at) IS NULL OR julianday(created_at)>=julianday(?))
+        LIMIT 1
+    """, (cutoff,) * 4).fetchone():
+        return False
     after = (start-timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
     return (get('/v2/orders?status=all&limit=1&after='+after) == []
             and get('/v2/account/activities?page_size=1&after='+after) == [])

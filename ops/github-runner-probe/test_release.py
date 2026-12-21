@@ -770,13 +770,20 @@ class ReleaseGatesTest(unittest.TestCase):
                  last_equity="100", cash="100.00", equity="100")
         clock = {"timestamp":"2026-12-21T14:30:00-05:00"}
         with sqlite3.connect(":memory:") as db:
-            db.executescript("CREATE TABLE session_risk_checkpoints(broker,account,day);"
+            db.executescript("CREATE TABLE trades(broker,status,entry_time,exit_time);"
+                             "CREATE TABLE broker_entry_intents(broker,updated_at);"
+                             "CREATE TABLE broker_exit_intents(broker,created_at);"
+                             "CREATE TABLE session_risk_checkpoints(broker,account,day);"
                              "CREATE TABLE session_risk_trips(broker,trading_date);")
             def empty(path):
                 self.assertIn("after=2026-12-21T04:59:59Z", path)
                 return []
             self.assertTrue(check(empty, a, clock, db))
             self.assertFalse(check(empty, dict(a, cash="99"), clock, db))
+            db.execute("INSERT INTO trades VALUES ('alpaca','CLOSED','2026-12-18T15:30:00Z','2026-12-18T17:00:00Z')")
+            self.assertTrue(check(empty, a, clock, db))
+            db.execute("INSERT INTO broker_entry_intents VALUES ('alpaca','2026-12-21T05:00:00Z')")
+            self.assertFalse(check(empty, a, clock, db))
             for evidence in (None, {}, [1]):
                 for endpoint in ("orders", "activities"):
                     self.assertFalse(check(lambda p: evidence if endpoint in p else [], a, clock, db))

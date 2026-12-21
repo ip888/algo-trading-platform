@@ -378,6 +378,15 @@ def predeploy():
     require_maintenance_hold(checked)
 
 
+def require_entry_readiness(result):
+    state = result.get("entry_state")
+    if result.get("alpaca_market_open") is True and state == "OPEN_READY":
+        return
+    if result.get("alpaca_market_open") is False and state in ("PREOPEN_ARMED", "NEXT_SESSION_PENDING"):
+        return
+    fail("Trading readiness missing or inconsistent with the broker clock")
+
+
 def verify():
     state = json.loads(STATE.read_text())
     expected = os.environ.get("EXPECTED_IMAGE", "")
@@ -408,6 +417,7 @@ def verify():
             checked=execute(token,machine,source)
             require_prepare_state(checked)
             require_maintenance_hold(checked)
+            require_entry_readiness(checked)
             # Count each completed heartbeat at most once, even if a healthy
             # endpoint returns the same cycle throughout several polls.
             try:
@@ -421,16 +431,26 @@ def verify():
                 finished=execute(token,machine,maintenance_source('complete',state['deployment_id']))
                 if finished.get('maintenance_released') is not True:
                     fail('Maintenance completion was not confirmed')
+                if finished.get("operator_pause_preserved") is not False:
+                    fail("Operator pause preserved or unknown, trading activation not confirmed")
+                if checked["entry_state"] == "OPEN_READY" and finished.get("evaluation_confirmed") is not True:
+                    fail("Maintenance released but no fresh strategy evaluation was observed")
                 print(json.dumps({"release_verified": True, "stable_health_samples": consecutive,
+                                  "entry_state": checked["entry_state"],
+                                  "evaluation_confirmed": finished.get("evaluation_confirmed") is True,
                                   "maintenance_released": True,
                                   "operator_pause_preserved": finished.get("operator_pause_preserved"),
                                   "image_digest_verified": True, "persistent_volume_verified": True}))
                 return
         except ReleaseGateError as error:
+            if consecutive >= required_cycles:
+                raise  # Never retry maintenance completion after a possibly successful handoff.
             last_gate=str(error)
             consecutive = 0
             verifying_since = time.monotonic()
         except RuntimeError:
+            if consecutive >= required_cycles:
+                raise
             last_gate='Production verification request did not complete'
             consecutive = 0
             verifying_since = time.monotonic()

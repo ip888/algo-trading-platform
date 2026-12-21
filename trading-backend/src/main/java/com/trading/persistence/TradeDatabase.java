@@ -192,6 +192,43 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /** Insert only. Never replace an existing baseline, trip, or evidence of trading. */
+    public boolean insertIdleRiskCheckpoint(String account, java.time.LocalDate day, String writer, double equity) {
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                INSERT INTO session_risk_checkpoints (broker, account, day, baseline, low, losses, writer)
+                SELECT 'alpaca', ?, ?, ?, ?, 0, ?
+                WHERE NOT EXISTS (SELECT 1 FROM session_risk_trips WHERE broker='alpaca' AND trading_date=?)
+                  AND NOT EXISTS (SELECT 1 FROM session_risk_checkpoints WHERE broker='alpaca' AND day=?)
+                  AND NOT EXISTS (SELECT 1 FROM active_trades WHERE
+                        status IS NULL OR status NOT IN ('CLOSED','CANCELLED')
+                        OR julianday(entry_time) IS NULL OR julianday(entry_time)>=julianday(?)
+                        OR (exit_time IS NOT NULL AND (julianday(exit_time) IS NULL OR julianday(exit_time)>=julianday(?))))
+                  AND NOT EXISTS (SELECT 1 FROM broker_entry_intents WHERE broker='alpaca' COLLATE NOCASE
+                        AND (julianday(updated_at) IS NULL OR julianday(updated_at)>=julianday(?)))
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents WHERE broker='alpaca' COLLATE NOCASE
+                        AND (julianday(created_at) IS NULL OR julianday(created_at)>=julianday(?)))
+                  AND NOT EXISTS (SELECT 1 FROM urgent_exit_incidents WHERE broker='alpaca' COLLATE NOCASE)
+                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments)
+                """)) {
+            if (!writer.equals(riskOwners.get(account)) || !Double.isFinite(equity) || equity <= 0) return false;
+            String midnight = day.atStartOfDay(java.time.ZoneId.of("America/New_York")).toInstant().toString();
+            stmt.setString(1, account);
+            stmt.setString(2, day.toString());
+            stmt.setDouble(3, equity);
+            stmt.setDouble(4, equity);
+            stmt.setString(5, writer);
+            stmt.setString(6, day.toString());
+            stmt.setString(7, day.toString());
+            for (int i = 8; i <= 11; i++) stmt.setString(i, midnight);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Idle session checkpoint unavailable", e);
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     public void saveRiskCheckpoint(String broker, String account, java.time.LocalDate date, String writer, SessionRiskCheckpoint state) {
         long stamp = lock.writeLock();
         try (var stmt = connection.prepareStatement("""

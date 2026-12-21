@@ -757,6 +757,14 @@ class ReleaseGatesTest(unittest.TestCase):
             self.check_verify_cycle_gate(intent_failure={"db_open_trades_clear": value},
                                          error="no unreconciled or unknown SQLite trade status")
 
+    def test_healthy_heartbeat_cannot_mask_an_entry_block(self):
+        for state in (None, True, "BLOCKED", "OPEN_READY", "EVALUATING", "NOT_TESTED"):
+            self.check_verify_cycle_gate(intent_failure={"entry_state": state}, error="Trading readiness")
+        with patch("release.intraday_hotfix", return_value=True):
+            for state in (None, "NEXT_SESSION_PENDING", "PREOPEN_ARMED", "BLOCKED"):
+                self.check_verify_cycle_gate(recovery=True, intent_failure={"entry_state": state},
+                                             error="Trading readiness")
+
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()
 
@@ -789,6 +797,7 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy["alpaca_market_open"] = False
         healthy["alpaca_clock_fresh"] = True
         clock = [0]
+        healthy["entry_state"] = "OPEN_READY" if recovery else "NEXT_SESSION_PENDING"
         completed_at = [0, 10, 10, 10, 50, 65]
         if closed_recovery:
             healthy.update(db_recovery_readable=True, db_intents_terminal=True,
@@ -802,7 +811,8 @@ class ReleaseGatesTest(unittest.TestCase):
         def read_probe(token, current_machine, source):
             if source == "unlock":
                 self.assertEqual(len(completed_at), len(sampled))
-                return {"maintenance_released": True}
+                return {"maintenance_released": True, "operator_pause_preserved": False,
+                        "evaluation_confirmed": recovery}
             self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", source)
             if intent_failure is not None:
                 # The two healthy completed cycles at 15 and 30 seconds cannot

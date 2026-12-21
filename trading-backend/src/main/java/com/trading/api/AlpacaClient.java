@@ -260,6 +260,41 @@ public final class AlpacaClient implements BrokerClient {
         }
     }
 
+    // Used only to establish a missing baseline during a paused, flat deployment.
+    // "after" is exclusive. Include midnight and reject even cancelled orders or cash movements.
+    public boolean verifiedIdleDay(LocalDate day, JsonNode initial) throws Exception {
+        String after = day.atStartOfDay(java.time.ZoneId.of("America/New_York"))
+                .toInstant().minusSeconds(1).toString();
+        if (!getPositions().isEmpty() || !getOpenOrders(null).isEmpty()) return false;
+        var orders = objectMapper.readTree(sendRequest(config.baseUrl()
+                + "/v2/orders?status=all&limit=1&after=" + after, "GET"));
+        var activities = objectMapper.readTree(sendRequest(config.baseUrl()
+                + "/v2/account/activities?page_size=1&after=" + after, "GET"));
+        return idleEvidence(initial, getAccount(), orders, activities);
+    }
+
+    static boolean idleEvidence(JsonNode initial, JsonNode current, JsonNode orders, JsonNode activities) {
+        if (orders == null || !orders.isArray() || !orders.isEmpty()
+                || activities == null || !activities.isArray() || !activities.isEmpty()
+                || initial == null || current == null || !initial.path("id").isTextual()
+                || initial.path("id").asText().isBlank() || !initial.path("id").equals(current.path("id"))) return false;
+        try {
+            var baseline = new java.math.BigDecimal(initial.path("last_equity").asText());
+            if (baseline.signum() <= 0) return false;
+            for (var sample : List.of(initial, current)) {
+                if (!"ACTIVE".equals(sample.path("status").asText())
+                        || !sample.path("account_blocked").isBoolean() || sample.path("account_blocked").booleanValue()
+                        || !sample.path("trading_blocked").isBoolean() || sample.path("trading_blocked").booleanValue()) return false;
+                for (String key : List.of("last_equity", "equity", "cash")) {
+                    if (baseline.compareTo(new java.math.BigDecimal(sample.path(key).asText())) != 0) return false;
+                }
+            }
+            return true;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
+    }
+
     public void cancelOrder(String orderId) {
         try {
             logger.info("Canceling order {}", orderId);

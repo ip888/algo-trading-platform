@@ -133,6 +133,9 @@ try:
     with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:
         health = json.load(response)
         result["bot_health_endpoint_ok"] = response.status == 200 and health.get("status") == "healthy"
+        entry = health.get("releaseEntryState")
+        if entry in ("OPEN_READY", "PREOPEN_ARMED", "NEXT_SESSION_PENDING"):
+            result["entry_state"] = entry
 except Exception:
     result["bot_health_endpoint_ok"] = False
 

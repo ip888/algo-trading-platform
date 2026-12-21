@@ -47,6 +47,7 @@ public final class CircuitBreakerState {
     private LocalDate checkpointDate;
     private LocalDate recoveryBlockedDate;
     private LocalDate unboundTradeDate;
+    private LocalDate missingBaselineDate;
     // False once this instance has adopted a checkpoint row it did not itself create (a
     // recovered/restarted process reading yesterday's — or another writer's — row for today).
     // The DB row is single-writer by design (see saveRiskCheckpoint's writer guard), so such an
@@ -224,6 +225,7 @@ public final class CircuitBreakerState {
                 checkpointAccount = account;
                 checkpointDate = today;
                 pendingClaim = null;
+                missingBaselineDate = null;
                 checkpointOwned = true;
                 if (today.equals(unboundTradeDate)) recoveryBlockedDate = today;
                 if (previous.isPresent()) {
@@ -236,7 +238,8 @@ public final class CircuitBreakerState {
                     checkpointOwned = false;
                 } else if (!java.time.LocalTime.now(clock).isBefore(java.time.LocalTime.of(9, 30))) {
                     // A flat broker cannot reconstruct the opening equity, low or loss streak.
-                    // No pending claim means no checkpoint can be written or claimed today.
+                    // Only independently verified inactivity during maintenance can seed a missing row.
+                    missingBaselineDate = today;
                     checkpointOwned = false;
                     recoveryBlockedDate = today;
                 }
@@ -272,6 +275,41 @@ public final class CircuitBreakerState {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** No network I/O under the lock. An existing checkpoint (even a stale claim) is never eligible. */
+    public boolean needsIdleProof() {
+        lock.lock();
+        try {
+            LocalDate today = LocalDate.now(clock);
+            return today.equals(missingBaselineDate) && today.equals(recoveryBlockedDate)
+                    && !today.equals(unboundTradeDate) && !checkpointOwned && pendingClaim == null
+                    && tripped == null && !equityUnavailable && consecutiveLosses == 0;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean bindVerifiedIdleSession(TradeDatabase db, String account, LocalDate day, double equity) {
+        lock.lock();
+        try {
+            if (!needsIdleProof() || !day.equals(checkpointDate) || db != sessionDatabase
+                    || !checkpointAccount.equals(account) || !validEquity(equity)
+                    || equity != sessionStartEquity || equity != sessionLowEquity
+                    || !db.reserveRiskWriter(account, checkpointWriter)
+                    || !db.insertIdleRiskCheckpoint(account, day, checkpointWriter, equity)) return false;
+            checkpointOwned = true;
+            missingBaselineDate = null;
+            syncSessionTrip(db, "alpaca", account);
+            recoveryBlockedDate = null;
+            return !shouldHaltEntries();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean reserveForNextSession(TradeDatabase db, String account) {
+        return account != null && !account.isBlank() && db.reserveRiskWriter(account, checkpointWriter);
     }
 
     private void persistObservedRisk() {

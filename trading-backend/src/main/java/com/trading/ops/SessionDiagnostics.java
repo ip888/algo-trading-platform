@@ -55,13 +55,24 @@ public final class SessionDiagnostics {
         }
         var details = snapshot.details();
         int buys = 0, sells = 0, attempts = 0;
+        Instant firstScan = null, lastScan = null, firstWindowStopAfterScan = null;
+        int scanned = 0;
         var stops = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();
         for (var row : details) {
             buys += row.buys();
             sells += row.sells();
             attempts += row.attempts();
-            if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
+            if ("SCANNED".equals(row.outcome())) {
+                if (firstScan == null) firstScan = row.end();
+                lastScan = row.end();
+                scanned++;
+            } else {
+                if ("ENTRY_WINDOW".equals(row.outcome()) && lastScan != null && firstWindowStopAfterScan == null) {
+                    firstWindowStopAfterScan = row.end();
+                }
+                stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
+            }
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
                 if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
             }
@@ -107,6 +118,11 @@ public final class SessionDiagnostics {
         result.put("buy", details.isEmpty() ? null : buys);
         result.put("sell", details.isEmpty() ? null : sells);
         result.put("buyAttempts", details.isEmpty() ? null : attempts);
+        // Observed cycle completions only. Never infer an exchange cutoff from a stop.
+        result.put("scannedCycles", details.isEmpty() ? null : scanned);
+        result.put("firstScanCompleted", firstScan == null ? null : firstScan.toString());
+        result.put("lastScanCompleted", lastScan == null ? null : lastScan.toString());
+        result.put("firstEntryWindowStopAfterScan", firstWindowStopAfterScan == null ? null : firstWindowStopAfterScan.toString());
         result.put("cycleStops", stops);
         result.put("rejections", rejects);
         result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));

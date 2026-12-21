@@ -255,6 +255,20 @@ def check_archive(token, machine, source, owner, backup_id):
         fail("Reviewed archive could not be verified")
 
 
+def prepare_source(source):
+    if intraday_hotfix():
+        return source.replace("check_session_start = False", "check_session_start = True", 1)
+    return source
+
+
+def require_handoff(result):
+    require_prepare_state(result, handoff=True)
+    if result.get("alpaca_market_open") is True:
+        if result.get("session_start_verified") is not True:
+            fail("Intraday baseline cannot be established safely")
+        require_prepare_state(result)
+
+
 def await_preflight(token, machines, source):
     """Bounded read-only wait before maintenance. Never start a stopped bot."""
     first, volume = _single_machine(machines)
@@ -299,7 +313,7 @@ def await_preflight(token, machines, source):
             require_health(initial)
             print("release_phase=waiting_for_flat", flush=True)
             continue
-        require_prepare_state(initial, handoff=True)
+        require_handoff(initial)
         return token, machine, volume
     fail("Preflight did not finish before maintenance")
 
@@ -309,7 +323,7 @@ def prepare():
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Exact release SHA is required")
     token, machines = credentials()
-    source = Path(__file__).with_name("production_readonly.py").read_text()
+    source = prepare_source(Path(__file__).with_name("production_readonly.py").read_text())
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
     # Explicit recovery carries readable journals across the paused restart.
@@ -329,7 +343,7 @@ def prepare():
     # Exposure and market status may change while completed cycles drain.
     checked = execute(token, machine, owned_probe_source(source, maintenance_id))
     print("release_phase=after_drain", flush=True)
-    require_prepare_state(checked, handoff=True)
+    require_handoff(checked)
     require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
@@ -372,9 +386,9 @@ def predeploy():
     if machine["id"] != state["machine"] or volume != state["volume"]:
         fail("Machine or persistent volume changed unexpectedly")
     source = Path(__file__).with_name("production_readonly.py").read_text()
-    source = owned_probe_source(source, state.get("deployment_id"))
+    source = owned_probe_source(prepare_source(source), state.get("deployment_id"))
     checked = execute(token, machine, source)
-    require_prepare_state(checked, handoff=True)
+    require_handoff(checked)
     require_maintenance_hold(checked)
 
 

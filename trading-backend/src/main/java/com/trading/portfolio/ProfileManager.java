@@ -1194,6 +1194,14 @@ public class ProfileManager implements Runnable {
         return EodPhase.LIQUIDATE;
     }
 
+    static EodPhase prepareSessionPhase(EodSession session, Instant now, boolean deployment, Runnable arm) {
+        var phase = eodPhase(session, now);
+        if (phase == EodPhase.BEFORE_OPEN && (deployment || !now.isBefore(session.open().minus(Duration.ofMinutes(30))))) {
+            arm.run();
+        }
+        return phase;
+    }
+
     private boolean processScheduledEod(String profilePrefix, boolean reconciliationReady) {
         if (!config.isEodExitEnabled() || !profile.isMainProfile()) return false;
         if (!client.hasDurableSellSafety()) {
@@ -1227,12 +1235,12 @@ public class ProfileManager implements Runnable {
         var session = calendar.get();
         // Use a fresh instant after a potentially slow calendar call.
         now = Instant.now();
-        switch (eodPhase(session, now)) {
+        switch (prepareSessionPhase(session, now, deployPaused(), () -> {
+            cycleOutcome = "MARKET_CLOSED";
+            prepareClosedSession(true, reconciliationReady, profilePrefix);
+        })) {
             case BEFORE_OPEN -> {
-                cycleOutcome = "MARKET_CLOSED";
-                if (deployPaused() || !now.isBefore(session.open().minus(Duration.ofMinutes(30)))) {
-                    prepareClosedSession(true, reconciliationReady, profilePrefix);
-                }
+                if ("SCANNED".equals(cycleOutcome)) cycleOutcome = "MARKET_CLOSED";
                 return true;
             }
             case AFTER_CLOSE -> {

@@ -26,7 +26,9 @@ class MaintenanceReleaseTest(unittest.TestCase):
             if path=='/api/heartbeat':
                 age=1000+clock[0] if stale or clock[0]<6 else clock[0]-6
                 body={'components':{'Profile-ALPACA':age,'Main Loop':0}}
-            elif path=='/api/health':body={'status':'healthy'}
+            elif path=='/api/health':
+                body={'status':'healthy','releaseEntryState':state.get('ready','NEXT_SESSION_PENDING')
+                      if marker.exists() else state.get('resumed','NOT_TESTED')}
             else:body={'paused':state['paused'],'maintenance':marker.exists()}
             return io.BytesIO(json.dumps(body).encode())
         output=io.StringIO()
@@ -53,6 +55,23 @@ class MaintenanceReleaseTest(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertFalse(state['paused'])
             self.assertTrue(all(path.startswith('/api/trading/') or path in ('/api/health','/api/heartbeat') for _,path in calls))
+
+    def test_health_alone_cannot_unlock_maintenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state={'paused':False,'ready':'BLOCKED'}
+            marker,_,_,_=self.exercise(directory,state,'prepare')
+            with self.assertRaisesRegex(ValueError, 'readiness'):
+                self.exercise(directory,state,'complete')
+            self.assertTrue(marker.exists())
+            self.assertTrue(state['paused'])
+
+    def test_live_unlock_requires_strategy_evaluation(self):
+        for resumed in ('EVALUATING','NOT_TESTED','BLOCKED',None):
+            with tempfile.TemporaryDirectory() as directory:
+                state={'paused':False,'ready':'OPEN_READY','resumed':resumed}
+                self.exercise(directory,state,'prepare')
+                _,result,_,_=self.exercise(directory,state,'complete')
+                self.assertEqual(resumed=='EVALUATING',result['evaluation_confirmed'])
 
     def test_preserves_an_operator_pause(self):
         with tempfile.TemporaryDirectory() as directory:

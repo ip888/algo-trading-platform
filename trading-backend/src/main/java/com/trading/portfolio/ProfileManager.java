@@ -1071,8 +1071,8 @@ public class ProfileManager implements Runnable {
                     () -> marketAnalyzer.analyze(portfolio.getSymbols()),
                     analysis -> {
                         broadcastProfileUpdate(equity);
-                        double buyingPower = broadcastAccountData(equity);
-                        broadcastSystemStatus(isMarketOpen, dashboardVix, analysis, buyingPower);
+                        double dashboardBuyingPower = broadcastAccountData(equity);
+                        broadcastSystemStatus(isMarketOpen, dashboardVix, analysis, dashboardBuyingPower);
                         broadcastMarketAnalysis(analysis);
                         broadcastBotStatusData(isMarketOpen, dashboardVix);
                         broadcastProfitTargetsData();

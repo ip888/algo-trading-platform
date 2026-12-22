@@ -218,8 +218,22 @@ final class ExitEvaluator {
         }
     }
 
-    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity, Instant close,
-            TradeDatabase.UrgentRetryOwner owner) {
+    boolean prepareLocalStop(String prefix, String symbol, double expected, Double threshold, Instant close) {
+        if (!Double.isFinite(expected) || expected <= 0) throw new IllegalStateException("Invalid local stop size");
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            boolean ready = prepareLiveExitLocked(prefix, symbol, threshold, null, close, null, expected);
+            requireBeforeClose(close);
+            return ready;
+        }
+    }
+
+    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity,
+                                          Instant close, TradeDatabase.UrgentRetryOwner owner) {
+        return prepareLiveExitLocked(prefix, symbol, strategyStop, urgentQuantity, close, owner, null);
+    }
+
+    private boolean prepareLiveExitLocked(String prefix, String symbol, Double strategyStop, Double urgentQuantity,
+                                          Instant close, TradeDatabase.UrgentRetryOwner owner, Double expectedLocalQuantity) {
         requireBeforeClose(close);
         if (owner != null && (urgentQuantity == null || owner.quantity() != urgentQuantity
                 || !database.hasOpenUrgentRetryOwner(brokerName, symbol, owner))) {
@@ -248,7 +262,8 @@ final class ExitEvaluator {
         // first long and mutate its orders. Exactly one authoritative long is required.
         double quantity = matching.size() == 1 && matching.getFirst().isConfirmedLong()
                 ? matching.getFirst().quantity() : Double.NaN;
-        if (!Double.isFinite(quantity) || quantity <= 0 || (urgentQuantity != null && quantity != urgentQuantity)) {
+        if (!Double.isFinite(quantity) || quantity <= 0 || (urgentQuantity != null && quantity != urgentQuantity)
+                || (expectedLocalQuantity != null && quantity != expectedLocalQuantity)) {
             throw new IllegalStateException("Broker long quantity unavailable or changed");
         }
         if (!orders.isEmpty()) {
@@ -767,6 +782,12 @@ final class ExitEvaluator {
 
                     // One-time re-anchor of the tracked/DB entry price to the broker's real average fill.
                     position = anchorEntryToFill(profilePrefix, symbol, position, entryPrice);
+                    // Let the existing loss evaluator own a breached local threshold.
+                    // A timed exit must not consume this cycle before the stop is checked.
+                    boolean stopHit = client.hasDurableSellSafety()
+                            && Double.isFinite(currentPrice) && currentPrice > 0
+                            && Double.isFinite(position.stopLoss()) && position.stopLoss() > 0
+                            && position.isStopLossHit(currentPrice);
 
                     // Calculate current volatility (simplified - using price movement)
                     double volatility = Math.abs(currentPrice - entryPrice) / entryPrice;
@@ -774,7 +795,7 @@ final class ExitEvaluator {
                     // Pre-earnings force-exit. Tier 2.5 only blocks new ENTRIES; an open position
                     // would otherwise ride straight into the announcement (the META scenario:
                     // bought 2026-04-27, held through 2026-04-30 earnings, gapped down ~10%).
-                    if (config.isPreEarningsExitEnabled() && riskGate.earningsCalendar() != null
+                    if (!stopHit && config.isPreEarningsExitEnabled() && riskGate.earningsCalendar() != null
                             && config.getPreEarningsExitHoursBefore() > 0) {
                         try {
                             boolean approachingEarnings = riskGate.earningsCalendar().isInBlackout(
@@ -880,7 +901,7 @@ final class ExitEvaluator {
 
                     // Flat-position time decay: exit stalled positions held N hours with < threshold% P&L.
                     // Frees capital for better opportunities instead of waiting for EOD exit.
-                    if (!riskGate.scalpHeldSymbols().contains(symbol) && timeDecayExitManager.shouldExit(position, currentPrice)) {
+                    if (!stopHit && !riskGate.scalpHeldSymbols().contains(symbol) && timeDecayExitManager.shouldExit(position, currentPrice)) {
                         String tdReason = timeDecayExitManager.getExitReason(position, currentPrice);
                         logger.info("{} ⏰ TIME-DECAY EXIT: {} — {}", profilePrefix, symbol, tdReason);
                         try {
@@ -914,7 +935,7 @@ final class ExitEvaluator {
                     // failed its fast-momentum thesis; free the slot rather than let it drift toward the
                     // swing-trade-scale backstops (caught live: an IWM scalp rode 89 minutes unresolved,
                     // only closed because it happened to be near EOD).
-                    if (riskGate.scalpHeldSymbols().contains(symbol) && position.entryTime() != null) {
+                    if (!stopHit && riskGate.scalpHeldSymbols().contains(symbol) && position.entryTime() != null) {
                         long minutesHeld = java.time.Duration.between(position.entryTime(), Instant.now()).toMinutes();
                         if (minutesHeld >= config.getScalpMaxHoldMinutes()) {
                             logger.info("{} ⏱️ SCALP TIMEOUT: {} — held {}min (limit {}min), never resolved via SL/TP",
@@ -971,7 +992,8 @@ final class ExitEvaluator {
                             ? position.stopLoss() : null;
                         var retryOwner = captureUrgentRetryOwner(symbol, qtyToExit);
                         try {
-                            if (!prepareReplacementExit(profilePrefix, symbol, stopThreshold)) {
+                            if (stopHit ? !prepareLocalStop(profilePrefix, symbol, qtyToExit, stopThreshold, verifiedClose)
+                                    : !prepareReplacementExit(profilePrefix, symbol, stopThreshold)) {
                                 continue;
                             }
                             // Use direct order for risk exits (bypass circuit breaker - critical protective exit)
@@ -1041,7 +1063,7 @@ final class ExitEvaluator {
                             logger.warn("{} PDT rejected protective exit for {} — blocking until market close ({})",
                                 profilePrefix, symbol, Instant.ofEpochMilli(riskGate.staticPdtBlockedUntil()));
                             TradingWebSocketHandler.broadcastActivity(
-                                String.format("[%s] ⛔ PDT LIMIT HIT: %s exit blocked — all sells paused until 4PM ET. Positions protected by native stops.",
+                                String.format("[%s] ⛔ PDT LIMIT HIT: %s exit blocked — all sells paused until 4PM ET. Broker stop coverage requires separate verification.",
                                     profile.name(), symbol), "ERROR");
                             continue; // try remaining positions — non-day-trade sells may still succeed
                         } catch (Exception e) {

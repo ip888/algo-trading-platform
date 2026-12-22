@@ -60,6 +60,7 @@ public final class SessionDiagnostics {
         var details = snapshot.details();
         int buys = 0, sells = 0, attempts = 0;
         var stops = new TreeMap<String,Integer>();
+        var stopAlerts = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();
         for (var row : details) {
             buys += row.buys();
@@ -67,7 +68,9 @@ public final class SessionDiagnostics {
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
-                if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
+                if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)) {
+                    stopAlerts.merge(code, 1, Integer::sum);
+                } else if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
             }
         }
         boolean partial = details.size() != cycles + failed || buys + sells + holds != evaluated;
@@ -112,6 +115,7 @@ public final class SessionDiagnostics {
         result.put("sell", details.isEmpty() ? null : sells);
         result.put("buyAttempts", details.isEmpty() ? null : attempts);
         result.put("cycleStops", stops);
+        result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
         result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));
         result.put("entryObservation", entryObservation);

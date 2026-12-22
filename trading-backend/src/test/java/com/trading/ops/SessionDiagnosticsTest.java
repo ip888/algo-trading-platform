@@ -10,6 +10,16 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SessionDiagnosticsTest {
+    @Test void protectionAlertsAreNotRejectedEntryAttempts() {
+        try (var db = new TradeDatabase(dir.resolve("stop-audit.db").toString())) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,0,0,0,0,0,
+                    new ScanDetail(open,0,0,0,"SCANNED","STOP_AUDIT_UNKNOWN,STOP_AUDIT_UNVERIFIED,ENTRY_STOP_UNVERIFIED"));
+            var d = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(5));
+            assertEquals(Map.of("STOP_AUDIT_UNKNOWN",1,"STOP_AUDIT_UNVERIFIED",1),d.get("stopCoverageWarnings"));
+            assertEquals(Map.of("ENTRY_STOP_UNVERIFIED",1),d.get("rejections"));
+        }
+    }
+
     @TempDir Path dir;
     final Instant open = Instant.parse("2026-12-15T14:30:00Z");
     final Instant close = open.plusSeconds(23400);

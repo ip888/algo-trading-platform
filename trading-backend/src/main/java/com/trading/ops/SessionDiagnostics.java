@@ -69,7 +69,7 @@ public final class SessionDiagnostics {
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
                 if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)
-                        || "RISK_SCAN_INCOMPLETE".equals(code)) {
+                        || "STOP_AUDIT_HELD_LINKED".equals(code) || "RISK_SCAN_INCOMPLETE".equals(code)) {
                     stopAlerts.merge(code, 1, Integer::sum);
                 } else if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
             }

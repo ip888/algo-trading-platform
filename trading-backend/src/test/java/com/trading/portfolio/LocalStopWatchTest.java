@@ -60,6 +60,64 @@ class LocalStopWatchTest extends ProfileManagerTestBase {
         verify(mockClient,never()).placeOrderDirect(anyString(),anyDouble(),anyString(),anyString(),anyString(),any());
     }
 
+    private static final String PARENT = """
+        {"id":"p","client_order_id":"client1","symbol":"SPY","order_class":"bracket",
+         "side":"buy","status":"filled","qty":"2","filled_qty":"2","filled_avg_price":"100",
+         "legs":[{"id":"s","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
+                  "type":"stop","stop_price":"99.00","status":"held"},
+                 {"id":"t","symbol":"SPY","side":"sell","qty":"2","filled_qty":"0",
+                  "type":"limit","limit_price":"110","status":"new"}]}
+        """;
+
+    private void setupBracket() throws Exception {
+        var time = Instant.now();
+        portfolio.setPosition("SPY",java.util.Optional.of(
+                new com.trading.risk.TradePosition("SPY",100,2,99,110,time)));
+        setField("auditInventory",List.of(brokerPos("SPY",2,100,101)));
+        setField("eodClockClose",time.plusSeconds(3600));
+        setField("eodClockValidUntil",time.plusSeconds(20));
+        profileManager.noteCoverage(UNVERIFIED);
+        var lot = new com.trading.persistence.TradeDatabase.ReconciliationLot(
+                1,"SPY",time,100,2,0,"client1",null);
+        when(mockDatabase.openReconciliationLots("alpaca")).thenReturn(List.of(lot));
+        when(mockClient.getOrderByClientOrderId("client1")).thenReturn(MAPPER.readTree(PARENT));
+        when(mockClient.getOrderById("p")).thenReturn(MAPPER.readTree(PARENT));
+    }
+
+    @Test void linkedHeldStopIsAdditionalEvidenceAndNeverPermissionToTrade() throws Exception {
+        setupBracket();
+        profileManager.describeHeldStop();
+        profileManager.describeHeldStop();
+        assertEquals(List.of("STOP_AUDIT_UNVERIFIED","STOP_AUDIT_HELD_LINKED"),getField("reasons"));
+        assertEquals(Boolean.TRUE,getField("coverUnknown"));
+        verify(mockClient).getOrderById("p");
+        verify(mockClient,never()).cancelOrder(anyString());
+        verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
+    }
+
+    @Test void wrongParentStaleLegPartialWeakPriceAndUnavailableLookupRemainUnknown() throws Exception {
+        setupBracket();
+        for (var bad : List.of(PARENT.replace("client1","alien"),PARENT.replace("99.00","98.99"),
+                PARENT.replace("held","replaced"),PARENT.replace("SPY","QQQ"),
+                PARENT.replace("\"filled_qty\":\"0\"","\"filled_qty\":\"1\""),
+                PARENT.replace("\"id\":\"t\"","\"id\":\"s\""))) {
+            setField("nextBracketAudit",null);
+            when(mockClient.getOrderById("p")).thenReturn(MAPPER.readTree(bad));
+            profileManager.describeHeldStop();
+        }
+        setField("nextBracketAudit",null);
+        when(mockClient.getOrderById("p")).thenThrow(new IllegalStateException());
+        profileManager.describeHeldStop();
+        assertEquals(List.of("STOP_AUDIT_UNVERIFIED"),getField("reasons"));
+    }
+
+    @Test void avoidOptionalBrokerReadsNearClose() throws Exception {
+        setupBracket();
+        setField("eodClockClose",Instant.now().plusSeconds(300));
+        profileManager.describeHeldStop();
+        verify(mockClient,never()).getOrderByClientOrderId(anyString());
+    }
+
     @Test void localStopRechecksSizeDeadlineAndWorkingOrders() throws Exception {
         var exits = (ExitEvaluator) getField("exitEvaluator");
         when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,98)));

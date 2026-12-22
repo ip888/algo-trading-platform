@@ -210,6 +210,9 @@ public class ProfileManager implements Runnable {
 
     // No cross-cycle cache. A later fill cannot clear a warning about another position.
     private boolean coverUnknown;
+    private Instant nextBracketAudit;
+    private int bracketCursor;
+    private List<Position> auditInventory;
     private Set<String> earlyRiskChecked = new HashSet<>();
     private boolean riskScanIncomplete;
     private boolean unverifiedSubmission;
@@ -283,6 +286,7 @@ public class ProfileManager implements Runnable {
         if (!profile.isMainProfile() || !client.hasDurableSellSafety()) return;
         var inventory = reconciledInventory;
         if (inventory != null && inventory.isEmpty() && portfolio.getActivePositionCount() == 0) return;
+        auditInventory = inventory;
         noteCoverage(inspectLocalStops(inventory));
         boolean breach = inventory != null && inventory.stream()
                 .filter(p -> p != null && p.symbol() != null)
@@ -294,6 +298,72 @@ public class ProfileManager implements Runnable {
                 runLiveRiskScan(prefix, close, true);
             }
         }
+    }
+
+    // Conditional legs can be absent from a flat order list. Collect extra
+    // evidence after risk handling, without granting trading permission.
+    void describeHeldStop() {
+        if (!coverUnknown || auditInventory == null || auditInventory.isEmpty()
+                || riskScanIncomplete || unverifiedSubmission) return;
+        var now = Instant.now();
+        if (eodClockClose == null || eodClockValidUntil == null || !now.isBefore(eodClockValidUntil)
+                || !now.plusSeconds(600).isBefore(eodClockClose)
+                || (nextBracketAudit != null && now.isBefore(nextBracketAudit))) return;
+        try {
+            if (!profile.isMainProfile() || !client.hasDurableSellSafety()
+                    || !riskGate.urgentExitQueue().isEmpty()) return;
+            nextBracketAudit = now.plusSeconds(60);
+            var pos = auditInventory.get(Math.floorMod(bracketCursor++, auditInventory.size()));
+            if (pos == null || !confirmsWholeBuyPosition(auditInventory,pos.symbol(),pos.quantity())) return;
+            var local = portfolio.getPosition(pos.symbol()).orElse(null);
+            if (local == null || local.quantity() != pos.quantity()
+                    || database.hasPendingExitAmendment(brokerName,pos.symbol())) return;
+            var rows = database.openReconciliationLots(brokerName).stream()
+                    .filter(row -> pos.symbol().equalsIgnoreCase(row.symbol())).toList();
+            if (rows.size() != 1) return;
+            var lot = rows.getFirst();
+            if (!pos.symbol().equals(lot.symbol()) || lot.quantity() != pos.quantity()
+                    || lot.alreadySold() != 0 || lot.exitClientId() != null || lot.observedTargetId() != null
+                    || !isCanonicalBuyIdentity(lot.entryClientId()) || !local.entryTime().equals(lot.entryTime())
+                    || lot.price() != local.entryPrice() || lot.price() != pos.avgEntryPrice()) return;
+            var parent = client.getOrderByClientOrderId(lot.entryClientId());
+            if (verifiedBuyFillPrice(parent,lot.entryClientId(),lot.symbol(),lot.quantity()) != lot.price()
+                    || !"bracket".equals(parent.path("order_class").textValue())) return;
+            String id = parent.path("id").textValue();
+            var nested = client.getOrderById(id);
+            if (nested == null || !id.equals(nested.path("id").textValue())
+                    || verifiedBuyFillPrice(nested,lot.entryClientId(),lot.symbol(),lot.quantity()) != lot.price()
+                    || !"bracket".equals(nested.path("order_class").textValue())) return;
+            if (matchesHeldStop(nested,local)) observed("STOP_AUDIT_HELD_LINKED");
+        } catch (RuntimeException unavailable) {
+            logger.debug("Nested bracket evidence unavailable");
+        }
+    }
+
+    private static boolean matchesHeldStop(JsonNode parent, TradePosition local) {
+        var legs = parent.path("legs");
+        if (!legs.isArray() || legs.size() != 2 || !Double.isFinite(local.stopLoss())
+                || local.stopLoss() <= 0) return false;
+        var ids = new HashSet<String>();
+        ids.add(parent.path("id").textValue());
+        var floor = BigDecimal.valueOf(local.stopLoss()).setScale(2,java.math.RoundingMode.HALF_UP);
+        boolean stop = false, target = false;
+        for (var leg : legs) {
+            String legId = leg.path("id").textValue();
+            if (!isCanonicalBuyIdentity(legId) || !ids.add(legId)
+                    || !local.symbol().equals(leg.path("symbol").textValue())
+                    || !"sell".equals(leg.path("side").textValue())
+                    || !exactBuyQuantity(leg.path("qty"),local.quantity())
+                    || !exactBuyQuantity(leg.path("filled_qty"),0)
+                    || leg.hasNonNull("replaced_by") || leg.hasNonNull("canceled_at")
+                    || leg.hasNonNull("failed_at") || leg.hasNonNull("expired_at")) return false;
+            if ("stop".equals(leg.path("type").textValue()) && "held".equals(leg.path("status").textValue())
+                    && new BigDecimal(leg.path("stop_price").asText("")).compareTo(floor) >= 0) stop = true;
+            else if ("limit".equals(leg.path("type").textValue()) && "new".equals(leg.path("status").textValue())
+                    && new BigDecimal(leg.path("limit_price").asText("")).compareTo(floor) > 0) target = true;
+            else return false;
+        }
+        return stop && target;
     }
 
     private void observed(String reason) {
@@ -643,12 +713,14 @@ public class ProfileManager implements Runnable {
             cycleOutcome = "SCANNED";
             coverUnknown = riskScanIncomplete = unverifiedSubmission = false;
             earlyRiskChecked = new HashSet<>();
+            auditInventory = null;
             reconciledInventory = null;
             releaseCandidate = "NOT_TESTED";
             evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
             boolean completed = false;
             try {
                 cycle.run();
+                describeHeldStop();
                 completed = true;
             } finally {
                 recordCycle(completed);
@@ -2451,6 +2523,7 @@ public class ProfileManager implements Runnable {
         );
         if (testSimulator == null && client.hasDurableSellSafety()) {
             // Keep verified fills even if the broker legs have not activated yet.
+            auditInventory = confirmedInventory;
             noteCoverage(inspectLocalStops(confirmedInventory));
             unverifiedSubmission = false;
         }

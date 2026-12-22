@@ -1055,23 +1055,10 @@ public class ProfileManager implements Runnable {
             riskGate.setMaxDrawdownHaltActive(false);
         }
 
-        // Determine symbols to process (target + active positions not in target).
-        // LinkedHashSet, not HashSet (2026-10-29 modernization item 3, scoped down from a full
-        // signal-ranking rewrite -- see that commit's message for why): a plain HashSet iterates
-        // in JVM hash-bucket order, which has nothing to do with signal quality and isn't even
-        // reproducible run-to-run. This at least makes the order deterministic and equal to
-        // targetSymbols' own order (which MAIN_BULLISH_SYMBOLS/MOMENTUM_ASSETS in config.properties
-        // already control), so which candidate gets a limited position slot when several fire in
-        // the same cycle is no longer arbitrary.
-        Set<String> symbolsToProcess = new LinkedHashSet<>(targetSymbols);
+        // Run held-symbol strategy exits before consuming funds or rejecting other
+        // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
-
-        for (String activeSymbol : activeSymbols) {
-            if (!targetSymbols.contains(activeSymbol)) {
-                symbolsToProcess.add(activeSymbol);
-                logger.debug("{} Including {} for exit management", profilePrefix, activeSymbol);
-            }
-        }
+        Set<String> symbolsToProcess = exitFirstOrder(targetSymbols, activeSymbols);
 
         logger.debug("{} Processing {} symbols", profilePrefix, symbolsToProcess.size());
         
@@ -1389,7 +1376,47 @@ public class ProfileManager implements Runnable {
         return outcome;
     }
 
+    static Set<String> exitFirstOrder(List<String> targets, Collection<String> held) {
+        Set<String> order = new LinkedHashSet<>();
+        for (var symbol : targets) if (held.contains(symbol)) order.add(symbol);
+        order.addAll(held);
+        order.addAll(targets);
+        return order;
+    }
+
     record CycleFunds(JsonNode account, double equity, double buyingPower) {}
+
+    // Never infer available cash from a signal, an order acknowledgement or a mark.
+    // A newly absent lot must have a confirmed full fill and no surviving orders.
+    // Inconclusive evidence defers the candidate to a fresh reconciliation cycle.
+    CycleFunds afterExitFunds(CycleFunds initial, String prefix) {
+        if (reconciledInventory == null || reconciledInventory.isEmpty()) return initial;
+        var exited = reconciledInventory.stream().filter(p -> p != null && p.isConfirmedLong())
+                .map(Position::symbol).filter(s -> portfolio.getPosition(s).isEmpty()).toList();
+        if (exited.isEmpty()) return initial;
+        if (exitEvaluator.urgentIncidentBlocksEntries(prefix)) return null;
+        for (var symbol : exited) {
+            double fill = client.getConfirmedSellFillPrice(symbol);
+            if (!Double.isFinite(fill) || fill <= 0 || database.hasOpenTrade(symbol, brokerName)
+                    || database.hasPendingExitAmendment(brokerName, symbol)) return null;
+        }
+        var live = client.getPositions();
+        var orders = client.getOpenOrders(null);
+        if (live == null || orders == null || !orders.isArray() || orders.size() >= 500) return null;
+        for (var position : live) {
+            if (position == null || position.symbol() == null || !position.isConfirmedLong()
+                    || exited.stream().anyMatch(s -> s.equalsIgnoreCase(position.symbol()))) return null;
+        }
+        for (var order : orders) {
+            var symbol = order.path("symbol").textValue();
+            if (symbol == null || symbol.isBlank() || exited.stream().anyMatch(s -> s.equalsIgnoreCase(symbol))) return null;
+        }
+        if (!live.isEmpty() && inspectLocalStops(live) != StopCheck.OBSERVED) return null;
+        var fresh = readCycleFunds(client::getAccount, () -> {});
+        if (!accountCanEnter(fresh.account()) || !isCanonicalBuyIdentity(sessionRiskAccountId)
+                || !sessionRiskAccountId.equals(fresh.account().path("id").textValue())) return null;
+        return new CycleFunds(fresh.account(), Math.min(initial.equity(), fresh.equity()), fresh.buyingPower());
+    }
 
     static CycleFunds readCycleFunds(Supplier<JsonNode> accountReader, Runnable exitsOnFailure) {
         try {
@@ -2100,6 +2127,27 @@ public class ProfileManager implements Runnable {
         // key stuck for RiskGate.PENDING_BUY_TTL_MS (5 min), silently blocking all buys on this symbol.
         try {
 
+        if (testSimulator == null && client.hasDurableSellSafety()) {
+            try {
+                var initial = new CycleFunds(null, equity, buyingPower);
+                var refreshed = afterExitFunds(initial, profilePrefix);
+                if (refreshed == null) {
+                    observed("POST_EXIT_UNVERIFIED");
+                    return;
+                }
+                if (refreshed != initial) {
+                    equity = refreshed.equity();
+                    buyingPower = refreshed.buyingPower();
+                    if (portfolioRiskManager.shouldHaltTrading(equity) || riskManager.shouldHaltTrading(equity)) {
+                        observed("FINAL_RISK");
+                        return;
+                    }
+                }
+            } catch (RuntimeException unavailable) {
+                observed("POST_EXIT_UNVERIFIED");
+                return;
+            }
+        }
         // Every pre-sizing gate (cooldowns, PDT, VIX/regime guards, AI filters, etc.) lives in
         // EntryEvaluator now — see its class Javadoc. Each gate's `return;` became a Blocked
         // result; handle that here at exactly the point the old inline code would have returned.

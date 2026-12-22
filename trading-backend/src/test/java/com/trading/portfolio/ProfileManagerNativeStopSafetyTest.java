@@ -162,9 +162,11 @@ class ProfileManagerNativeStopSafetyTest extends ProfileManagerTestBase {
             """);
         var empty = MAPPER.createArrayNode();
         when(mockClient.getOpenOrders("SPY")).thenReturn(stop, stop, empty, empty);
-        invokeRiskExits();
+        var deadline = java.time.Instant.now().plusSeconds(300);
+        ((ExitEvaluator)getField("exitEvaluator")).checkAllPositionsForRiskExits("[MAIN]", deadline);
         verify(mockConfig).isCatastrophicLossExitEnabled();
-        verify(mockClient).placeOrderDirect("SPY", 2, "sell", "market", "day", null);
+        verify(mockClient).placeUrgentSellBefore("SPY", 2, deadline);
+        verify(mockClient, never()).placeOrderDirect(anyString(), anyDouble(), anyString(), anyString(), anyString(), any());
         verify(mockClient, never()).cancelOrder(anyString());
     }
 

@@ -359,7 +359,8 @@ final class ExitEvaluator {
                 throw new IllegalStateException("Order inventory changed during orphan recovery");
             }
             client.placeNativeStopOrder(symbol, quantity, stopPrice);
-            if (!PositionProtectionAuditor.hasSufficientBrokerStop(client.getOpenOrders(symbol), symbol, quantity)) {
+            if (!PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(client.getOpenOrders(symbol), symbol, quantity,
+                    java.math.BigDecimal.valueOf(stopPrice).setScale(2, java.math.RoundingMode.HALF_UP).doubleValue())) {
                 throw new IllegalStateException("Orphan stop submission awaiting verification");
             }
         }
@@ -377,6 +378,10 @@ final class ExitEvaluator {
 
     private void raiseBrokerStopLocked(String symbol, double stopPrice, double trackedQty) {
         if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
+        // PATCH transmits cents. Round a raised floor up, never ask for a weaker price
+        // or compare the accepted cent price with an unsendable sub-cent value.
+        stopPrice = java.math.BigDecimal.valueOf(stopPrice)
+                .setScale(2, java.math.RoundingMode.CEILING).doubleValue();
         double positionQty = sellableQuantity(symbol, trackedQty);
         var orders=client.getOpenOrders(symbol);
         // Validate the complete book before the first PATCH. Checking only afterwards can
@@ -645,7 +650,7 @@ final class ExitEvaluator {
         if (cb != null) cb.recordTrade(pnl);
 
         // Close trade in database
-        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "signal_sell");
+        database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "signal_sell");
         updateDailyPnLFn.accept(profilePrefix, pnl);
 
         // Broadcast trade event
@@ -717,16 +722,45 @@ final class ExitEvaluator {
         checkAllPositionsForRiskExits(profilePrefix, null);
     }
 
-    void checkAllPositionsForRiskExits(String profilePrefix, Instant verifiedClose) {
+    // Stop evaluation is independent of candidate eligibility and discretionary filters.
+    // Never use a missing market_value (deserialized as zero) as a loss signal.
+    static double verifiedMark(com.trading.api.model.Position p) {
+        if (p == null || !p.isConfirmedLong() || !Double.isFinite(p.avgEntryPrice())
+                || p.avgEntryPrice() <= 0) return Double.NaN;
+        double mark = p.marketValue() / p.quantity();
+        return Double.isFinite(mark) && mark > 0 ? mark : Double.NaN;
+    }
+
+    static boolean breached(TradePosition position, double mark, double maxLossPct) {
+        return Double.isFinite(mark) && mark > 0
+                && ((Double.isFinite(position.stopLoss()) && position.stopLoss() > 0 && position.isStopLossHit(mark))
+                || (Double.isFinite(maxLossPct) && maxLossPct > 0 && maxLossPct < 100
+                        && mark <= position.entryPrice() * (1.0 - maxLossPct / 100.0)));
+    }
+
+    void submitRiskExit(String symbol, double quantity, Instant deadline) {
+        if (client.hasDurableSellSafety()) {
+            if (deadline == null) throw new IllegalStateException("Missing verified close");
+            requireBeforeClose(deadline);
+            client.placeUrgentSellBefore(symbol, quantity, deadline);
+        } else {
+            client.placeOrderDirect(symbol, quantity, "sell", "market", "day", null);
+        }
+    }
+
+    boolean checkAllPositionsForRiskExits(String profilePrefix, Instant verifiedClose) {
+        boolean complete = true;
+        boolean durable = client.hasDurableSellSafety();
+        if (durable && (verifiedClose == null || !Instant.now().isBefore(verifiedClose))) return false;
         if (!config.isMaxLossExitEnabled()) {
-            return; // Feature disabled
+            return false; // Feature disabled
         }
 
         // PDT circuit breaker: skip sell attempts if Alpaca recently rejected with 403 PDT
         if (System.currentTimeMillis() < riskGate.staticPdtBlockedUntil()) {
             logger.debug("{} Skipping risk exits — PDT blocked for {} more seconds",
                 profilePrefix, (riskGate.staticPdtBlockedUntil() - System.currentTimeMillis()) / 1000);
-            return;
+            return false;
         }
 
         try {
@@ -738,7 +772,9 @@ final class ExitEvaluator {
             // Get current portfolio positions for correlation analysis
             java.util.Map<String, Double> portfolioPositions = new java.util.HashMap<>();
             for (var pos : allPositions) {
-                portfolioPositions.put(pos.symbol(), pos.marketValue());
+                if (pos != null && pos.symbol() != null && Double.isFinite(verifiedMark(pos))) {
+                    portfolioPositions.put(pos.symbol(), pos.marketValue());
+                }
             }
 
             // Fetch open DB records once and index by symbol — avoids N full table scans per cycle.
@@ -748,6 +784,12 @@ final class ExitEvaluator {
                     r -> r.symbol(), r -> r, (a, b) -> a));
 
             for (var alpacaPos : allPositions) {
+                try {
+                if (durable && !Instant.now().isBefore(verifiedClose)) return false;
+                if (alpacaPos == null || alpacaPos.symbol() == null || alpacaPos.symbol().isBlank()) {
+                    complete = false;
+                    continue;
+                }
                 String symbol = alpacaPos.symbol();
                 if (ownedSymbols != null && !ownedSymbols.contains(symbol)) continue;
                 if (!alpacaPos.isConfirmedLong()) continue;
@@ -765,7 +807,12 @@ final class ExitEvaluator {
                     continue;
                 }
 
-                double currentPrice = alpacaPos.marketValue() / qty;
+                double currentPrice = verifiedMark(alpacaPos);
+                if (!Double.isFinite(currentPrice)) {
+                    complete = false;
+                    logger.warn("{} Risk mark unavailable, preserving orders", profilePrefix);
+                    continue;
+                }
                 double entryPrice = alpacaPos.avgEntryPrice();
 
                 if (entryPrice == 0) {
@@ -784,10 +831,7 @@ final class ExitEvaluator {
                     position = anchorEntryToFill(profilePrefix, symbol, position, entryPrice);
                     // Let the existing loss evaluator own a breached local threshold.
                     // A timed exit must not consume this cycle before the stop is checked.
-                    boolean stopHit = client.hasDurableSellSafety()
-                            && Double.isFinite(currentPrice) && currentPrice > 0
-                            && Double.isFinite(position.stopLoss()) && position.stopLoss() > 0
-                            && position.isStopLossHit(currentPrice);
+                    boolean stopHit = durable && breached(position, currentPrice, config.getMaxLossPercent());
 
                     // Calculate current volatility (simplified - using price movement)
                     double volatility = Math.abs(currentPrice - entryPrice) / entryPrice;
@@ -812,12 +856,12 @@ final class ExitEvaluator {
                                 var retryOwner = captureUrgentRetryOwner(symbol, qty);
                                 try {
                                     cancelExistingOrders(profilePrefix, symbol);
-                                    client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                                    submitRiskExit(symbol, qty, verifiedClose);
                             currentPrice = filledExitPrice(symbol, currentPrice);
                                     double earningsPnl = (currentPrice - entryPrice) * qty;
                                     portfolio.setPosition(symbol, Optional.empty());
                                     clearPositionTracking(symbol);
-                                    database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), earningsPnl, brokerName, "pre_earnings");
+                                    database.closeTrade(symbol, Instant.now(), currentPrice, earningsPnl, brokerName, "pre_earnings");
                                     updateDailyPnLFn.accept(profilePrefix, earningsPnl);
                                     applyPostExitCooldown(symbol, currentPrice, earningsPnl, profilePrefix, "PRE_EARNINGS");
                                     TradingWebSocketHandler.broadcastActivity(
@@ -864,7 +908,7 @@ final class ExitEvaluator {
                             currentPrice = filledExitPrice(symbol, currentPrice);
                             double runnerPnl = (currentPrice - entryPrice) * halfQty;
                             updateDailyPnLFn.accept(profilePrefix, runnerPnl);
-                            database.recordPartialExitFill(symbol, brokerName, halfQty, filledExitPrice(symbol, currentPrice));
+                            database.recordPartialExitFill(symbol, brokerName, halfQty, currentPrice);
                             // Mark all partial levels done (1-3 are superseded; 4 = runner guard)
                             // and raise TP to 1.5× original so the runner half can run further
                             var marked = position.markPartialExit(1).markPartialExit(2)
@@ -906,12 +950,12 @@ final class ExitEvaluator {
                         logger.info("{} ⏰ TIME-DECAY EXIT: {} — {}", profilePrefix, symbol, tdReason);
                         try {
                             if (prepareTimeDecayExit(profilePrefix, symbol, qty, position.stopLoss())) {
-                                client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                                submitRiskExit(symbol, qty, verifiedClose);
                                 currentPrice = filledExitPrice(symbol, currentPrice);
                                 double tdPnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tdPnl, brokerName, "time_decay");
+                                database.closeTrade(symbol, Instant.now(), currentPrice, tdPnl, brokerName, "time_decay");
                                 updateDailyPnLFn.accept(profilePrefix, tdPnl);
                                 applyPostExitCooldown(symbol, currentPrice, tdPnl, profilePrefix, "TIME_DECAY");
                                 TradingWebSocketHandler.broadcastActivity(
@@ -942,12 +986,12 @@ final class ExitEvaluator {
                                 profilePrefix, symbol, minutesHeld, config.getScalpMaxHoldMinutes());
                             try {
                                 cancelExistingOrders(profilePrefix, symbol);
-                                client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                                submitRiskExit(symbol, qty, verifiedClose);
                             currentPrice = filledExitPrice(symbol, currentPrice);
                                 double scalpTimeoutPnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), scalpTimeoutPnl, brokerName, "scalp_timeout");
+                                database.closeTrade(symbol, Instant.now(), currentPrice, scalpTimeoutPnl, brokerName, "scalp_timeout");
                                 updateDailyPnLFn.accept(profilePrefix, scalpTimeoutPnl);
                                 applyPostExitCooldown(symbol, currentPrice, scalpTimeoutPnl, profilePrefix, "SCALP_TIMEOUT");
                                 TradingWebSocketHandler.broadcastActivity(
@@ -969,6 +1013,13 @@ final class ExitEvaluator {
                         position, currentPrice, volatility, portfolioPositions, isScalpPosition
                     );
 
+                    // Max loss must still be checked when the entry window has closed or
+                    // the strategy scan is skipped. Do not wait for a new SELL signal.
+                    if (stopHit && exitDecision.type() != ExitStrategyManager.ExitType.STOP_LOSS
+                            && exitDecision.type() != ExitStrategyManager.ExitType.CATASTROPHIC_LOSS) {
+                        exitDecision = ExitStrategyManager.ExitDecision.fullExit(
+                                ExitStrategyManager.ExitType.STOP_LOSS, "Max loss threshold", currentPrice);
+                    }
                     if (exitDecision.type() != ExitStrategyManager.ExitType.NONE) {
                         if (exitDecision.isPartial() && client.hasDurableSellSafety()) {
                             logger.info("{} {} partial exit deferred: preserve broker bracket until durable partial exits are supported",
@@ -989,7 +1040,9 @@ final class ExitEvaluator {
                             profilePrefix, symbol, exitDecision.reason());
 
                         Double stopThreshold = exitDecision.type() == ExitStrategyManager.ExitType.STOP_LOSS
-                            ? position.stopLoss() : null;
+                            ? (stopHit && !position.isStopLossHit(currentPrice)
+                                        ? position.entryPrice() * (1 - config.getMaxLossPercent() / 100.0)
+                                        : position.stopLoss()) : null;
                         var retryOwner = captureUrgentRetryOwner(symbol, qtyToExit);
                         try {
                             if (stopHit ? !prepareLocalStop(profilePrefix, symbol, qtyToExit, stopThreshold, verifiedClose)
@@ -997,14 +1050,14 @@ final class ExitEvaluator {
                                 continue;
                             }
                             // Use direct order for risk exits (bypass circuit breaker - critical protective exit)
-                            client.placeOrderDirect(symbol, qtyToExit, "sell", "market", "day", null);
+                            submitRiskExit(symbol, qtyToExit, verifiedClose);
                             currentPrice = filledExitPrice(symbol, currentPrice);
 
                             if (exitDecision.isPartial()) {
                                 logger.info("{} ✅ Partial exit executed: {} ({}% of position)",
                                     profilePrefix, symbol, String.format("%.1f", exitDecision.quantity() * 100));
                                 // Bank the proceeds on the DB lot so closeTrade() prices only the remainder.
-                                database.recordPartialExitFill(symbol, brokerName, qtyToExit, filledExitPrice(symbol, currentPrice));
+                                database.recordPartialExitFill(symbol, brokerName, qtyToExit, currentPrice);
                                 updateDailyPnLFn.accept(profilePrefix, (currentPrice - entryPrice) * qtyToExit);
                                 // Mark the partial exit level so it won't re-trigger next cycle
                                 if (exitDecision.partialLevel() > 0) {
@@ -1021,7 +1074,7 @@ final class ExitEvaluator {
                                 double tradePnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), tradePnl, brokerName, "strategy_exit");
+                                database.closeTrade(symbol, Instant.now(), currentPrice, tradePnl, brokerName, "strategy_exit");
                                 updateDailyPnLFn.accept(profilePrefix, tradePnl);
                                 // Set re-entry cooldown after full exit
                                 riskGate.stopLossCooldowns().put(symbol, System.currentTimeMillis() + config.getStopLossCooldownMs());
@@ -1075,7 +1128,7 @@ final class ExitEvaluator {
                                     profile.name(), symbol, exitDecision.reason()),
                                 "ERROR"
                             );
-                            if (stopThreshold != null) continue;
+                            if (stopHit || stopThreshold != null) continue;
                         }
                     }
                     // ========== REGIME-AWARE EXIT / STOP TIGHTENING ==========
@@ -1113,12 +1166,12 @@ final class ExitEvaluator {
                             var retryOwner = captureUrgentRetryOwner(symbol, qty);
                             try {
                                 cancelExistingOrders(profilePrefix, symbol);
-                                client.placeOrderDirect(symbol, qty, "sell", "market", "day", null);
+                                submitRiskExit(symbol, qty, verifiedClose);
                             currentPrice = filledExitPrice(symbol, currentPrice);
                                 double pnl = (currentPrice - entryPrice) * qty;
                                 portfolio.setPosition(symbol, Optional.empty());
                                 clearPositionTracking(symbol);
-                                database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnl, brokerName, "regime_flip");
+                                database.closeTrade(symbol, Instant.now(), currentPrice, pnl, brokerName, "regime_flip");
                                 updateDailyPnLFn.accept(profilePrefix, pnl);
                                 applyPostExitCooldown(symbol, currentPrice, pnl, profilePrefix, "REGIME_EXIT");
                                 riskGate.pendingExitOrders().put(brokerName + ":" + symbol, System.currentTimeMillis());
@@ -1178,10 +1231,13 @@ final class ExitEvaluator {
                         String.format("%.2f", recoveredStop), String.format("%.2f", recoveredTp));
                 }
 
-                // Guard: recovered SL must always be strictly below entry price.
-                // A profitable position (currentPrice > entryPrice) can produce an SL above entry
-                // via the "tight 1.5% below current" formula, creating a phantom stop trigger.
-                if (recoveredStop >= entryPrice) {
+                // A persisted trailing stop between cost and market is legitimate.
+                // Never reset a valid raised floor merely because the lot is profitable.
+                boolean savedTrail = existingDbRecord.isPresent() && recoveredStop >= entryPrice
+                        && recoveredStop < currentPrice && recoveredStop < recoveredTp
+                        && existingDbRecord.get().quantity() == qty
+                        && existingDbRecord.get().entryPrice() == entryPrice;
+                if (!savedTrail && recoveredStop >= entryPrice) {
                     double slFraction = Math.max(profile.stopLossPercent(), 1.0) / 100.0;
                     double corrected = entryPrice * (1.0 - slFraction);
                     logger.warn("{} {}: SL ${} was at or above entry ${} — clamped to ${}",
@@ -1223,7 +1279,7 @@ final class ExitEvaluator {
                         double maxLossPnl = (currentPrice - entryPrice) * qty;
                         portfolio.setPosition(symbol, Optional.empty());
                         clearPositionTracking(symbol);
-                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), maxLossPnl, brokerName, "max_loss");
+                        database.closeTrade(symbol, Instant.now(), currentPrice, maxLossPnl, brokerName, "max_loss");
                         updateDailyPnLFn.accept(profilePrefix, maxLossPnl);
                         // Set re-entry cooldown + per-symbol cooldown + circuit-breaker tracking.
                         applyPostExitCooldown(symbol, currentPrice, maxLossPnl, profilePrefix, "MAX_LOSS_UNTRACKED");
@@ -1239,7 +1295,7 @@ final class ExitEvaluator {
                         riskGate.setStaticPdtBlockedUntil(System.currentTimeMillis() + millisUntilMarketClose());
                         logger.warn("{} PDT rejected max-loss exit for {} — blocking until market close",
                             profilePrefix, symbol);
-                        return;
+                        return false;
                     } catch (Exception e) {
                         logger.error("{} Failed to place max loss exit order for {}",
                             profilePrefix, symbol, e);
@@ -1252,9 +1308,17 @@ final class ExitEvaluator {
                         );
                     }
                 }
+                } catch (Exception failedPosition) {
+                    // One broken journal or quote must not skip the other risk checks.
+                    complete = false;
+                    logger.error("{} Risk check incomplete for a position; continuing with other positions",
+                            profilePrefix, failedPosition);
+                }
             }
+            return complete;
         } catch (Exception e) {
             logger.error("{} Error checking all positions for risk exits", profilePrefix, e);
+            return false;
         }
     }
 
@@ -1285,6 +1349,7 @@ final class ExitEvaluator {
             logger.info("{} 🔍 Checking {} positions for take-profit/stop-loss", profilePrefix, alpacaPositions.size());
 
             for (var alpacaPos : alpacaPositions) {
+                try {
                 String symbol = alpacaPos.symbol();
                 if (ownedSymbols != null && !ownedSymbols.contains(symbol)) continue;
                 if (!alpacaPos.isConfirmedLong()) continue;
@@ -1319,7 +1384,8 @@ final class ExitEvaluator {
                 }
 
                 // Calculate current price from market value
-                double currentPrice = Math.abs(marketValue / qty);
+                double currentPrice = verifiedMark(alpacaPos);
+                if (!Double.isFinite(currentPrice)) continue;
 
                 // Calculate P&L percentage
                 double pnlPercent = ((currentPrice - entryPrice) / entryPrice) * 100.0;
@@ -1374,7 +1440,7 @@ final class ExitEvaluator {
                             currentPrice = filledExitPrice(symbol, currentPrice);
 
                         double pnlDollars = (currentPrice - entryPrice) * exitQty;
-                        database.closeTrade(symbol, Instant.now(), filledExitPrice(symbol, currentPrice), pnlDollars, brokerName, "eod_profit_lock");
+                        database.closeTrade(symbol, Instant.now(), currentPrice, pnlDollars, brokerName, "eod_profit_lock");
                         if (!eodDecision.isPartial()) {
                             portfolio.setPosition(symbol, Optional.empty());
                             clearPositionTracking(symbol);
@@ -1497,6 +1563,9 @@ final class ExitEvaluator {
                 // creates two competing triggers with different thresholds — the flat % fires first
                 // and overrides the ATR stop (ORCL Jul 10 2026: ATR stop -5% but flat 1% stop triggered
                 // at -1.44%, taking a $2.58 loss that the ATR stop would have held through).
+                } catch (Exception failedPosition) {
+                    logger.error("{} Profit check incomplete for a position", profilePrefix, failedPosition);
+                }
             }
         } catch (Exception e) {
             logger.error("{} Error checking positions for profit targets: {}", profilePrefix, e.getMessage(), e);

@@ -1,0 +1,106 @@
+package com.trading.portfolio;
+
+import com.trading.persistence.TradeDatabase;
+import com.trading.risk.TradePosition;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class LossGuardRegressionTest extends ProfileManagerTestBase {
+    private ExitEvaluator exits;
+    private final Instant close = Instant.now().plusSeconds(600);
+    private static final String STOP = """
+        [{"id":"s1","symbol":"SPY","side":"sell","qty":"2","type":"stop","status":"new","stop_price":"99.00"}]
+        """;
+
+    @BeforeEach void setupRisk() throws Exception {
+        setUpCommon();
+        exits = (ExitEvaluator) getField("exitEvaluator");
+        when(mockClient.hasDurableSellSafety()).thenReturn(true);
+    }
+
+    private TradePosition track(String symbol,double stop) {
+        var p = new TradePosition(symbol,100,2,stop,110,Instant.now());
+        portfolio.setPosition(symbol, Optional.of(p));
+        return p;
+    }
+
+    @Test void noSaleAtZeroInvalidOrNegativePrice() {
+        var local=track("SPY",99);
+        for (double price : new double[]{0,-1,Double.NaN,Double.POSITIVE_INFINITY}) {
+            var pos=brokerPos("SPY",2,100,price);
+            assertTrue(Double.isNaN(ExitEvaluator.verifiedMark(pos)));
+            assertFalse(ExitEvaluator.breached(local,price,2.5));
+            when(mockClient.getPositions()).thenReturn(List.of(pos));
+            assertFalse(exits.checkAllPositionsForRiskExits("[MAIN]",close));
+        }
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+    }
+
+    @Test void equalThresholdAndIndependentMaxLossApplyWithoutEntryScan() {
+        assertTrue(ExitEvaluator.breached(track("SPY",99),99,2.5));
+        assertFalse(ExitEvaluator.breached(track("SPY",99),99.01,2.5));
+        var local=track("SPY",90);
+        assertTrue(ExitEvaluator.breached(local,97.50,2.5));
+        assertFalse(ExitEvaluator.breached(local,97.51,2.5));
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,97.5)));
+        when(mockClient.getConfirmedSellFillPrice("SPY")).thenReturn(97.4);
+        exits.checkAllPositionsForRiskExits("[MAIN]",close);
+        verify(mockClient).placeUrgentSellBefore("SPY",2,close);
+        verify(mockClient,times(1)).getConfirmedSellFillPrice("SPY");
+        verify(mockDatabase).closeTrade(eq("SPY"),any(),eq(97.4),anyDouble(),eq("alpaca"),eq("strategy_exit"));
+    }
+
+    @Test void lossPathCannotSubmitAfterCloseOrWithMissingDeadline() {
+        assertThrows(IllegalStateException.class,()->exits.submitRiskExit("SPY",2,null));
+        assertThrows(IllegalStateException.class,()->exits.submitRiskExit("SPY",2,Instant.EPOCH));
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+        verify(mockClient,never()).placeOrderDirect(anyString(),anyDouble(),anyString(),anyString(),anyString(),any());
+    }
+
+    @Test void noBlindSecondSaleWhenStopWorkingOrReadUnavailable() throws Exception {
+        track("SPY",99);
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,98)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree(STOP)).thenThrow(new IllegalStateException());
+        exits.checkAllPositionsForRiskExits("[MAIN]",close);
+        exits.checkAllPositionsForRiskExits("[MAIN]",close);
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+        verify(mockClient,never()).cancelOrder(anyString());
+        verify(mockDatabase,never()).closeTrade(anyString(),any(),anyDouble(),anyDouble(),anyString(),anyString());
+        assertTrue(portfolio.getPosition("SPY").isPresent());
+    }
+
+    @Test void oneBadLotDoesNotSuppressTheNextStop() {
+        track("SPY",99);
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("QQQ",2,100,102),brokerPos("SPY",2,100,98)));
+        when(mockDatabase.wasRecentlyClosed(eq("QQQ"),anyString(),anyLong())).thenThrow(new IllegalStateException());
+        when(mockClient.getConfirmedSellFillPrice("SPY")).thenReturn(98.0);
+        assertFalse(exits.checkAllPositionsForRiskExits("[MAIN]",close));
+        verify(mockClient).placeUrgentSellBefore("SPY",2,close);
+    }
+
+    @Test void validPersistedRaisedStopSurvivesOrphanRecovery() {
+        when(mockDatabase.getOpenTradeRecords("alpaca")).thenReturn(List.of(
+                new TradeDatabase.OpenTradeRecord("SPY",100,2,101,110,Instant.now(),0)));
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,103)));
+        exits.checkAllPositionsForRiskExits("[MAIN]",close);
+        assertEquals(101,portfolio.getPosition("SPY").orElseThrow().stopLoss());
+    }
+
+    @Test void weakProtectionIsNotEnoughAndPriceUsesTheWirePrecision() throws Exception {
+        var positions=List.of(brokerPos("SPY",2,100,102));
+        track("SPY",99.004);
+        when(mockClient.getOpenOrders(null)).thenReturn(MAPPER.readTree(STOP));
+        assertEquals(ProfileManager.StopCheck.OBSERVED,profileManager.inspectLocalStops(positions));
+        track("SPY",99.01);
+        assertEquals(ProfileManager.StopCheck.UNVERIFIED,profileManager.inspectLocalStops(positions));
+        when(mockClient.getPositions()).thenReturn(positions);
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree(STOP),MAPPER.readTree(STOP.replace("99.00","99.02")));
+        exits.raiseBrokerStop("SPY",99.011,2);
+        verify(mockClient).replaceOrder("s1",null,null,99.02);
+    }
+}

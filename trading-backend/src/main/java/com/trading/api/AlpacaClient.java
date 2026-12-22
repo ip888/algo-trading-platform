@@ -426,13 +426,13 @@ public final class AlpacaClient implements BrokerClient {
             var params = objectMapper.createObjectNode();
             
             if (qty != null) {
-                params.put("qty", String.format("%.9f", qty));
+                params.put("qty", String.format(java.util.Locale.ROOT, "%.9f", qty));
             }
             if (limitPrice != null) {
-                params.put("limit_price", String.format("%.2f", limitPrice));
+                params.put("limit_price", String.format(java.util.Locale.ROOT, "%.2f", limitPrice));
             }
             if (stopPrice != null) {
-                params.put("stop_price", String.format("%.2f", stopPrice));
+                params.put("stop_price", String.format(java.util.Locale.ROOT, "%.2f", stopPrice));
             }
 
             var body = objectMapper.writeValueAsString(params);
@@ -461,11 +461,11 @@ public final class AlpacaClient implements BrokerClient {
         String tif = isFractional ? "day" : "gtc";
         var order = objectMapper.createObjectNode()
             .put("symbol", symbol)
-            .put("qty", String.format("%.9f", qty))
+            .put("qty", String.format(java.util.Locale.ROOT, "%.9f", qty))
             .put("side", "sell")
             .put("type", "stop")
             .put("time_in_force", tif)
-            .put("stop_price", String.format("%.2f", stopPrice));
+            .put("stop_price", String.format(java.util.Locale.ROOT, "%.2f", stopPrice));
 
         var body = objectMapper.writeValueAsString(order);
         logger.info("Placing native {} stop-loss order: symbol={} qty={} stopPrice={}",

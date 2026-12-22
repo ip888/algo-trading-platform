@@ -1,6 +1,5 @@
 package com.trading.portfolio;
 
-import com.trading.filters.MarketHoursFilter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import java.time.Instant;
@@ -49,9 +48,8 @@ class LocalStopWatchTest extends ProfileManagerTestBase {
 
     @Test void auditRunsWithoutAnEntrySignalAndDoesNotMutateOrders() throws Exception {
         setField("reconciledInventory",List.of(brokerPos("SPY",2,100,99)));
-        setField("marketHoursFilter",mock(MarketHoursFilter.class));
         when(mockClient.getOpenOrders(null)).thenReturn(MAPPER.createArrayNode());
-        profileManager.checkLocalProtection("[MAIN]");
+        profileManager.checkLocalProtection("[MAIN]", () -> false);
         profileManager.noteCoverage(OBSERVED);
         profileManager.noteCoverage(UNKNOWN);
         assertEquals(Boolean.TRUE,getField("coverUnknown"));

@@ -248,12 +248,12 @@ public class ProfileManager implements Runnable {
 
     // EOD and urgent retries retain priority. The regular risk manager re-reads the
     // actual long and order book. A missing stop alone never authorizes a sale.
-    void checkLocalProtection(String prefix) {
+    void checkLocalProtection(String prefix, java.util.function.BooleanSupplier regularMarketOpen) {
         if (!profile.isMainProfile() || !client.hasDurableSellSafety()) return;
         var inventory = reconciledInventory;
         if (inventory != null && inventory.isEmpty() && portfolio.getActivePositionCount() == 0) return;
         noteCoverage(inspectStops(inventory, () -> client.getOpenOrders(null)));
-        if (coverUnknown && inventory != null && !inventory.isEmpty() && guardedRegularMarketOpen()) {
+        if (coverUnknown && inventory != null && !inventory.isEmpty() && regularMarketOpen.getAsBoolean()) {
             var close = verifiedUrgentClose();
             if (close != null) {
                 exitEvaluator.checkAllPositionsForRiskExits(prefix, close);
@@ -734,7 +734,7 @@ public class ProfileManager implements Runnable {
             }
         }
 
-        checkLocalProtection(profilePrefix);
+        checkLocalProtection(profilePrefix, this::guardedRegularMarketOpen);
 
         // Get current market regime (uses advanced detection if enabled)
         MarketRegime regime;

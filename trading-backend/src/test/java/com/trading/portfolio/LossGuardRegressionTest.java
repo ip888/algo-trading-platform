@@ -29,6 +29,50 @@ class LossGuardRegressionTest extends ProfileManagerTestBase {
         return p;
     }
 
+    @Test void earlyPassLeavesOtherPositionsForNormalAnalysisAndNeverSubmitsTwice() {
+        track("SPY",99);
+        track("QQQ",99);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                brokerPos("SPY",2,100,98),brokerPos("QQQ",2,100,101)));
+        when(mockClient.getConfirmedSellFillPrice("SPY")).thenReturn(98.0);
+        var handled = new java.util.HashSet<String>();
+        assertTrue(exits.checkAllPositionsForRiskExits("[MAIN]",close,handled,true));
+        assertEquals(java.util.Set.of("SPY"),handled);
+        when(mockClient.getPositions()).thenReturn(List.of(
+                brokerPos("SPY",2,100,98),brokerPos("QQQ",2,100,98)));
+        when(mockClient.getConfirmedSellFillPrice("QQQ")).thenReturn(98.0);
+        exits.checkAllPositionsForRiskExits("[MAIN]",close,handled,false);
+        verify(mockClient).placeUrgentSellBefore("SPY",2,close);
+        verify(mockClient).placeUrgentSellBefore("QQQ",2,close);
+    }
+
+    @Test void ordinaryTargetCannotBecomeAnUrgentMarketOrder() {
+        track("SPY",99);
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,111)));
+        assertTrue(exits.checkAllPositionsForRiskExits("[MAIN]",close));
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+        verify(mockClient,never()).placeOrderDirect(anyString(),anyDouble(),anyString(),anyString(),anyString(),any());
+        verify(mockDatabase,never()).rememberUrgentExit(anyString(),anyString(),anyLong(),anyString());
+    }
+
+    @Test void discretionarySellsKeepNormalCircuitBreakerAndDeadline() {
+        assertThrows(IllegalStateException.class,()->exits.submitDiscretionaryExit("SPY",2,null));
+        assertThrows(IllegalStateException.class,()->exits.submitDiscretionaryExit("SPY",2,Instant.EPOCH));
+        exits.submitDiscretionaryExit("SPY",2,close);
+        verify(mockClient).placeEodSellBefore("SPY",2,close);
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+    }
+
+    @Test void unknownFillDoesNotClearTrackingOrBookProfitAtTheQuote() {
+        var local=track("SPY",99);
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,98)));
+        when(mockClient.getConfirmedSellFillPrice("SPY")).thenThrow(new IllegalStateException());
+        assertThrows(IllegalStateException.class,()->exits.handleSell("SPY",98,local,"[MAIN]",close));
+        verify(mockClient).placeEodSellBefore("SPY",2,close);
+        assertTrue(portfolio.getPosition("SPY").isPresent());
+        verify(mockDatabase,never()).closeTrade(anyString(),any(),anyDouble(),anyDouble(),anyString(),anyString());
+    }
+
     @Test void noSaleAtZeroInvalidOrNegativePrice() {
         var local=track("SPY",99);
         for (double price : new double[]{0,-1,Double.NaN,Double.POSITIVE_INFINITY}) {

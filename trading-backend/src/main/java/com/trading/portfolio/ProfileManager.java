@@ -210,7 +210,7 @@ public class ProfileManager implements Runnable {
 
     // No cross-cycle cache. A later fill cannot clear a warning about another position.
     private boolean coverUnknown;
-    private boolean earlyRiskChecked;
+    private Set<String> earlyRiskChecked = new HashSet<>();
     private boolean riskScanIncomplete;
     private boolean unverifiedSubmission;
     private List<Position> reconciledInventory;
@@ -269,8 +269,9 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private void runLiveRiskScan(String prefix, Instant close) {
-        if (!exitEvaluator.checkAllPositionsForRiskExits(prefix, close)) {
+    private void runLiveRiskScan(String prefix, Instant close, boolean lossOnly) {
+        if (earlyRiskChecked == null) earlyRiskChecked = new HashSet<>();
+        if (!exitEvaluator.checkAllPositionsForRiskExits(prefix, close, earlyRiskChecked, lossOnly)) {
             riskScanIncomplete = true;
             observed("RISK_SCAN_INCOMPLETE");
         }
@@ -290,8 +291,7 @@ public class ProfileManager implements Runnable {
         if ((breach || coverUnknown) && inventory != null && !inventory.isEmpty() && regularMarketOpen.getAsBoolean()) {
             var close = verifiedUrgentClose();
             if (close != null) {
-                runLiveRiskScan(prefix, close);
-                earlyRiskChecked = true;
+                runLiveRiskScan(prefix, close, true);
             }
         }
     }
@@ -641,7 +641,8 @@ public class ProfileManager implements Runnable {
             buys = sells = attempts = 0;
             reasons.clear();
             cycleOutcome = "SCANNED";
-            coverUnknown = earlyRiskChecked = riskScanIncomplete = unverifiedSubmission = false;
+            coverUnknown = riskScanIncomplete = unverifiedSubmission = false;
+            earlyRiskChecked = new HashSet<>();
             reconciledInventory = null;
             releaseCandidate = "NOT_TESTED";
             evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
@@ -1025,7 +1026,9 @@ public class ProfileManager implements Runnable {
         // Auto-close worst positions if over limit
         // Only during market hours — sell orders can't fill pre-market
         if (guardedRegularMarketOpen()) {
-            exitEvaluator.cleanupExcessPositions(profilePrefix);
+            exitEvaluator.cleanupExcessPositions(profilePrefix,
+                    client.hasDurableSellSafety() && portfolio.getActivePositionCount() > config.getMaxPositionsAtOnce()
+                            ? verifiedUrgentClose() : null);
         }
 
         // Check market hours
@@ -1065,6 +1068,7 @@ public class ProfileManager implements Runnable {
         // Trade each symbol
         for (String symbol : symbolsToProcess) {
             try {
+                if (earlyRiskChecked != null && earlyRiskChecked.contains(symbol)) continue;
                 tradeSymbol(symbol, targetSymbols, equity, buyingPower, regime, currentVix, profilePrefix);
             } catch (PDTRejectedException e) {
                 symbolErrors++;
@@ -1450,7 +1454,7 @@ public class ProfileManager implements Runnable {
         // Only run during market hours — orders with extended_hours=false can't fill pre-market
         if (guardedRegularMarketOpen()) {
             if (client.hasDurableSellSafety()) {
-                if (!earlyRiskChecked) runLiveRiskScan(profilePrefix, verifiedUrgentClose());
+                runLiveRiskScan(profilePrefix, verifiedUrgentClose(), false);
             } else {
                 exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
             }
@@ -1558,6 +1562,19 @@ public class ProfileManager implements Runnable {
         }
     }
 
+    private void executeSignalExit(String symbol, double price, TradePosition position, String prefix) throws Exception {
+        var close = client.hasDurableSellSafety() ? verifiedUrgentClose() : null;
+        try {
+            exitEvaluator.handleSell(symbol, price, position, prefix, close);
+        } catch (Exception failure) {
+            if (client.hasDurableSellSafety()) {
+                riskScanIncomplete = true;
+                observed("RISK_SCAN_INCOMPLETE");
+            }
+            throw failure;
+        }
+    }
+
     private void evaluateSymbol(String symbol, List<String> targetSymbols, double equity, double buyingPower,
                                 MarketRegime regime, double currentVix, String profilePrefix) throws Exception {
         // ========== SYMBOL BLACKLIST ==========
@@ -1621,6 +1638,8 @@ public class ProfileManager implements Runnable {
                     // Do not close a trade at the last quote or fabricate a fill.
                     return;
                 } catch (Exception e) {
+                    riskScanIncomplete = true;
+                    observed("RISK_SCAN_INCOMPLETE");
                     logger.error("{} MAX LOSS SELL unresolved for {}. Inspect broker order status; no blind retry.",
                         profilePrefix, symbol, e);
                     TradingWebSocketHandler.broadcastActivity(
@@ -1641,17 +1660,15 @@ public class ProfileManager implements Runnable {
                     
                     try {
                         exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
-                        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
-                        client.placeOrder(symbol, qty, "sell", "market", "day", null);
-                        logger.info("{} ✅ Time-based exit order placed for {}", profilePrefix, symbol);
-
-                        // Record trade close
-                        database.closeTrade(symbol, Instant.now(),
-                            client.hasDurableSellSafety() ? client.getConfirmedSellFillPrice(symbol) : currentPrice,
-                            pnl, brokerName, "max_hold_time");
-                        portfolio.setPosition(symbol, Optional.empty());
-                        exitEvaluator.clearPositionTracking(symbol);
-                        exitEvaluator.applyPostExitCooldown(symbol, currentPrice, pnl, profilePrefix, "time-based");
+                    var deadline = client.hasDurableSellSafety() ? verifiedUrgentClose() : null;
+                    exitEvaluator.submitDiscretionaryExit(symbol, qty, deadline);
+                    double realized = client.hasDurableSellSafety()
+                            ? client.getConfirmedSellFillPrice(symbol) : currentPrice;
+                    pnl = pos.calculatePnL(realized);
+                    database.closeTrade(symbol, Instant.now(), realized, pnl, brokerName, "max_hold_time");
+                    portfolio.setPosition(symbol, Optional.empty());
+                    exitEvaluator.clearPositionTracking(symbol);
+                    exitEvaluator.applyPostExitCooldown(symbol, realized, pnl, profilePrefix, "time-based");
 
                         TradingWebSocketHandler.broadcastActivity(
                             String.format("[%s] TIME-BASED EXIT: %s (held %d hours)",
@@ -1662,6 +1679,11 @@ public class ProfileManager implements Runnable {
                         return;
                     } catch (Exception e) {
                         logger.error("{} Failed to place time-based exit order for {}", profilePrefix, symbol, e);
+                    if (client.hasDurableSellSafety()) {
+                        riskScanIncomplete = true;
+                        observed("RISK_SCAN_INCOMPLETE");
+                        return; // A second signal is not authority to retry this SELL.
+                    }
                     }
                 }
             }
@@ -1783,7 +1805,7 @@ public class ProfileManager implements Runnable {
                             profile.name(), symbol, lossPercent, emergencyThreshold),
                         "ERROR"
                     );
-                    exitEvaluator.handleSell(symbol, currentPrice, position, profilePrefix);
+                    executeSignalExit(symbol, currentPrice, position, profilePrefix);
                     return;
                 }
 
@@ -1809,7 +1831,7 @@ public class ProfileManager implements Runnable {
                 if (lossPercent <= -0.25) {
                     logger.info("{} {}: Early loss cut — {}%, bypassing min-hold restriction",
                         profilePrefix, symbol, String.format("%.2f", lossPercent));
-                    exitEvaluator.handleSell(symbol, currentPrice, position, profilePrefix);
+                    executeSignalExit(symbol, currentPrice, position, profilePrefix);
                     return;
                 }
 
@@ -1833,7 +1855,7 @@ public class ProfileManager implements Runnable {
                     logger.warn("{} {}: SELL blocked by PDT protection", profilePrefix, symbol);
                     return;
                 }
-                exitEvaluator.handleSell(symbol, currentPrice, currentPosition.get(), profilePrefix);
+                executeSignalExit(symbol, currentPrice, currentPosition.get(), profilePrefix);
             }
         } else {
             // HOLD - update trailing stop if position exists

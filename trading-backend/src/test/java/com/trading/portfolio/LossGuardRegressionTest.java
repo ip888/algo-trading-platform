@@ -73,6 +73,39 @@ class LossGuardRegressionTest extends ProfileManagerTestBase {
         verify(mockDatabase,never()).closeTrade(anyString(),any(),anyDouble(),anyDouble(),anyString(),anyString());
     }
 
+    @Test void raisedFloorIsBoundToOneLot(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        Instant time = Instant.now();
+        try (var db = new TradeDatabase(dir.resolve("stop.db").toString())) {
+            db.recordTrade("SPY","test","MAIN","alpaca",time,100,2,99,110);
+            assertFalse(db.raiseOpenLotStop("SPY","alpaca",time.plusSeconds(1),2,99,101));
+            assertFalse(db.raiseOpenLotStop("SPY","alpaca",time,1,99,101));
+            assertFalse(db.raiseOpenLotStop("SPY","alpaca",time,2,99,98));
+            assertTrue(db.raiseOpenLotStop("SPY","alpaca",time,2,99,101));
+            assertFalse(db.raiseOpenLotStop("SPY","alpaca",time,2,99,102));
+            assertEquals(101,db.getOpenTradeRecords("alpaca").getFirst().stopLoss());
+            db.recordTrade("SPY","test","MAIN","alpaca",time.plusSeconds(1),100,2,99,110);
+            assertFalse(db.raiseOpenLotStop("SPY","alpaca",time,2,101,102));
+        }
+    }
+
+    @Test void failedWriteKeepsLocalFloorButCannotAuthorizePatchUntilSameLotIsVerified() throws Exception {
+        var local = track("SPY",99);
+        when(mockConfig.isBreakevenStopEnabled()).thenReturn(true);
+        when(mockConfig.getBreakevenTriggerPercent()).thenReturn(0.5);
+        when(mockDatabase.raiseOpenLotStop("SPY","alpaca",local.entryTime(),2,99,100))
+                .thenReturn(false,false,true);
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,101)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree(STOP),
+                MAPPER.readTree(STOP.replace("99.00","100.00")));
+        exits.checkBreakevenStop("[MAIN]","SPY",100,1,2);
+        assertEquals(100,portfolio.getPosition("SPY").orElseThrow().stopLoss());
+        exits.checkBreakevenStop("[MAIN]","SPY",100,1,2);
+        verify(mockClient,never()).replaceOrder(anyString(),any(),any(),any());
+        exits.checkBreakevenStop("[MAIN]","SPY",100,1,2);
+        verify(mockClient).replaceOrder("s1",null,null,100d);
+        verify(mockClient,never()).cancelOrder(anyString());
+    }
+
     @Test void noSaleAtZeroInvalidOrNegativePrice() {
         var local=track("SPY",99);
         for (double price : new double[]{0,-1,Double.NaN,Double.POSITIVE_INFINITY}) {

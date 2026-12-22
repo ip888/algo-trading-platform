@@ -83,6 +83,9 @@ final class ExitEvaluator {
     private final double capital;
 
     /** Symbols with an active breakeven stop already placed — prevents cancel+replace every cycle. */
+    // Original lot snapshot for a tighter in-memory floor not yet committed.
+    private final java.util.Map<String, TradePosition> pendingFloor =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<String> breakevenStopsActive = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** Live reads of ProfileManager's per-cycle market snapshot — always the latest value, not captured at construction. */
@@ -423,6 +426,7 @@ final class ExitEvaluator {
         riskGate.globalHeldSymbols().remove(symbol);
         riskGate.scalpHeldSymbols().remove(symbol);
         trailingTargetManager.removePosition(symbol);
+        pendingFloor.remove(symbol);
         breakevenStopsActive.remove(symbol);
         entryAnchored.remove(symbol);
         database.deleteBotState("trailing:" + symbol + ":" + brokerName);
@@ -669,6 +673,48 @@ final class ExitEvaluator {
         );
     }
 
+    boolean preserveRaisedFloor(TradePosition before, TradePosition raised) {
+        String symbol = before.symbol();
+        if (!(raised.stopLoss() > before.stopLoss()) || !Double.isFinite(raised.stopLoss())
+                || !symbol.equals(raised.symbol()) || !java.util.Objects.equals(before.entryTime(), raised.entryTime())
+                || before.quantity() != raised.quantity()) return false;
+        if (!client.hasDurableSellSafety()) {
+            portfolio.setPosition(symbol, Optional.of(raised));
+            database.updateStop(symbol, brokerName, raised.stopLoss());
+            return true;
+        }
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            if (!portfolio.getPosition(symbol).filter(before::equals).isPresent()) return false;
+            boolean saved = persistFloor(before, raised);
+            // Do not drop the in-process threshold on a storage failure. A failed
+            // identity check cannot authorize a PATCH to a possibly different lot.
+            portfolio.setPosition(symbol, Optional.of(raised));
+            if (!saved) {
+                logger.error("Raised stop is local only; verify persisted lot and broker protection");
+                TradingWebSocketHandler.broadcastActivity(
+                        "Raised stop persistence unverified. Check the lot and broker protection.", "ERROR");
+            }
+            return saved;
+        }
+    }
+
+    private boolean persistFloor(TradePosition original, TradePosition raised) {
+        String symbol = original.symbol();
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            if (portfolio.getPosition(symbol).filter(original::equals).isEmpty()) return false;
+            TradePosition from = pendingFloor.getOrDefault(symbol, original);
+            if (!java.util.Objects.equals(from.entryTime(), original.entryTime())
+                    || from.quantity() != original.quantity()) return false;
+            if (!database.raiseOpenLotStop(symbol, brokerName, from.entryTime(),
+                    from.quantity(), from.stopLoss(), raised.stopLoss())) {
+                pendingFloor.putIfAbsent(symbol, original);
+                return false;
+            }
+            pendingFloor.remove(symbol);
+            return true;
+        }
+    }
+
     void updateTrailingStop(String symbol, double currentPrice, TradePosition position,
                              String profilePrefix) {
 
@@ -691,8 +737,7 @@ final class ExitEvaluator {
 
         // Persist the tighter stop if it moved up
         if (updatedPosition.stopLoss() > position.stopLoss()) {
-            portfolio.setPosition(symbol, Optional.of(updatedPosition));
-            database.updateStop(symbol, brokerName, updatedPosition.stopLoss());
+            if (!preserveRaisedFloor(position, updatedPosition)) return;
             // Persist trailing-target state so it survives a JVM restart.
             // Without this, the multi-level trail level resets to 0 on redeploy and the
             // stop reverts to entry-time calculation, potentially giving back captured gains.
@@ -1186,7 +1231,10 @@ final class ExitEvaluator {
                                 position.symbol(), position.entryPrice(), position.quantity(),
                                 breakevenStop, position.takeProfit(), position.entryTime(),
                                 position.highestPrice(), position.partialExitsExecuted());
-                            portfolio.setPosition(symbol, Optional.of(tightened));
+                            if (!preserveRaisedFloor(position, tightened)) {
+                                complete = false;
+                                continue;
+                            }
                             logger.info("{} {} 📉 REGIME→BEARISH: tightened SL to breakeven ${} (+{}%)",
                                 profilePrefix, symbol,
                                 String.format("%.2f", tightened.stopLoss()),
@@ -1656,9 +1704,8 @@ final class ExitEvaluator {
 
     /**
      * Check and apply breakeven stop: move stop loss to entry price when position reaches trigger profit.
-     * Cancels both stop and take-profit orders from the original bracket, then places a single GTC stop
-     * at entry price. Uses GTC so the stop survives a bot restart. Runs only once per position —
-     * subsequent cycles skip via breakevenStopsActive to avoid hammering the Alpaca orders API.
+     * Preserve the bracket. A successful PATCH alone cannot prove coverage.
+     * Subsequent cycles still audit the price and remaining quantity.
      */
     void checkBreakevenStop(String profilePrefix, String symbol, double entryPrice, double pnlPercent, double qty) {
         if (!config.isBreakevenStopEnabled()) {
@@ -1675,10 +1722,23 @@ final class ExitEvaluator {
                 profilePrefix, symbol, String.format("%.2f", pnlPercent), triggerPercent);
 
             try {
-                raiseBrokerStop(symbol, entryPrice, qty);
+                double floor = entryPrice;
+                if (client.hasDurableSellSafety()) {
+                    var tracked = portfolio.getPosition(symbol).orElse(null);
+                    if (tracked == null || tracked.quantity() != qty || tracked.entryPrice() != entryPrice) return;
+                    floor = Math.max(tracked.stopLoss(), entryPrice);
+                    if (floor > tracked.stopLoss()) {
+                        var raised = new TradePosition(symbol, entryPrice, qty, floor, tracked.takeProfit(),
+                                tracked.entryTime(), tracked.highestPrice(), tracked.partialExitsExecuted());
+                        if (!preserveRaisedFloor(tracked, raised)) return;
+                } else if (pendingFloor.containsKey(symbol) && !persistFloor(tracked, tracked)) {
+                    return;
+                    }
+                }
+                raiseBrokerStop(symbol, floor, qty);
                 breakevenStopsActive.add(symbol);
 
-                logger.info("{} ✅ Breakeven GTC stop placed for {} at ${} (entry price)",
+                logger.info("{} ✅ Breakeven stop verified for {} at ${} (entry price)",
                     profilePrefix, symbol, String.format("%.2f", entryPrice));
 
                 TradingWebSocketHandler.broadcastActivity(

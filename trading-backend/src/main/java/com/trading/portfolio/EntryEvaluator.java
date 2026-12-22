@@ -1,5 +1,7 @@
 package com.trading.portfolio;
 
+import com.trading.ops.EntryBlockCode;
+
 import com.trading.api.model.LiveBarQuality;
 import com.trading.ai.SentimentAnalyzer;
 import com.trading.ai.SignalPredictor;
@@ -57,7 +59,7 @@ final class EntryEvaluator {
     record Pass() implements Result {}
 
     /** A gate failed. {@code reason} is for diagnostics only — already logged by the gate. */
-    record Blocked(String reason) implements Result {}
+    record Blocked(EntryBlockCode category, String reason) implements Result {}
 
     private final TradingProfile profile;
     private final Config config;
@@ -259,7 +261,7 @@ final class EntryEvaluator {
         if (currentOwner != null && !currentOwner.equals(profilePrefix)) {
             logger.info("{} {} BUY skipped — already held by {} (cross-profile exclusion)",
                 profilePrefix, symbol, currentOwner);
-            return new Blocked("already held by " + currentOwner + " (cross-profile exclusion)");
+            return new Blocked(EntryBlockCode.CROSS_PROFILE, "already held by " + currentOwner + " (cross-profile exclusion)");
         }
 
         // ========== ENTRY STAGGER (90-second minimum spacing) ==========
@@ -272,7 +274,7 @@ final class EntryEvaluator {
             long secsLeft = (RiskGate.MIN_ENTRY_SPACING_MS - (nowMs - riskGate.lastEntryEpochMs())) / 1000;
             logger.info("{} {} BUY SKIPPED — entry stagger: {}s until next entry allowed",
                 profilePrefix, symbol, secsLeft);
-            return new Blocked("entry stagger: " + secsLeft + "s remaining");
+            return new Blocked(EntryBlockCode.SPACING, "entry stagger: " + secsLeft + "s remaining");
         }
 
         // ========== DAILY LOSS CIRCUIT BREAKER ==========
@@ -288,7 +290,7 @@ final class EntryEvaluator {
                     String.format("[%s] 🛑 DAILY LOSS LIMIT: no new entries (today=$%.2f)",
                         profile.name(), todayPnLValue),
                     "WARN");
-                return new Blocked("daily loss limit hit");
+                return new Blocked(EntryBlockCode.DAILY_LOSS, "daily loss limit hit");
             }
         }
 
@@ -299,9 +301,9 @@ final class EntryEvaluator {
         var heldBlock = heldPositionBlock(profilePrefix, symbol);
         if (heldBlock != null) {
             TradingWebSocketHandler.broadcastActivity(
-                String.format("[%s] ⛔ %s blocked — %s", profile.name(), symbol, heldBlock),
+                String.format("[%s] ⛔ %s blocked — %s", profile.name(), symbol, heldBlock.reason()),
                 "WARN");
-            return new Blocked(heldBlock);
+            return heldBlock;
         }
 
         // ========== DAILY PROFIT TARGET HALT ==========
@@ -313,7 +315,7 @@ final class EntryEvaluator {
                 profilePrefix, symbol,
                 String.format("%.2f", todayPnL.getAsDouble()),
                 String.format("%.2f", config.getDailyProfitTarget()));
-            return new Blocked("daily profit target reached");
+            return new Blocked(EntryBlockCode.DAILY_TARGET, "daily profit target reached");
         }
 
         // ========== PDT RESERVATION CHECK ==========
@@ -343,7 +345,7 @@ final class EntryEvaluator {
                         profile.name(), symbol, currentDayTrades),
                     "WARN"
                 );
-                return new Blocked("PDT reservation: " + currentDayTrades + "/3 day trades used");
+                return new Blocked(EntryBlockCode.PDT, "PDT reservation: " + currentDayTrades + "/3 day trades used");
             }
         }
 
@@ -359,7 +361,7 @@ final class EntryEvaluator {
                     profile.name(), symbol, remainingMin),
                 "INFO"
             );
-            return new Blocked("stop loss cooldown: " + remainingMin + " min remaining");
+            return new Blocked(EntryBlockCode.STOP_COOLDOWN, "stop loss cooldown: " + remainingMin + " min remaining");
         }
 
         // ========== PER-SYMBOL POST-LOSS COOLDOWN (Tier 1.1) ==========
@@ -377,7 +379,7 @@ final class EntryEvaluator {
                     String.format("[%s] ⛔ %s post-loss cooldown: %dh left (%d consec losses)",
                         profile.name(), symbol, remHours, losses),
                     "WARN");
-                return new Blocked(reason);
+                return new Blocked(EntryBlockCode.LOSS_COOLDOWN, reason);
             }
         }
 
@@ -396,7 +398,7 @@ final class EntryEvaluator {
                 String.format("[%s] ⛔ %s blocked: first %d min after open",
                     profile.name(), symbol, config.getNoTradeOpenWindowMinutes()),
                 "INFO");
-            return new Blocked(reason);
+            return new Blocked(EntryBlockCode.OPEN_WINDOW, reason);
         }
 
         // ========== MAIN STRATEGY EOD CUTOFF ==========
@@ -413,7 +415,7 @@ final class EntryEvaluator {
                 if (!nowET.isBefore(mainCutoff)) {
                     logger.info("{} {}: BUY BLOCKED — within {}min of EOD (main strategy needs 3+ hrs for 1.5% TP)",
                         profilePrefix, symbol, config.getMainEodEntryCutoffMinutes());
-                    return new Blocked("within " + config.getMainEodEntryCutoffMinutes() + "min of EOD");
+                    return new Blocked(EntryBlockCode.CLOSE_WINDOW, "within " + config.getMainEodEntryCutoffMinutes() + "min of EOD");
                 }
             } catch (Exception e) {
                 logger.warn("{} {}: Could not parse EOD time for main-entry cutoff: {}", profilePrefix, symbol, e.getMessage());
@@ -429,7 +431,7 @@ final class EntryEvaluator {
                 profilePrefix, symbol,
                 String.format("%.1f", currentVix), String.format("%.1f", config.getVixEntryMinimum()),
                 String.format("%.2f", config.getVixScaledTakeProfit(currentVix)));
-            return new Blocked("VIX " + currentVix + " below minimum " + config.getVixEntryMinimum());
+            return new Blocked(EntryBlockCode.VIX, "VIX " + currentVix + " below minimum " + config.getVixEntryMinimum());
         }
 
         // ========== LUNCH BLACKOUT / POWER HOURS GATE ==========
@@ -443,7 +445,7 @@ final class EntryEvaluator {
                 if (!nowET.isBefore(lunchStart) && nowET.isBefore(lunchEnd)) {
                     logger.info("{} {}: BUY BLOCKED — lunch blackout ({}-{} ET, low-movement period)",
                         profilePrefix, symbol, lunchStart, lunchEnd);
-                    return new Blocked("lunch blackout " + lunchStart + "-" + lunchEnd + " ET");
+                    return new Blocked(EntryBlockCode.LUNCH, "lunch blackout " + lunchStart + "-" + lunchEnd + " ET");
                 }
             } catch (Exception e) {
                 logger.debug("{} Lunch blackout parse error: {}", profilePrefix, e.getMessage());
@@ -482,7 +484,7 @@ final class EntryEvaluator {
                         String.format("[%s] ⛔ %s blocked: VIX %.1f too low for STRONG_BEAR entry (min %.0f)",
                             profile.name(), symbol, currentVix, bearVixMin),
                         "WARN");
-                    return new Blocked(reason);
+                    return new Blocked(EntryBlockCode.BEAR_VIX, reason);
                 }
             }
             // Gate 2: regime persistence during market hours (applies to both STRONG_BEAR and WEAK_BEAR)
@@ -501,7 +503,7 @@ final class EntryEvaluator {
                     String.format("[%s] ⛔ %s blocked: bearish regime not yet confirmed (%d min remaining)",
                         profile.name(), symbol, remainingMin),
                     "INFO");
-                return new Blocked(reason);
+                return new Blocked(EntryBlockCode.BEAR_PERSISTENCE, reason);
             }
         }
 
@@ -520,7 +522,7 @@ final class EntryEvaluator {
                         && calendar.blocksUnknownEntries()) {
                     String reason = "earnings calendar coverage unknown: " + earnings.coverage();
                     blockBuy(symbol, reason, currentPrice, regime, currentVix);
-                    return new Blocked(reason);
+                    return new Blocked(EntryBlockCode.EARNINGS_UNKNOWN, reason);
                 }
                 if (earnings.blackout() == com.trading.earnings.EarningsCalendarService.BlackoutStatus.BLACKOUT) {
                     String reason = String.format("earnings blackout: ±%d/±%dh window",
@@ -530,7 +532,7 @@ final class EntryEvaluator {
                     TradingWebSocketHandler.broadcastActivity(
                         String.format("[%s] ⛔ %s earnings blackout active", profile.name(), symbol),
                         "WARN");
-                    return new Blocked(reason);
+                    return new Blocked(EntryBlockCode.EARNINGS, reason);
                 }
             } catch (Exception e) {
                 logger.debug("{} Earnings check failed for {}: {}", profilePrefix, symbol, e.getMessage());
@@ -562,7 +564,7 @@ final class EntryEvaluator {
                         profile.name(), symbol, RiskGate.MIN_PRICE_IMPROVEMENT_PERCENT, lastExit),
                     "INFO"
                 );
-                return new Blocked("waiting for price improvement below last exit $" + lastExit);
+                return new Blocked(EntryBlockCode.REENTRY_PRICE, "waiting for price improvement below last exit $" + lastExit);
             } else {
                 // Price has dropped enough below exit — clear gate and allow entry
                 logger.info("{} {} PRICE IMPROVED {}% below last exit ${} — allowing re-entry",
@@ -599,7 +601,7 @@ final class EntryEvaluator {
                             profile.name(), symbol, gapDownPct, prevClose),
                         "WARN"
                     );
-                    return new Blocked(reason);
+                    return new Blocked(EntryBlockCode.GAP_DOWN, reason);
                 } else {
                     if (isEarningsGap && gapDownPct >= gapDownThreshold) {
                         logger.info("{} {} gap-down {}% — earnings/news gap, allowing MTF to decide",
@@ -637,7 +639,7 @@ final class EntryEvaluator {
                         String.format("[%s] ⛔ BUY BLOCKED: %s %s", profile.name(), symbol, reason),
                         "WARN"
                     );
-                    return new Blocked(reason);
+                    return new Blocked(EntryBlockCode.DOWNTREND, reason);
                 }
 
                 // Falling-knife filter: catches "dead cat bounce" entries where a 1-hour bounce
@@ -658,7 +660,7 @@ final class EntryEvaluator {
                             TradingWebSocketHandler.broadcastActivity(
                                 String.format("[%s] ⛔ BUY BLOCKED: %s %s", profile.name(), symbol, reason),
                                 "WARN");
-                            return new Blocked(reason);
+                            return new Blocked(EntryBlockCode.FALLING_PRICE, reason);
                         }
                     }
                 }
@@ -687,7 +689,7 @@ final class EntryEvaluator {
                     profile.name(), symbol, effectiveMaxPositions),
                 "WARN"
             );
-            return new Blocked("max positions reached");
+            return new Blocked(EntryBlockCode.MAX_POSITIONS, "max positions reached");
         }
 
         // ========== CORRELATION / CONCENTRATION CAP (Tier 2.4) ==========
@@ -712,7 +714,7 @@ final class EntryEvaluator {
                             String.format("[%s] ⛔ %s correlation cap: %d ≥%.2f (max %d)",
                                 profile.name(), symbol, relatedHits, thr, maxConc),
                             "WARN");
-                        return new Blocked(reason);
+                        return new Blocked(EntryBlockCode.CORRELATION, reason);
                     }
                 }
             } catch (Exception e) {
@@ -720,7 +722,7 @@ final class EntryEvaluator {
                 // historical market data / correlation calculation is unavailable.
                 logger.error("{} Correlation exposure is UNKNOWN for {}; blocking new BUY",
                     profilePrefix, symbol, e);
-                return new Blocked("portfolio correlation risk unavailable");
+                return new Blocked(EntryBlockCode.CORRELATION_UNKNOWN, "portfolio correlation risk unavailable");
             }
         }
 
@@ -735,19 +737,19 @@ final class EntryEvaluator {
                 if (brokerPositions == null || openOrders == null || !openOrders.isArray()
                     || !openOrders.isEmpty() || brokerPositions.stream()
                         .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()) && p.quantity() != 0.0)) {
-                    return new Blocked("cannot safely clear broker entry intent");
+                    return new Blocked(EntryBlockCode.INTENT, "cannot safely clear broker entry intent");
                 }
                 if (!canReleaseNoFillIntent(order)) {
                     var orderHistory = client.getOrderHistory(symbol, 50);
                     if (!canReleaseSettledIntent(order, orderHistory)) {
-                        return new Blocked("unresolved broker entry intent " + intent.clientOrderId());
+                        return new Blocked(EntryBlockCode.INTENT, "unresolved broker entry intent " + intent.clientOrderId());
                     }
                 }
                 database.releaseBrokerEntryIntent(intent.broker(), symbol, intent.clientOrderId());
             }
         } catch (Exception e) {
             logger.error("{} {}: unresolved broker entry intent; blocking BUY", profilePrefix, symbol, e);
-            return new Blocked("broker intent reconciliation unavailable");
+            return new Blocked(EntryBlockCode.INTENT_UNKNOWN, "broker intent reconciliation unavailable");
         }
 
         // A completed SELL is not itself proof that the account is flat.
@@ -763,13 +765,13 @@ final class EntryEvaluator {
                     || livePositions == null || liveOrders == null || !liveOrders.isArray()
                     || !liveOrders.isEmpty() || livePositions.stream()
                         .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()) && p.quantity() != 0.0)) {
-                    return new Blocked("SELL reconciliation incomplete; new BUY blocked");
+                    return new Blocked(EntryBlockCode.SELL_RECONCILIATION, "SELL reconciliation incomplete; new BUY blocked");
                 }
                 database.releaseBrokerExitIntent("alpaca", symbol, exitIntent.clientOrderId());
             }
         } catch (Exception e) {
             logger.error("{} {}: SELL state unknown, refusing BUY", profilePrefix, symbol, e);
-            return new Blocked("SELL reconciliation unavailable");
+            return new Blocked(EntryBlockCode.SELL_RECONCILIATION, "SELL reconciliation unavailable");
         }
 
         // ========== BROKER-AUTHORITATIVE ENTRY SAFETY ==========
@@ -779,10 +781,10 @@ final class EntryEvaluator {
         try {
             var positions = client.getPositions();
             if (positions == null) {
-                return new Blocked("broker positions unavailable");
+                return new Blocked(EntryBlockCode.POSITIONS_UNKNOWN, "broker positions unavailable");
             }
             if (positions.stream().anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()) && p.quantity() > 0.0)) {
-                return new Blocked("broker already holds position");
+                return new Blocked(EntryBlockCode.ALREADY_HELD, "broker already holds position");
             }
 
             // Do not add new exposure while existing positions lack verified
@@ -795,16 +797,16 @@ final class EntryEvaluator {
                         protectiveOrders, held.symbol(), held.quantity())) {
                     logger.error("{} Blocking new BUY {}: {} quantity {} has no verified broker-side stop",
                         profilePrefix, symbol, held.symbol(), held.quantity());
-                    return new Blocked("existing position lacks verified broker stop");
+                    return new Blocked(EntryBlockCode.STOP_UNVERIFIED, "existing position lacks verified broker stop");
                 }
             }
 
             var pendingOrders = client.getOpenOrders(symbol);
             if (pendingOrders == null || !pendingOrders.isArray()) {
-                return new Blocked("broker open-order response invalid");
+                return new Blocked(EntryBlockCode.ORDERS_UNKNOWN, "broker open-order response invalid");
             }
             if (!pendingOrders.isEmpty()) {
-                return new Blocked("broker has open order; await terminal status");
+                return new Blocked(EntryBlockCode.OPEN_ORDER, "broker has open order; await terminal status");
             }
 
             // Recent accepted orders can be absent from the open-order list while the
@@ -812,14 +814,14 @@ final class EntryEvaluator {
             // conservative window, including after process restart.
             var recentOrders = client.getOrderHistory(symbol, 50);
             if (recentOrders == null || !recentOrders.isArray()) {
-                return new Blocked("broker order history unavailable");
+                return new Blocked(EntryBlockCode.HISTORY_UNKNOWN, "broker order history unavailable");
             }
             if (hasRecentBuy(recentOrders, symbol, Instant.now(), java.time.Duration.ofMinutes(30))) {
-                return new Blocked("recent BUY requires reconciliation before re-entry");
+                return new Blocked(EntryBlockCode.RECENT_BUY, "recent BUY requires reconciliation before re-entry");
             }
         } catch (Exception e) {
             logger.error("{} Blocking BUY for {}: broker state cannot be verified", profilePrefix, symbol, e);
-            return new Blocked("broker state unavailable");
+            return new Blocked(EntryBlockCode.BROKER_UNKNOWN, "broker state unavailable");
         }
 
         // ========== EVENT-DAY (EARNINGS-GAP) GATE — single stocks ==========
@@ -828,7 +830,7 @@ final class EntryEvaluator {
         var eventReason = eventDayDetector.eventReason(symbol);
         if (eventReason.isPresent()) {
             logger.info("{} {}: ❌ EVENT-DAY GATE — {}", profilePrefix, symbol, eventReason.get());
-            return new Blocked(eventReason.get());
+            return new Blocked(EntryBlockCode.EVENT_DAY, eventReason.get());
         }
 
         // ========== AI COMPONENT 1: SENTIMENT ANALYSIS ==========
@@ -848,7 +850,7 @@ final class EntryEvaluator {
                     logger.info("{} {}: ❌ AI FILTER - Negative sentiment, skipping trade",
                         profilePrefix, symbol);
                     com.trading.ai.AIMetricsTracker.getInstance().incrementTradesFiltered();
-                    return new Blocked("negative sentiment");
+                    return new Blocked(EntryBlockCode.SENTIMENT, "negative sentiment");
                 }
                 logger.debug("{} {}: ✅ Sentiment check passed", profilePrefix, symbol);
             } catch (Exception e) {
@@ -866,7 +868,7 @@ final class EntryEvaluator {
             if (blackoutDates.contains(today)) {
                 logger.info("{} {}: ❌ ECONOMIC BLACKOUT — macro event day ({}), no new entries",
                     profilePrefix, symbol, today);
-                return new Blocked("economic calendar blackout");
+                return new Blocked(EntryBlockCode.ECONOMIC_CALENDAR, "economic calendar blackout");
             }
         }
 
@@ -879,7 +881,7 @@ final class EntryEvaluator {
         if (!skipBreadthFilter && !marketBreadthAnalyzer.isMarketHealthy()) {
             logger.info("{} {}: ❌ PHASE 3 FILTER - Market breadth too low, skipping trade",
                 profilePrefix, symbol);
-            return new Blocked("market breadth too low");
+            return new Blocked(EntryBlockCode.BREADTH, "market breadth too low");
         }
 
         // Broadcast market breadth to UI
@@ -917,7 +919,7 @@ final class EntryEvaluator {
                             profile.name(), symbol, regimeName, w.winRate() * 100, w.avgReturnPct(), w.trades()),
                         "WARNING"
                     );
-                    return new Blocked(reason);
+                    return new Blocked(lowWinRateBlock ? EntryBlockCode.WIN_RATE : EntryBlockCode.EXPECTANCY, reason);
                 }
             }
         }
@@ -932,7 +934,7 @@ final class EntryEvaluator {
                 if (!mlEntryScorer.meetsThreshold(mlScore)) {
                     logger.info("{} {}: ❌ PHASE 3 FILTER - ML score too low: {} (min: {}), skipping",
                         profilePrefix, symbol, String.format("%.1f", mlScore), String.format("%.1f", config.getMLMinScore()));
-                    return new Blocked("ML score too low: " + mlScore);
+                    return new Blocked(EntryBlockCode.ML_SCORE, "ML score too low: " + mlScore);
                 }
 
                 logger.info("{} {}: ✅ PHASE 3 - ML score: {} (passed)",
@@ -966,7 +968,7 @@ final class EntryEvaluator {
                         String.format("[%s] ⛔ %s skipped: price not at volume support", profile.name(), symbol),
                         "INFO"
                     );
-                    return new Blocked("price not at volume support");
+                    return new Blocked(EntryBlockCode.VOLUME, "price not at volume support");
                 }
             } catch (Exception e) {
                 logger.debug("{} {}: Volume profile check failed: {}",
@@ -1020,7 +1022,7 @@ final class EntryEvaluator {
                     logger.info("{} {}: ❌ AI FILTER - Low win probability: {}%, skipping",
                         profilePrefix, symbol, String.format("%.1f", winProb * 100));
                     com.trading.ai.AIMetricsTracker.getInstance().incrementTradesFiltered();
-                    return new Blocked("low win probability: " + (winProb * 100) + "%");
+                    return new Blocked(EntryBlockCode.PROBABILITY, "low win probability: " + (winProb * 100) + "%");
                 }
                 logger.debug("{} {}: ✅ ML prediction: {}% win probability",
                     profilePrefix, symbol, String.format("%.1f", winProb * 100));
@@ -1069,7 +1071,7 @@ final class EntryEvaluator {
      * Blocks new entries while an existing position is bleeding — prevents compounding risk
      * by adding fresh capital when the account is already under stress.
      */
-    private String heldPositionBlock(String profilePrefix, String candidateSymbol) {
+    private Blocked heldPositionBlock(String profilePrefix, String candidateSymbol) {
         for (var entry : riskGate.globalHeldSymbols().entrySet()) {
             if (!entry.getValue().equals(profilePrefix)) continue;
             String heldSymbol = entry.getKey();
@@ -1079,7 +1081,7 @@ final class EntryEvaluator {
                 var bar = client.getLatestBar(heldSymbol);
                 var quality = LiveBarQuality.assess(bar.orElse(null), java.time.Instant.now());
                 if (quality != LiveBarQuality.FRESH) {
-                    return "held position market data " + quality + ": " + heldSymbol;
+                    return new Blocked(EntryBlockCode.HELD_DATA, "held position market data " + quality + ": " + heldSymbol);
                 }
                 double heldCurrentPrice = bar.get().close();
                 double entryPrice = pos.get().entryPrice();
@@ -1087,12 +1089,12 @@ final class EntryEvaluator {
                 if (lossPct <= -0.20) {
                     logger.info("{} {} BUY BLOCKED — {} already at {}% loss, holding off new entries",
                         profilePrefix, candidateSymbol, heldSymbol, String.format("%.2f", lossPct));
-                    return "existing position is in significant loss";
+                    return new Blocked(EntryBlockCode.HELD_LOSS, "existing position is in significant loss");
                 }
             } catch (Exception e) {
                 logger.warn("{} heldPositionBlock: error checking {}: {}",
                     profilePrefix, heldSymbol, e.getMessage());
-                return "held position market data unavailable: " + heldSymbol;
+                return new Blocked(EntryBlockCode.HELD_DATA, "held position market data unavailable: " + heldSymbol);
             }
         }
         return null;

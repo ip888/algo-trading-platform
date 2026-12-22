@@ -26,7 +26,11 @@ public final class SessionDiagnostics {
         return value != null && OUTCOMES.contains(value) ? value : "UNCLASSIFIED";
     }
 
+    private static final Set<String> ENTRY_BLOCKS = Arrays.stream(EntryBlockCode.values())
+            .map(EntryBlockCode::code).collect(java.util.stream.Collectors.toUnmodifiableSet());
+
     private static String publicReason(String value) {
+        if (ENTRY_BLOCKS.contains(value)) return value;
         if (REASONS.contains(value)) return value;
         // Fixed bar-stage/quality names only, never a permissive pattern accepting identifiers.
         for (String stage : List.of("ANALYSIS", "SCALP", "ENTRY", "SIZED", "SUBMISSION", "FINAL")) {

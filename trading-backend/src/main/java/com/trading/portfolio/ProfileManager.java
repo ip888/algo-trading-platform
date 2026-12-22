@@ -2006,7 +2006,7 @@ public class ProfileManager implements Runnable {
             scalpOverrides, profilePrefix);
         if (entryResult instanceof EntryEvaluator.Blocked blocked) {
             logger.info("{} {}: entry blocked by EntryEvaluator: {}", profilePrefix, symbol, blocked.reason());
-            observed("ENTRY_FILTER");
+            observed(blocked.category().code());
             return;
         }
 

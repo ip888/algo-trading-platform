@@ -318,6 +318,38 @@ final class ExitEvaluator {
             ? client.getConfirmedSellFillPrice(symbol) : quote;
     }
 
+    /** One recovery attempt only, with no cancellation or replacement of existing orders. */
+    void verifyOrRecoverOrphanStop(String symbol, double quantity, double stopPrice) {
+        synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
+            var orders = client.getOpenOrders(symbol);
+            if (PositionProtectionAuditor.hasSufficientBrokerStop(orders, symbol, quantity)) return;
+            if (orders == null || !orders.isArray() || !orders.isEmpty()
+                    || !Double.isFinite(quantity) || quantity <= 0
+                    || !Double.isFinite(stopPrice) || stopPrice <= 0
+                    || database.hasPendingExitAmendment(brokerName, symbol)
+                    || database.getBrokerEntryIntent(brokerName, symbol) != null
+                    || database.getBrokerExitIntent(brokerName, symbol) != null) {
+                throw new IllegalStateException("Orphan stop recovery requires an empty, verified order book and clear journal");
+            }
+            var positions = client.getPositions();
+            if (positions == null) throw new IllegalStateException("Position inventory unavailable");
+            var matching = positions.stream().filter(p -> symbol.equalsIgnoreCase(p.symbol())).toList();
+            if (matching.size() != 1 || !matching.getFirst().isConfirmedLong()
+                    || matching.getFirst().quantity() != quantity) {
+                throw new IllegalStateException("Orphan long quantity changed or ambiguous");
+            }
+            var latest = client.getOpenOrders(symbol);
+            if (PositionProtectionAuditor.hasSufficientBrokerStop(latest, symbol, quantity)) return;
+            if (latest == null || !latest.isArray() || !latest.isEmpty()) {
+                throw new IllegalStateException("Order inventory changed during orphan recovery");
+            }
+            client.placeNativeStopOrder(symbol, quantity, stopPrice);
+            if (!PositionProtectionAuditor.hasSufficientBrokerStop(client.getOpenOrders(symbol), symbol, quantity)) {
+                throw new IllegalStateException("Orphan stop submission awaiting verification");
+            }
+        }
+    }
+
     /** PATCH the existing stop; keep its OCO take-profit sibling and never cancel protection first. */
     void raiseBrokerStop(String symbol, double stopPrice, double trackedQty) {
         synchronized (ProtectedExitAmendment.mutationLock(brokerName, symbol)) {
@@ -332,7 +364,11 @@ final class ExitEvaluator {
         if (!Double.isFinite(stopPrice) || stopPrice <= 0) throw new IllegalArgumentException("Invalid stop price");
         double positionQty = sellableQuantity(symbol, trackedQty);
         var orders=client.getOpenOrders(symbol);
-        if (orders==null || !orders.isArray()) throw new IllegalStateException("Broker stop state unknown");
+        // Validate the complete book before the first PATCH. Checking only afterwards can
+        // modify multiple stops, a malformed order, or a leg for the wrong residual quantity.
+        if (!PositionProtectionAuditor.hasSufficientBrokerStop(orders, symbol, positionQty)) {
+            throw new IllegalStateException("Cannot establish unique working stop coverage before raise");
+        }
         boolean found=false;
         for (var order:orders) {
             String type=order.path("type").asText("");
@@ -345,7 +381,8 @@ final class ExitEvaluator {
                 if (id.isBlank()) throw new IllegalStateException("Working stop has no ID");
                 found=true;
                 double current=order.path("stop_price").asDouble(Double.NaN);
-                if (!Double.isFinite(current) || current<stopPrice) {
+                if (!Double.isFinite(current) || current <= 0) throw new IllegalStateException("Invalid working stop price");
+                if (current < stopPrice) {
                     client.replaceOrder(id,null,null,stopPrice);
                 }
             }
@@ -1132,34 +1169,14 @@ final class ExitEvaluator {
                     recoveredStop = corrected;
                 }
 
-                boolean hasOpenStop = false;
                 try {
-                    var openOrders = client.getOpenOrders(symbol);
-                    if (openOrders != null && openOrders.isArray()) {
-                        for (var ord : openOrders) {
-                            String otype = ord.has("type") ? ord.get("type").asText("").toLowerCase() : "";
-                            if (otype.contains("stop")) { hasOpenStop = true; break; }
-                        }
-                    }
-                } catch (Exception ignored) { /* best-effort detection */ }
-
-                if (!hasOpenStop) {
-                    try {
-                        client.placeNativeStopOrder(symbol, qty, recoveredStop);
-                        logger.warn("{} {}: ⚠️ orphan position recovered — native GTC stop placed @ ${}",
-                            profilePrefix, symbol, String.format("%.2f", recoveredStop));
-                        TradingWebSocketHandler.broadcastActivity(
-                            String.format("[%s] ⚠️ Recovered orphan %s — native stop @ $%.2f",
-                                profile.name(), symbol, recoveredStop),
-                            "WARN");
-                    } catch (Exception stopEx) {
-                        logger.error("{} {}: 🚨 ORPHAN POSITION WITHOUT BROKER STOP ({}). Client-side max-loss is the only safety net.",
-                            profilePrefix, symbol, stopEx.getMessage());
-                        TradingWebSocketHandler.broadcastActivity(
-                            String.format("[%s] 🚨 UNPROTECTED orphan %s — broker stop FAILED (%s)",
-                                profile.name(), symbol, stopEx.getMessage()),
-                            "ERROR");
-                    }
+                    verifyOrRecoverOrphanStop(symbol, qty, recoveredStop);
+                } catch (RuntimeException unknown) {
+                    // Still register and manage the position below. Never infer an empty book
+                    // from an outage, or report protection from an acknowledgement alone.
+                    logger.error("{} {}: orphan stop coverage unverified", profilePrefix, symbol, unknown);
+                    TradingWebSocketHandler.broadcastActivity(
+                            String.format("[%s] %s orphan stop coverage unverified", profile.name(), symbol), "ERROR");
                 }
 
                 int recoveredPartialMask = existingDbRecord.map(TradeDatabase.OpenTradeRecord::partialExitsExecuted).orElse(0);

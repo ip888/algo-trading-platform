@@ -39,7 +39,7 @@ class EntryEvaluatorBlockedPersistenceTest extends ProfileManagerTestBase {
     void unrecordedGate_isPersisted() {
         var result = evaluate("SPY");
 
-        assertInstanceOf(EntryEvaluator.Blocked.class, result);
+        assertEquals("ENTRY_SPACING", assertInstanceOf(EntryEvaluator.Blocked.class, result).category().code());
         verify(mockDatabase, times(1)).saveBlockedEntry(eq("SPY"), anyString(),
             startsWith("entry stagger"), eq(100.0), eq("WEAK_BULL"), eq(15.0));
         assertTrue(riskGate.blockedBuys().get("SPY").startsWith("entry stagger"));

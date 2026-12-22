@@ -14,6 +14,18 @@ class SessionDiagnosticsTest {
     final Instant open = Instant.parse("2026-12-15T14:30:00Z");
     final Instant close = open.plusSeconds(23400);
 
+    @Test void onlyEnumeratedEntryReasonsArePublicAndLegacyRowsRemainReadable() {
+        try (var db = new TradeDatabase(dir.resolve("entry-reasons.db").toString())) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,5,0,0,0,0,
+                    new ScanDetail(open,5,0,0,"SCANNED",
+                            "ENTRY_FILTER,ENTRY_HELD_LOSS,ENTRY_LUNCH,ENTRY_STOP_UNVERIFIED,ENTRY_PRIVATE_VALUE"));
+            var summary = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(5));
+            assertEquals(Map.of("ENTRY_FILTER",1,"ENTRY_HELD_LOSS",1,"ENTRY_LUNCH",1,
+                    "ENTRY_STOP_UNVERIFIED",1,"UNCLASSIFIED",1), summary.get("rejections"));
+            assertFalse(summary.toString().contains("PRIVATE_VALUE"));
+        }
+    }
+
     @Test void distinguishesLocalHistoryFromChangedJournalWithoutExposingUnknownReasons() {
         try (var db = new TradeDatabase(dir.resolve("urgent.db").toString())) {
             db.recordEvaluationCycle("alpaca","ALPACA",open,true,0,0,0,0,0,

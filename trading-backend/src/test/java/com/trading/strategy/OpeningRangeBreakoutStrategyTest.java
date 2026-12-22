@@ -42,6 +42,48 @@ class OpeningRangeBreakoutStrategyTest {
         }
     }
 
+    @Test void coldLongCanExitOnFirstScanEvenAfterMorningButCannotReopen() {
+        for (int minute : new int[]{45, 120, 275, 389}) {
+            var orb = new OpeningRangeBreakoutStrategy();
+            orb.setNowSupplier(() -> OPEN.plusMinutes(minute));
+            var feed = feed(bars(minute + 1), minute);
+            assertInstanceOf(TradingSignal.Sell.class, orb.evaluate("ABC",98,1,feed));
+            if (minute >= 120) assertInstanceOf(TradingSignal.Hold.class, orb.evaluate("ABC",106,0,feed));
+        }
+    }
+
+    @Test void incompleteOpeningRangeCannotInventAfternoonExit() {
+        var orb = new OpeningRangeBreakoutStrategy();
+        orb.setNowSupplier(() -> OPEN.plusMinutes(275));
+        var data = bars(275);
+        data.removeFirst();
+        assertInstanceOf(TradingSignal.Hold.class,orb.evaluate("ABC",98,1,feed(data,275)));
+        assertFalse(orb.hasLevel("ABC"));
+    }
+
+    @Test void rangeBoundBreakoutNeedsDirectionalEvidenceButExitsDoNot() {
+        var feed = new HistoricalReplayBrokerClient(OPEN.plusMinutes(45).toInstant());
+        feed.loadBars("ABC","1Min",bars(45));
+        var manager = new StrategyManager(feed);
+        manager.setNowSupplier(() -> OPEN.plusMinutes(45));
+        var regime = com.trading.analysis.MarketRegimeDetector.MarketRegime.RANGE_BOUND;
+        assertInstanceOf(TradingSignal.Hold.class,manager.evaluate("ABC",106,0,regime));
+        assertInstanceOf(TradingSignal.Sell.class,manager.evaluate("ABC",98,1,regime));
+        for (var scenario : List.of("falling","low-volume","down-day","confirmed")) {
+            var history = new ArrayList<Bar>();
+            for (int i=0; i<60; i++) {
+                double px = scenario.equals("falling") ? 125 - i * 0.3 :
+                        (i==59 && scenario.equals("down-day") ? 107 : 100);
+                long volume = i==59 && scenario.equals("low-volume") ? 2 : 100;
+                history.add(new Bar(OPEN.minusDays(65-i).toInstant(),px,px,px,px,volume));
+            }
+            feed.loadBars("ABC","1Day",history);
+            var signal = manager.evaluate("ABC",106,0,regime);
+            if (scenario.equals("confirmed")) assertInstanceOf(TradingSignal.Buy.class,signal);
+            else assertInstanceOf(TradingSignal.Hold.class,signal,scenario);
+        }
+    }
+
     @Test void gapsDuplicatesAndMalformedBarsDoNotPoisonCache() {
         var strategy = new OpeningRangeBreakoutStrategy();
         strategy.setNowSupplier(() -> OPEN.plusMinutes(45));

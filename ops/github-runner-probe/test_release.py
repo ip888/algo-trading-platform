@@ -32,16 +32,16 @@ class ReleaseGatesTest(unittest.TestCase):
                         wrapped.replace("TradingBot.beat:", ""), wrapped.replace("beginMutationScope:", "")):
             self.assertFalse(check(invalid))
 
-    @patch("release.intraday_hotfix", return_value=True)
-    def test_recovery_unlocks_on_first_fresh_reconciled_cycle(self, mode):
-        self.check_verify_cycle_gate(recovery=True)
-        self.check_verify_cycle_gate(recovery=True, intent_failure={"db_open_trades_clear": False},
-                                     error="open lots")
+    def test_intraday_requires_three_cycles_and_rechecks_baseline(self):
+        self.check_verify_cycle_gate(intraday=True)
+        for key, message in (("db_open_trades_clear", "unknown SQLite trade"),
+                             ("db_intents_terminal", "terminal intent linkage"),
+                             ("session_start_verified", "session baseline")):
+            self.check_verify_cycle_gate(intraday=True, intent_failure={key: False}, error=message)
 
-    @patch("release.closed_market_recovery", return_value=True)
-    def test_closed_market_recovery_requires_three_distinct_cycles(self, mode):
-        self.check_verify_cycle_gate(closed_recovery=True)
-        self.check_verify_cycle_gate(closed_recovery=True,
+    def test_closed_market_history_requires_three_distinct_cycles(self):
+        self.check_verify_cycle_gate(retired_history=True)
+        self.check_verify_cycle_gate(retired_history=True,
                                      intent_failure={"db_intents_terminal": False},
                                      error="terminal intent linkage")
 
@@ -75,37 +75,25 @@ class ReleaseGatesTest(unittest.TestCase):
                 self.assertIs(data["db_open_trades_clear"], False)
                 self.assertIs(data["db_only_retired_open_rows"], edit in allowed)
                 sample = self.wait_sample(**{k:v for k,v in data.items() if k.startswith("db_")})
-                with patch.object(release, "intraday_hotfix", return_value=True):
-                    if edit not in allowed:
-                        with self.assertRaises(release.ReleaseGateError):
-                            release.require_prepare_state(sample)
-                    else:
-                        release.require_prepare_state(sample)
-
-    def test_recovery_keeps_pending_work_paused(self):
-        sample = self.wait_sample(db_recovery_readable=True, db_intents_terminal=False,
-                                  db_broker_intents_clear=False, alpaca_market_open=True)
-        with patch.object(release, "intraday_hotfix", return_value=True):
-            for field in ("db_open_trades_clear", "db_exit_obligations_clear", "db_intents_terminal"):
-                pending = {**sample, "db_intents_terminal": True, field: False}
-                release.require_prepare_state(pending, handoff=True)
-                with self.assertRaises(release.ReleaseGateError):
-                    release.require_prepare_state(pending)
-            release.require_prepare_state({**sample, "db_intents_terminal": True})
-            for value in (False, None, 1):
-                incomplete = {**sample, "db_recovery_readable": value, "db_intents_terminal": True}
-                release.require_prepare_state(incomplete, handoff=True)
-                with self.assertRaisesRegex(release.ReleaseGateError, "linkage query|lot identities"):
-                    release.require_prepare_state(incomplete)
-            for field in ("account_flat", "db_integrity_ok", "alpaca_clock_fresh"):
-                for bad in (None, False, 1):
+                if edit not in allowed:
                     with self.assertRaises(release.ReleaseGateError):
-                        release.require_prepare_state({**sample, field: bad}, handoff=True)
-            for key in ("db_broker_intents_clear", "db_exit_obligations_clear", "db_open_trades_clear"):
-                with self.assertRaises(release.ReleaseGateError):
-                    release.require_prepare_state({**sample, key: None}, handoff=True)
-        with self.assertRaises(release.ReleaseGateError):
-            release.require_prepare_state(sample, handoff=True)
+                        release.require_prepare_state(sample)
+                else:
+                    release.require_prepare_state(sample)
+
+    def test_only_verified_history_can_cross_a_restart(self):
+        for opened in (True, False):
+            sample = self.wait_sample(db_recovery_readable=True, db_intents_terminal=True,
+                                      db_broker_intents_clear=False, alpaca_market_open=opened,
+                                      session_start_verified=opened)
+            release.require_prepare_state(sample)
+            for key in ("db_open_trades_clear", "db_exit_obligations_clear", "db_intents_terminal",
+                        "db_recovery_readable", "account_flat", "db_integrity_ok", "alpaca_clock_fresh"):
+                for bad in (False, None, 1, "true"):
+                    with self.subTest(key=key, bad=bad, opened=opened), self.assertRaises(release.ReleaseGateError):
+                        release.require_prepare_state({**sample, key: bad})
+            with self.assertRaises(release.ReleaseGateError):
+                release.require_prepare_state({**sample, "db_alpaca_lot_pending": True})
 
     def test_sqlite_recovery_links_survive_restart(self):
         for edit, readable, terminal in (
@@ -148,85 +136,60 @@ class ReleaseGatesTest(unittest.TestCase):
                 self.assertIs(result["db_intents_terminal"], terminal)
                 self.assertIsNot(result["db_broker_intents_clear"], True)
 
-    def test_hotfix_is_bound_to_exact_main_push_and_only_relaxes_session(self):
+    def test_exact_main_push_is_independent_of_title(self):
         sha = "a" * 40
         ref = "refs/heads/main"
-        event = dict(ref=ref, after=sha, head_commit=dict(id=sha, message="[intraday-hotfix] restore"))
+        event = dict(ref=ref, after=sha, head_commit=dict(id=sha, message="Bugfix"))
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {
                 "GITHUB_JOB": "production-deploy", "GITHUB_EVENT_NAME": "push",
                 "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_PATH": root + "/event"}):
             path = Path(root) / "event"
-            self.assertFalse(release.intraday_hotfix())
+            self.assertFalse(release.exact_main_push())
             for bad in ({}, {"after": "b"*40}, {"ref": "refs/heads/dev"},
-                        {"head_commit": dict(id=sha, message="normal")}):
+                        {"head_commit": dict(id="b"*40)}, {"head_commit": None}):
                 path.write_text(json.dumps({**event, **bad} if bad else {}))
-                self.assertFalse(release.intraday_hotfix())
-            path.write_text(json.dumps(event))
-            self.assertFalse(release.intraday_hotfix(recovery=True))
-            event["head_commit"]["message"] = "[intraday-hotfix] [sqlite-recovery] recover"
-            path.write_text(json.dumps(event))
-            self.assertTrue(release.intraday_hotfix(recovery=True))
-            path.write_text(json.dumps({**event, "head_commit": dict(id=sha, message="[intraday-hotfix] restore")}))
-            good = self.wait_sample(alpaca_market_open=True)
-            release.require_prepare_state(good)
-            for key in good:
-                for value in (None, 1, "true", False):
-                    if key == "alpaca_market_open" and value is False:
-                        continue
-                    with self.subTest(key=key, value=value), self.assertRaises(release.ReleaseGateError):
-                        release.require_prepare_state({**good, key: value})
-            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "pull_request"}):
-                self.assertFalse(release.intraday_hotfix())
+                self.assertFalse(release.exact_main_push())
+            for title in ("Bugfix", "[intraday-hotfix] [sqlite-recovery] fix", "Production release"):
+                event["head_commit"]["message"] = title
+                path.write_text(json.dumps(event))
+                self.assertTrue(release.exact_main_push())
+                with self.assertRaises(release.ReleaseGateError):
+                    release.require_prepare_state(self.wait_sample(alpaca_market_open=True))
+            for wrong in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_JOB": "java-tests"},
+                          {"GITHUB_REF": "refs/heads/dev"}, {"GITHUB_SHA": "bad"}):
+                with patch.dict("os.environ", wrong):
+                    self.assertFalse(release.exact_main_push())
 
-    def test_closed_market_recovery_requires_terminal_state_and_closed_market_before_and_after(self):
-        sha = "a" * 40
-        ref = "refs/heads/main"
-        event = dict(ref=ref, after=sha, head_commit=dict(
-            id=sha, message="[closed-market-recovery] weekend rollout"))
-        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", {
-                "GITHUB_JOB": "production-deploy", "GITHUB_EVENT_NAME": "push",
-                "GITHUB_SHA": sha, "GITHUB_REF": ref, "GITHUB_EVENT_PATH": root + "/event"}):
-            path = Path(root) / "event"
-            path.write_text(json.dumps(event))
-            self.assertTrue(release.closed_market_recovery())
-            self.assertFalse(release.intraday_hotfix())
-            self.assertFalse(release.intraday_hotfix(recovery=True))
-            good = self.wait_sample(db_broker_intents_clear=False,
-                                    db_open_trades_clear=False,
-                                    db_only_retired_open_rows=True,
-                                    db_recovery_readable=True, db_intents_terminal=True)
-            for handoff in (True, False):
-                release.require_prepare_state(good, handoff=handoff)
-                for key in ("db_only_retired_open_rows", "db_recovery_readable", "db_intents_terminal",
-                            "db_exit_obligations_clear", "account_flat", "db_integrity_ok",
-                            "alpaca_clock_fresh", "orders_response_complete"):
-                    for bad in (None, False, 1):
-                        with self.subTest(handoff=handoff, key=key, bad=bad):
-                            with self.assertRaises(release.ReleaseGateError):
-                                release.require_prepare_state({**good, key: bad}, handoff=handoff)
-                for market in (None, True, 0, "false"):
-                    with self.assertRaises(release.ReleaseGateError):
-                        release.require_prepare_state({**good, "alpaca_market_open": market}, handoff=handoff)
-            path.write_text(json.dumps({**event, "after": "b"*40}))
-            self.assertFalse(release.closed_market_recovery())
+    def test_same_preflight_for_both_sessions(self):
+        good = self.wait_sample(db_broker_intents_clear=False, db_open_trades_clear=False,
+                                db_only_retired_open_rows=True, db_recovery_readable=True,
+                                db_intents_terminal=True)
+        release.require_prepare_state(good)
+        for key in ("db_only_retired_open_rows", "db_recovery_readable", "db_intents_terminal",
+                    "db_exit_obligations_clear", "account_flat", "db_integrity_ok",
+                    "alpaca_clock_fresh", "orders_response_complete"):
+            for bad in (None, False, 1):
+                with self.subTest(key=key, bad=bad), self.assertRaises(release.ReleaseGateError):
+                    release.require_prepare_state({**good, key: bad})
+        for market in (None, True, 0, "false"):
             with self.assertRaises(release.ReleaseGateError):
-                release.require_prepare_state(good, handoff=True)
+                release.require_prepare_state({**good, "alpaca_market_open": market})
+        release.require_prepare_state({**good, "alpaca_market_open": True, "session_start_verified": True})
 
-    @patch("release.intraday_hotfix", side_effect=lambda recovery=False: not recovery)
     @patch("release.time.sleep")
-    def test_hotfix_waits_only_for_known_transient_journal(self, sleep, mode):
-        good = self.wait_sample(alpaca_market_open=True, session_start_verified=True)
-        pending = {**good, "db_broker_intents_clear": False}
-        with patch.object(release, "credentials", return_value=("t", [self.machine()])), patch.object(
-                release, "execute", side_effect=[pending, good]) as run:
+    def test_intraday_uses_linked_history_immediately_and_stops_on_unknown(self, sleep):
+        good = self.wait_sample(alpaca_market_open=True, session_start_verified=True,
+                                db_broker_intents_clear=False, db_recovery_readable=True, db_intents_terminal=True)
+        with patch.object(release, "execute", return_value=good) as run:
             release.await_preflight("t", [self.machine()], "readonly")
-            self.assertEqual(run.call_count, 2)
-        for value, count, label in ((None, 1, "unknown"), (False, 5, "nonempty")):
-            with patch.object(release, "credentials", return_value=("t", [self.machine()])), patch.object(
-                    release, "execute", return_value={**good, "db_broker_intents_clear": value}) as run:
-                with self.assertRaisesRegex(release.ReleaseGateError, label):
-                    release.await_preflight("t", [self.machine()], "readonly")
-                self.assertEqual(run.call_count, count)
+            run.assert_called_once()
+        for key in ("session_start_verified", "db_intents_terminal", "db_recovery_readable"):
+            for bad in (False, None, 1):
+                with patch.object(release, "execute", return_value={**good, key: bad}) as run:
+                    with self.assertRaises(release.ReleaseGateError):
+                        release.await_preflight("t", [self.machine()], "readonly")
+                    run.assert_called_once()
+        sleep.assert_not_called()
 
     @patch("release.time.sleep")
     def test_stopped_machine_is_never_started_by_preflight(self, sleep):
@@ -399,7 +362,7 @@ class ReleaseGatesTest(unittest.TestCase):
                         **healthy, "alpaca_market_open": False, "db_broker_intents_clear": intent_state
                     }) as execute, patch.object(release, "maintenance_source") as maintenance, \
                     patch.object(release, "check_archive") as archive:
-                with self.assertRaisesRegex(RuntimeError, "verified empty SQLite broker intent journals"):
+                with self.assertRaisesRegex(RuntimeError, "SQLite intent journal"):
                     release.prepare()
                 execute.assert_called_once()
                 maintenance.assert_not_called()
@@ -447,7 +410,7 @@ class ReleaseGatesTest(unittest.TestCase):
                         patch.object(release, "maintenance_source") as maintenance, \
                         patch.object(release, "check_archive") as archive:
                     error = ("reconciled urgent exits and protected amendments" if broker_intents_clear
-                             else "verified empty SQLite broker intent journals")
+                             else "SQLite intent journal")
                     with self.assertRaisesRegex(RuntimeError, error):
                         release.prepare()
                     execute.assert_called_once()
@@ -559,7 +522,7 @@ class ReleaseGatesTest(unittest.TestCase):
                 writer.close()
 
     @patch.dict("os.environ", {"GITHUB_SHA": "a" * 40})
-    def test_open_or_unknown_alpaca_session_blocks_before_maintenance(self):
+    def test_missing_baseline_or_unknown_session_blocks_before_maintenance(self):
         healthy = dict.fromkeys(("db_readonly_opened", "db_integrity_ok", "db_trade_table_present",
                                  "alpaca_live_read_access", "positions_response_valid",
                                  "orders_response_complete", "bot_health_endpoint_ok", "account_flat", "db_exit_obligations_clear", "db_broker_intents_clear", "db_open_trades_clear"), True)
@@ -568,7 +531,7 @@ class ReleaseGatesTest(unittest.TestCase):
                     patch.object(release, "credentials", return_value=("test", [self.machine()])), \
                     patch.object(release, "execute", return_value={**healthy, "alpaca_market_open": market_open}) as execute, \
                     patch.object(release, "maintenance_source") as maintenance:
-                with self.assertRaisesRegex(RuntimeError, "regular stock session is closed"):
+                with self.assertRaisesRegex(RuntimeError, "verified market session"):
                     release.prepare()
                 execute.assert_called_once()
                 maintenance.assert_not_called()
@@ -585,14 +548,14 @@ class ReleaseGatesTest(unittest.TestCase):
                    "admin_token_configured": True}
         for after_drain, error in (
                 ({"account_flat": False}, "Release health gate failed"),
-                ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
-                ({"db_broker_intents_clear": None}, "verified empty SQLite broker intent journals"),
+                ({"db_broker_intents_clear": False}, "SQLite intent journal"),
+                ({"db_broker_intents_clear": None}, "SQLite intent journal"),
                 ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
                 ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
                 ({"db_open_trades_clear": False}, "no unreconciled or unknown SQLite trade status"),
                 ({"db_open_trades_clear": None}, "no unreconciled or unknown SQLite trade status"),
-                ({"alpaca_market_open": True}, "regular stock session is closed"),
-                ({"alpaca_market_open": None}, "regular stock session is closed"),
+                ({"alpaca_market_open": True}, "verified market session"),
+                ({"alpaca_market_open": None}, "verified market session"),
                 ({"admin_token_configured": False}, "existing protected dashboard admin credential"),
                 ({"admin_token_configured": None}, "existing protected dashboard admin credential"),
                 ({"maintenance_owner_verified": False}, "Persistent maintenance ownership lost"),
@@ -694,10 +657,10 @@ class ReleaseGatesTest(unittest.TestCase):
             execute.assert_called_once()
             self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", execute.call_args.args[2])
             for override, error in (
-                    ({"alpaca_market_open": True}, "regular stock session is closed"),
-                    ({"alpaca_market_open": None}, "regular stock session is closed"),
+                    ({"alpaca_market_open": True}, "verified market session"),
+                    ({"alpaca_market_open": None}, "verified market session"),
                     ({"account_flat": False}, "Release health gate failed"),
-                    ({"db_broker_intents_clear": False}, "verified empty SQLite broker intent journals"),
+                    ({"db_broker_intents_clear": False}, "SQLite intent journal"),
                     ({"db_exit_obligations_clear": False}, "reconciled urgent exits and protected amendments"),
                     ({"db_exit_obligations_clear": None}, "reconciled urgent exits and protected amendments"),
                     ({"db_open_trades_clear": False}, "no unreconciled or unknown SQLite trade status"),
@@ -738,8 +701,8 @@ class ReleaseGatesTest(unittest.TestCase):
             self.assertFalse(check({"is_open": False, "timestamp": stamp}, now))
         self.assertFalse(check({"is_open": "false", "timestamp": "2026-12-17T21:01:00Z"}, now))
 
-    def test_market_open_or_stale_clock_during_verify_keeps_maintenance(self):
-        self.check_verify_cycle_gate(intent_failure={"alpaca_market_open": True}, error="regular stock session is closed")
+    def test_missing_baseline_or_stale_clock_during_verify_keeps_maintenance(self):
+        self.check_verify_cycle_gate(intent_failure={"alpaca_market_open": True}, error="verified market session")
         self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": False}, error="fresh timezone-aware")
         self.check_verify_cycle_gate(intent_failure={"alpaca_clock_fresh": None}, error="fresh timezone-aware")
 
@@ -796,10 +759,9 @@ class ReleaseGatesTest(unittest.TestCase):
     def test_healthy_heartbeat_cannot_mask_an_entry_block(self):
         for state in (None, True, "BLOCKED", "OPEN_READY", "EVALUATING", "NOT_TESTED"):
             self.check_verify_cycle_gate(intent_failure={"entry_state": state}, error="Trading readiness")
-        with patch("release.intraday_hotfix", return_value=True):
-            for state in (None, "NEXT_SESSION_PENDING", "PREOPEN_ARMED", "BLOCKED"):
-                self.check_verify_cycle_gate(recovery=True, intent_failure={"entry_state": state},
-                                             error="Trading readiness")
+        for state in (None, "NEXT_SESSION_PENDING", "PREOPEN_ARMED", "BLOCKED"):
+            self.check_verify_cycle_gate(intraday=True, intent_failure={"entry_state": state},
+                                         error="Trading readiness")
 
     def test_verify_requires_three_distinct_completed_cycles_before_unlock(self):
         self.check_verify_cycle_gate()
@@ -817,8 +779,8 @@ class ReleaseGatesTest(unittest.TestCase):
                     error="reconciled urgent exits and protected amendments")
 
     def check_verify_cycle_gate(self, intent_failure=None,
-                                error="verified empty SQLite broker intent journals", recovery=False,
-                                closed_recovery=False):
+                                error="SQLite intent journal", intraday=False,
+                                retired_history=False):
         sha = "a" * 40
         digest = "sha256:" + "b" * 64
         machine = self.machine()
@@ -833,29 +795,30 @@ class ReleaseGatesTest(unittest.TestCase):
         healthy["alpaca_market_open"] = False
         healthy["alpaca_clock_fresh"] = True
         clock = [0]
-        healthy["entry_state"] = "OPEN_READY" if recovery else "NEXT_SESSION_PENDING"
+        healthy["entry_state"] = "OPEN_READY" if intraday else "NEXT_SESSION_PENDING"
         completed_at = [0, 10, 10, 10, 50, 65]
-        if closed_recovery:
+        if retired_history:
             healthy.update(db_recovery_readable=True, db_intents_terminal=True,
                            db_broker_intents_clear=False, db_open_trades_clear=False,
                            db_only_retired_open_rows=True)
-        if recovery:
+        if intraday:
             healthy.update(db_recovery_readable=True, db_intents_terminal=True,
                            db_broker_intents_clear=False, alpaca_market_open=True)
-            completed_at = [0, 10]
+            healthy["session_start_verified"] = True
         sampled = []
         def read_probe(token, current_machine, source):
             if source == "unlock":
                 self.assertEqual(len(completed_at), len(sampled))
                 return {"maintenance_released": True, "operator_pause_preserved": False,
-                        "evaluation_confirmed": recovery}
+                        "evaluation_confirmed": intraday}
+            self.assertIn("check_session_start = True", source)
             self.assertIn(f"expected_maintenance_id = {state['deployment_id']!r}", source)
             if intent_failure is not None:
                 # The two healthy completed cycles at 15 and 30 seconds cannot
                 # unlock maintenance when the third cycle reports unsafe state.
                 sampled.append(clock[0])
                 return {**healthy, "profile_cycle_age_seconds": 1,
-                        **(intent_failure if recovery or len(sampled) >= 4 else {})}
+                        **(intent_failure if len(sampled) >= 4 else {})}
             heartbeat = completed_at[len(sampled)]
             sampled.append(heartbeat)
             return {**healthy, "profile_cycle_age_seconds": clock[0] - heartbeat}

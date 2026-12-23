@@ -136,12 +136,27 @@ check the timestamp. Never reuse a previous verdict for a skipped or stale run.
 Detailed findings stay in the encrypted artifact. The check covers the closed
 session and clock, health and pause state, account, order and activity coverage,
 positions, open orders, local inventory, entry and exit journals, urgent exit
-incidents and unresolved protected amendments. The journal and trade checks
-use the normal strict release scope across all rows, including records outside
-the bounded diagnostic samples. Historical amendments linked to closed lots
-are allowed, matching the normal deployment check.
+incidents and unresolved protected amendments. The diagnostic checks for empty journals across all rows, including records
+outside the bounded samples. Historical amendments linked to closed lots are
+allowed. Broker and SQLite reads are not atomic together.
 
-Broker and SQLite reads are not atomic together. This is a diagnostic, not
-permission to merge or deploy. It does not change the deployment preflight,
-backup, maintenance, verification or resumption checks. A successful workflow
-means collection and encryption succeeded. Check the separate summary verdict.
+## Releasing a fix or a regular version
+
+Merge the tested change to main with an ordinary title. For application and
+release changes covered by ci.yml, push CI stages the tested image and runs
+release.py on the exact main commit. No manual observer run, artifact download,
+owner key or special commit prefix is needed. A skipped observer conveys no
+information about production readiness.
+
+The production job reads current broker and SQLite state before maintenance,
+after draining entries and immediately before changing the Machine. It requires
+a flat account with no open orders, no unresolved exits or amendments, and
+either empty journals or verified terminal links. Only isolated retired rows
+can be excluded from open inventory. An open session also requires a verified
+risk baseline. The release does not erase history or reset risk.
+
+The job backs up SQLite before rollout. After rollout it checks the image,
+persistent volume, health, entry readiness and three distinct completed cycles
+before releasing its maintenance pause. During an open session it also checks
+for resumed evaluation. Use the production job's release_verified result to
+confirm deployment. A successful PR build or observation alone is insufficient.

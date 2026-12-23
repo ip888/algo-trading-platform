@@ -103,17 +103,29 @@ def require_no_exit_obligations(result):
 
 
 def require_release_state(result):
+    """A completed, linked journal is history. Unresolved work blocks a restart."""
     require_health(result, flat=True)
-    if result.get("db_broker_intents_clear") is not True:
-        reason = "nonempty" if result.get("db_broker_intents_clear") is False else "unknown"
-        fail("Release requires verified empty SQLite broker intent journals: " + reason)
+    intents = result.get("db_broker_intents_clear")
+    lots = result.get("db_open_trades_clear")
+    if type(intents) is not bool:
+        fail("SQLite intent journal state unknown")
+    if intents is False:
+        if result.get("db_recovery_readable") is not True:
+            fail("SQLite intent journal linkage query unavailable or invalid")
+        if result.get("db_intents_terminal") is not True:
+            fail("SQLite intent journal requires terminal intent linkage")
     require_no_exit_obligations(result)
-    if result.get("db_open_trades_clear") is not True:
+    if result.get("db_alpaca_lot_pending") is True:
+        fail("SQLite awaits Alpaca lot reconciliation")
+    if lots is not True and not (
+            lots is False and result.get("db_only_retired_open_rows") is True
+            and result.get("db_recovery_readable") is True
+            and result.get("db_intents_terminal") is True):
         fail("Release requires no unreconciled or unknown SQLite trade status")
 
 
-def release_requested(prefix):
-    """Only opt in for the specific push carrying this release request."""
+def exact_main_push():
+    """Only the production job of this exact main push may change the Machine."""
     if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF") != "refs/heads/main"
             or os.getenv("GITHUB_JOB") != "production-deploy"):
         return False
@@ -123,56 +135,18 @@ def release_requested(prefix):
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         head = event["head_commit"]
-        return (event["ref"] == "refs/heads/main" and event["after"] == sha == head["id"]
-                and head["message"].startswith(prefix))
+        return event["ref"] == "refs/heads/main" and event["after"] == sha == head["id"]
     except (OSError, KeyError, TypeError, AttributeError, ValueError):
         return False
 
 
-def intraday_hotfix(*, recovery=False):
-    return release_requested("[intraday-hotfix] " + ("[sqlite-recovery] " if recovery else ""))
-
-
-def closed_market_recovery():
-    # A distinct explicit mode for retaining verified terminal journals without
-    # enabling an intraday release or reducing the normal stability samples.
-    return release_requested("[closed-market-recovery] ")
-
-
-def require_prepare_state(result, *, handoff=False):
-    closed_recovery = closed_market_recovery()
-    if intraday_hotfix(recovery=True) or closed_recovery:
-        require_health(result, flat=True)
-        # The three original EXISTS queries establish readable journals and lots.
-        # The additional recovery query validates row contents and joins against
-        # the target schema. Closed-market recovery requires that before and
-        # after restart; intraday recovery may establish it during paused startup.
-        for key in ("db_broker_intents_clear", "db_open_trades_clear", "db_exit_obligations_clear"):
-            if type(result.get(key)) is not bool:
-                fail("SQLite recovery query unavailable: " + key)
-        if not handoff or closed_recovery:
-            # Closed-market recovery requires terminal linkage both before and
-            # after deployment. Intraday recovery permits paused reconciliation.
-            # A paused startup may reconcile the journal. Only verified terminal
-            # rows may remain before we hand control back to the operator.
-            require_no_exit_obligations(result)
-            if result["db_open_trades_clear"] is not True and result.get("db_only_retired_open_rows") is not True:
-                if result.get("db_alpaca_lot_pending") is True:
-                    fail("SQLite recovery awaits Alpaca lot reconciliation")
-                if result.get("db_only_retired_open_rows") is None and "db_recovery_readable" in result and result.get("db_recovery_readable") is None:
-                    fail("SQLite recovery scope query unavailable")
-                fail("SQLite recovery still has open lots with unresolved broker, status or linkage")
-            if result.get("db_recovery_readable") is None:
-                fail("SQLite recovery linkage query unavailable")
-            if result.get("db_recovery_readable") is not True:
-                fail("SQLite recovery awaits valid broker and lot identities")
-            if result.get("db_intents_terminal") is not True:
-                fail("SQLite recovery awaits terminal intent linkage")
-    else:
-        require_release_state(result)
+def require_prepare_state(result):
+    require_release_state(result)
     market = result.get("alpaca_market_open")
-    if market is not False and not (market is True and intraday_hotfix()):
-        fail("Release requires Alpaca to confirm that the regular stock session is closed")
+    if type(market) is not bool:
+        fail("Release requires a verified market session")
+    if market and result.get("session_start_verified") is not True:
+        fail("Release requires a verified market session baseline")
     if result.get("alpaca_clock_fresh") is not True:
         fail("Release requires a fresh timezone-aware Alpaca clock sample")
     if result.get("admin_token_configured") is not True:
@@ -256,17 +230,9 @@ def check_archive(token, machine, source, owner, backup_id):
 
 
 def prepare_source(source):
-    if intraday_hotfix():
-        return source.replace("check_session_start = False", "check_session_start = True", 1)
-    return source
-
-
-def require_handoff(result):
-    require_prepare_state(result, handoff=True)
-    if result.get("alpaca_market_open") is True:
-        if result.get("session_start_verified") is not True:
-            fail("Intraday baseline cannot be established safely")
-        require_prepare_state(result)
+    # The probe reads session risk state only when the clock says open and the
+    # account is flat. Re-evaluate at every boundary, including a session change.
+    return source.replace("check_session_start = False", "check_session_start = True", 1)
 
 
 def await_preflight(token, machines, source):
@@ -294,18 +260,6 @@ def await_preflight(token, machines, source):
         initial = execute(token, machine, source)
         if time.monotonic() >= deadline:
             fail("Preflight sample exceeded wait deadline")
-        if (attempt < 4 and initial.get("db_broker_intents_clear") is False
-                and not intraday_hotfix(recovery=True)
-                and intraday_hotfix()):
-            # Wait only while every other gate passes. Never mutate a journal.
-            require_health(initial, flat=True)
-            require_no_exit_obligations(initial)
-            if (initial.get("db_open_trades_clear") is True
-                    and type(initial.get("alpaca_market_open")) is bool
-                    and initial.get("alpaca_clock_fresh") is True
-                    and initial.get("admin_token_configured") is True):
-                print("release_phase=waiting_for_reconciliation", flush=True)
-                continue
         if (attempt < 4 and initial.get("account_flat") is False
                 and initial.get("alpaca_market_open") is False
                 and initial.get("alpaca_clock_fresh") is True
@@ -313,7 +267,7 @@ def await_preflight(token, machines, source):
             require_health(initial)
             print("release_phase=waiting_for_flat", flush=True)
             continue
-        require_handoff(initial)
+        require_prepare_state(initial)
         return token, machine, volume
     fail("Preflight did not finish before maintenance")
 
@@ -326,7 +280,6 @@ def prepare():
     source = prepare_source(Path(__file__).with_name("production_readonly.py").read_text())
     deployment_id=sha+'-'+secrets.token_hex(8)
     # Release must never archive or reset journals to manufacture readiness.
-    # Explicit recovery carries readable journals across the paused restart.
     print("release_phase=before_maintenance", flush=True)
     token, machine, volume = await_preflight(token, machines, source)
     print("release_phase=maintenance_requested", flush=True)
@@ -343,7 +296,7 @@ def prepare():
     # Exposure and market status may change while completed cycles drain.
     checked = execute(token, machine, owned_probe_source(source, maintenance_id))
     print("release_phase=after_drain", flush=True)
-    require_handoff(checked)
+    require_prepare_state(checked)
     require_maintenance_hold(checked)
     backup_source = '''import json,os,sqlite3,time
 from pathlib import Path
@@ -388,7 +341,7 @@ def predeploy():
     source = Path(__file__).with_name("production_readonly.py").read_text()
     source = owned_probe_source(prepare_source(source), state.get("deployment_id"))
     checked = execute(token, machine, source)
-    require_handoff(checked)
+    require_prepare_state(checked)
     require_maintenance_hold(checked)
 
 
@@ -409,10 +362,10 @@ def verify():
     digest = os.environ.get('EXPECTED_MACHINE_DIGEST','')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}',digest):
         fail('Resolved linux/amd64 image digest missing')
-    source = owned_probe_source(Path(__file__).with_name("production_readonly.py").read_text(),
+    source = owned_probe_source(prepare_source(Path(__file__).with_name("production_readonly.py").read_text()),
                                 state.get("deployment_id"))
     consecutive = 0
-    required_cycles = 1 if intraday_hotfix(recovery=True) else 3
+    required_cycles = 3
     last_gate='No stable production sample'
     verifying_since=time.monotonic()
     for attempt in range(12):
@@ -487,6 +440,8 @@ if __name__ == "__main__":
         commands = {"prepare": prepare, "predeploy": predeploy, "verify": verify}
         if len(sys.argv) != 2 or sys.argv[1] not in commands:
             fail("Use prepare, predeploy or verify")
+        if not exact_main_push():
+            fail("Production release requires the exact main push")
         commands[sys.argv[1]]()
     except ReleaseGateError as error:
         print(json.dumps({"release_failed": True, "gate": str(error)}))

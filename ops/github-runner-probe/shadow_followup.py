@@ -101,3 +101,120 @@ def compare_snapshots(first, later, roundtrip_bps):
         return result
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return result
+
+
+# Fixed sensitivity assumption, never an execution quote or an order instruction.
+SHADOW_COST_BPS = 10
+STEP = timedelta(minutes=5)
+
+
+def _freeze(universe, opened, at, cost):
+    from market_observation import rank_candidates
+    targets = universe['targets']
+    if (not isinstance(targets, list) or not 1 <= len(targets) <= 30
+            or any(not isinstance(s, str) or not s.isascii() or not s.isalpha() or len(s) > 8
+                   for s in targets) or len(set(targets)) != len(targets)):
+        raise ValueError()
+    ranked = rank_candidates(universe['bars'], targets, opened, at)
+    if ranked['status'] != 'observed':
+        raise ValueError()
+    rows = []
+    eligible = []
+    for row in ranked['ranking']:
+        edge = number(row['score'] * 10000 - cost)
+        reason = ('nonpositive' if row['return_30m'] <= 0 else
+                  'below_benchmark' if row['excess'] <= 0 else
+                  'below_cost' if edge <= 0 else
+                  'selected' if not eligible else 'runner_up' if len(eligible) == 1 else 'lower_rank')
+        if reason in ('selected', 'runner_up'):
+            eligible.append(row['symbol'])
+        rows.append(dict(symbol=row['symbol'], reason=reason, relative_return=number(row['excess']),
+                         momentum=number(row['return_30m']), efficiency=number(row['efficiency']),
+                         score_after_cost_bps=edge))
+    leader, second = (eligible + [None, None])[:2]
+    return dict(as_of=stamp(at), selected=leader, runner_up=second, features=rows,
+                roundtrip_assumption_bps=cost, model='relative_momentum_30m_v1')
+
+
+def _labels(choice, bars, cutoff, close):
+    """Never advance to a different candidate or a substitute price after the decision."""
+    entry = instant(choice['as_of']) + STEP
+    labels = {}
+    for minutes in (15, 30, 60):
+        end = entry + timedelta(minutes=minutes)
+        if end >= close:
+            label = dict(status='outside_session')
+        elif cutoff < end + STEP:
+            label = dict(status='pending')
+        elif choice['selected'] is None:
+            label = dict(status='abstained')
+        else:
+            values = {}
+            for role in ('selected', 'runner_up'):
+                symbol = choice[role]
+                if not symbol:
+                    continue
+                try:
+                    pair = []
+                    for timestamp in (entry, end):
+                        bar, = [b for b in bars[symbol] if instant(b['t']) == timestamp]
+                        o,h,l,c,v = (number(bar[k]) for k in 'ohlcv')
+                        if v <= 0 or not 0 < l <= min(o,c) <= max(o,c) <= h:
+                            raise ValueError()
+                        pair.append(o)
+                    values[role] = number((pair[1]/pair[0]-1)*10000 - choice['roundtrip_assumption_bps'])
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    values[role] = None
+            label = dict(status='partial' if None in values.values() else 'complete', net_proxy_bps=values)
+        labels[str(minutes)] = label
+    return labels
+
+
+def private_opportunities(snapshot):
+    """Runner only. Reconstructed labels condition on today's current target list."""
+    unknown = dict(status='incomplete', shadow_only=True, linked_to_order=False)
+    try:
+        u = snapshot['shadow_universe']
+        session = snapshot['session']
+        opened, close, eligible = (instant(session[k]) for k in ('open','close','entry_eligible_at'))
+        now, finished = (instant(snapshot[k]) for k in ('observed_at','capture_finished_at'))
+        at = instant(u['as_of'])
+        if (snapshot['completed'] is not True or u['shadow_only'] is not True or not u['feed']
+                or not opened <= eligible <= at <= now <= finished < at+STEP
+                or finished >= close or (at-opened)%STEP or close-opened > timedelta(hours=7)
+                or u['status'] != 'observed'):
+            return unknown
+        choice = _freeze(u, opened, at, SHADOW_COST_BPS)
+        # Three separate earlier prefixes, not actual decisions or a frozen historical universe.
+        reconstructed = []
+        for horizon in (15, 30, 60):
+            earlier = at - timedelta(minutes=horizon) - 2*STEP
+            if earlier < eligible:
+                continue
+            try:
+                prior = _freeze(u, opened, earlier, SHADOW_COST_BPS)
+                label = _labels(prior, u['bars'], at, close)[str(horizon)]
+                reconstructed.append(dict(minutes=horizon, choice=prior, outcome=label))
+            except (KeyError, ValueError, TypeError, OverflowError):
+                reconstructed.append(dict(minutes=horizon, outcome=dict(status='incomplete')))
+        return dict(unknown, status='observed', frozen=choice, retrospective_current_universe=reconstructed)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return unknown
+
+
+def compare_horizons(first, later):
+    """Offline labels for the same decision across two private snapshots."""
+    unknown = dict(status='incomplete', shadow_only=True, linked_to_order=False)
+    try:
+        frozen = first['opportunities']['frozen']
+        if (private_opportunities(first).get('frozen') != frozen or later['completed'] is not True
+                or first['shadow_universe']['feed'] != later['shadow_universe']['feed']
+                or later['shadow_universe']['shadow_only'] is not True
+                or any(first['session'][k] != later['session'][k] for k in ('open','close'))
+                or instant(first['capture_finished_at']) >= instant(later['observed_at'])):
+            return unknown
+        labels = _labels(frozen, later['shadow_universe']['bars'], instant(later['observed_at']),
+                         instant(first['session']['close']))
+        return dict(unknown, status='observed', choice=frozen, horizons=labels)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return unknown

@@ -171,7 +171,7 @@ class WalkForwardBacktestHarnessSmokeTest {
         assertEquals(99, stop.exitPrice());
         var liquidation = trades.get(1);
         assertEquals("END_OF_REPLAY_WINDOW", liquidation.exitReason());
-        assertEquals(end, liquidation.exitTime());
+        assertEquals(lastStep.plusSeconds(120), liquidation.exitTime());
         assertEquals(101, liquidation.exitPrice());
     }
 

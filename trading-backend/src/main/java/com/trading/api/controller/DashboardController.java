@@ -291,8 +291,10 @@ public final class DashboardController {
         try {
             var client = cachedAlpacaClient;
             var positions = client.getPositions();
-            double vix = profileManager.getLatestVixSnapshot();
-            double takeProfitPercent = config.getVixScaledTakeProfit(vix > 0 ? vix : 12.0);
+            double vix = vixSnapshot();
+            // Match the sizing policy when the index is unavailable. Keep the
+            // missing-index sentinel on the market status endpoints.
+            double takeProfitPercent = config.getVixScaledTakeProfit(vix > 0 ? vix : 20.0);
 
             for (var pos : positions) {
                 var target = new HashMap<String, Object>();
@@ -605,8 +607,11 @@ public final class DashboardController {
     private void getMarketStatus(Context ctx) {
         var status = new HashMap<String, Object>();
         status.put("isOpen", marketHoursFilter.isMarketOpen());
-        status.put("volatilityAcceptable", volatilityFilter.isVolatilityAcceptable());
-        status.put("currentVIX", volatilityFilter.getCurrentVIX());
+        var quote = volatilityFilter != null ? volatilityFilter.currentObservation() : null;
+        boolean hasIndex = quote != null && quote.hasIndex();
+        status.put("volatilityAcceptable", hasIndex && quote.vix() <= 25.0);
+        status.put("currentVIX", hasIndex ? quote.vix() : 0.0); // Dashboard sentinel for unavailable.
+        status.put("volatilitySource", quote != null ? quote.source().name() : "UNAVAILABLE");
         ctx.json(status);
     }
     
@@ -666,8 +671,9 @@ public final class DashboardController {
         advanced.put("regimeDetectionEnabled", config.isRegimeDetectionEnabled());
         advanced.put("multiTimeframeEnabled", config.isMultiTimeframeEnabled());
         advanced.put("multiProfileEnabled", config.isMultiProfileEnabled());
-        advanced.put("currentRegime", volatilityFilter != null ? 
-            (volatilityFilter.getCurrentVIX() > config.getVixThreshold() ? "BEARISH" : "BULLISH") : "UNKNOWN");
+        var quote = volatilityFilter != null ? volatilityFilter.currentObservation() : null;
+        advanced.put("currentRegime", quote != null && quote.hasIndex()
+            ? (quote.vix() > config.getVixThreshold() ? "BEARISH" : "BULLISH") : "UNKNOWN");
         configData.put("advancedFeatures", advanced);
         
         // VIX Settings
@@ -711,8 +717,7 @@ public final class DashboardController {
             status.put("marketStatus", marketHoursFilter.isMarketOpen() ? "OPEN" : "CLOSED");
             String regime = profileManager.getLatestRegimeSnapshot();
             status.put("regime", regime.isEmpty() ? "UNKNOWN" : regime);
-            double vix = profileManager.getLatestVixSnapshot();
-            if (vix <= 0 && volatilityFilter != null) vix = volatilityFilter.getCurrentVIX();
+            double vix = vixSnapshot();
             status.put("vix", vix);
             status.put("tradingMode", config.getTradingMode());
             
@@ -992,44 +997,19 @@ public final class DashboardController {
             "maintenance", com.trading.bot.DeploymentMaintenance.isActive()));
     }
     
-    /**
-     * Get current VIX (volatility index) value.
-     */
-    private void getVIX(Context ctx) {
-        try {
-            var symbols = portfolio.getSymbols().isEmpty() 
-                ? java.util.List.of("SPY", "QQQ", "VIX") 
-                : portfolio.getSymbols();
-            
-            double vix = 20.0; // Safe default
-            String level = "NORMAL";
-            
-            try {
-                var analysis = marketAnalyzer.analyze(symbols);
-                if (analysis != null) {
-                    vix = analysis.vix();
-                    // Handle NaN or Infinite which breaks JSON
-                    if (Double.isNaN(vix) || Double.isInfinite(vix)) {
-                        vix = 20.0; 
-                    }
-                    level = vix < 15 ? "LOW" : vix < 20 ? "NORMAL" : vix < 30 ? "ELEVATED" : "HIGH";
-                }
-            } catch (Exception e) {
-               logger.warn("Market analysis failed, using defaults", e);
-            }
-            
-            ctx.json(createMap(
-                "vix", vix,
-                "level", level,
-                "timestamp", System.currentTimeMillis()
-            ));
-        } catch (Throwable e) {
-            // Ultimate fallback for any error (including NoClassDefFoundError)
-            logger.error("Critical error in getVIX", e);
-            ctx.json(createMap("vix", 20.0, "level", "NORMAL", "timestamp", System.currentTimeMillis()));
-        }
+    /** Use the same snapshot as the bot. Zero is the dashboard's missing-index sentinel. */
+    private double vixSnapshot() {
+        double value = profileManager == null ? 0.0 : profileManager.getLatestVixSnapshot();
+        return Double.isFinite(value) && value > 0 ? value : 0.0;
     }
-    
+
+    private void getVIX(Context ctx) {
+        double vix = vixSnapshot();
+        String level = vix == 0 ? "UNKNOWN"
+            : vix < 15 ? "LOW" : vix < 20 ? "NORMAL" : vix < 30 ? "ELEVATED" : "HIGH";
+        ctx.json(createMap("vix", vix, "level", level, "timestamp", System.currentTimeMillis()));
+    }
+
     /**
      * Get current market regime.
      */
@@ -1040,8 +1020,8 @@ public final class DashboardController {
                 ? java.util.List.of("SPY", "QQQ", "VIX") 
                 : portfolio.getSymbols();
             
-            String regime = "SIDEWAYS";
-            double vix = 20.0;
+            String regime = "UNKNOWN";
+            double vix = vixSnapshot();
             double strength = 50.0;
             String trend = "NEUTRAL";
             
@@ -1049,7 +1029,6 @@ public final class DashboardController {
                 var analysis = marketAnalyzer.analyze(symbols);
                 if (analysis != null) {
                     regime = analysis.trend().toString();
-                    vix = analysis.vix();
                     strength = analysis.marketStrength();
                     trend = analysis.trend().toString();
                 }
@@ -1066,7 +1045,7 @@ public final class DashboardController {
             ));
         } catch (Exception e) {
             // Ultimate fallback
-            ctx.json(createMap("regime", "SIDEWAYS", "vix", 20.0, "marketStrength", 50.0, "trend", "NEUTRAL", "timestamp", System.currentTimeMillis()));
+            ctx.json(createMap("regime", "UNKNOWN", "vix", 0.0, "marketStrength", 50.0, "trend", "NEUTRAL", "timestamp", System.currentTimeMillis()));
         }
     }
     
@@ -1099,8 +1078,7 @@ public final class DashboardController {
             watchlistSet.addAll(config.getMainBearishSymbols());
 
             // Current VIX / regime from bot snapshot
-            double vix = profileManager.getLatestVixSnapshot();
-            if (vix <= 0 && volatilityFilter != null) vix = volatilityFilter.getCurrentVIX();
+            double vix = vixSnapshot();
             String regime = profileManager.getLatestRegimeSnapshot();
 
             // Per-symbol bot state
@@ -1396,7 +1374,7 @@ public final class DashboardController {
             }
 
             // --- VIX / Market Regime ---
-            double vixLevel = profileManager.getLatestVixSnapshot();
+            double vixLevel = vixSnapshot();
             String regime = profileManager.getLatestRegimeSnapshot();
             String targetSyms = profileManager.getLatestTargetSymbolsSnapshot();
             double vixThreshold = config.getVixThreshold();

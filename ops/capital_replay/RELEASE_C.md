@@ -38,3 +38,47 @@ The 55 five-minute development sessions produced two qualifying comparisons at t
 Run privately with `python3 ops/capital_replay/rotation_evidence.py --forward study.json`. Use one frozen policy version, one hypothesis (cash_add, exit_only or switch), and one horizon (15, 30 or 60). The document has schema rotation_forward_v1, complete_export true, policy_version, hypothesis, horizon and rows. See test_rotation_evidence.py for synthetic inputs. Each row must have the same policy_version and horizon, a completed ISO session day, minute and deadline in minutes from the open, held and target symbols, and true flags for forward, held_out, calendar_verified, complete, execution_verified and risk_within_limits. Each of normal, double_cost and double_cost_delayed must contain finite net basis-point results for hold, cash_add, exit_only and switch.
 
 The study producer must verify completeness, calendar, disjoint training/label intervals, exposure limits, forecast provenance and execution evidence independently. Encrypted B snapshots alone lack this full contract. They must never be automatically relabeled as verified trials. The screen excludes development dates through December 23, 2026 and incomplete days. Require 60 distinct eligible sessions and 100 distinct decisions for that hypothesis. Reject repeated symbols or overlapping labels, compare with hold and cash, split chronologically into thirds, stress costs and delay, remove the best day and each symbol, and estimate lower bounds with five-session resampling and a nine-comparison adjustment. Daily cumulative score drawdown is a diagnostic rather than realized intraday account drawdown. Further parameter trials would require separate multiplicity controls. A favorable screen qualifies for review only. It always returns activation false.
+
+## Forecast calibration v1
+
+Run from the repository root on a JDK 21+ and Python 3.11+ host. The offline adapter compiles the same Java estimator used in the proposal tests. The source tapes and the private archive stay outside this repository.
+
+```sh
+python3 ops/capital_replay/calibration_samples.py --tapes /path/to/tapes
+python3 -m unittest discover -s ops/github-runner-probe -p 'test_calibration_samples.py'
+(cd trading-backend && mvn -B -ntp -Dtest=CapitalRotationTest,RotationCalibrationTest test)
+```
+
+For a private cumulative report use the existing frozen B observations and later snapshots in an authorized, isolated owner environment. Pass the complete set of already available owner-only input files to `--owner-files` instead of `--tapes`. The optional `--archive` takes a dedicated existing private directory outside the checkout. Each content-addressed aggregate report is stored once, mode 0600. Rebuild from the full input history as more observations mature. Reports overlap and must never be added together. No keys, raw observations, symbols, account fields or identifiers are persisted by this adapter. Keep the aggregate private too. No observation job is scheduled or changed here. No private dataset was used to generate the development results below.
+
+* Use six completed five-minute bars for B's return, excess over the mean of SPY and QQQ, and path efficiency. For owner observations require contemporaneous B choices reproduced from the same prefix. Exclude reconstructed choices. Match later evidence by session and feed. Conflicting revisions fail the run.
+* Label the next five-minute open through the open 15, 30 or 60 minutes later. Require the entire path and the final completed bar. These gross proxies cannot establish execution quality. The prototype omits the price change between a mark and the hypothetical next open. A live adapter must also model that exposure and contemporaneous spreads.
+* For each ET date, train only on earlier sessions with outcomes already available before that date. Keep development, IEX and SIP separate. Within each horizon group by minutes from the open (before 120, 120 to 239, 240 onward), benchmark sign and confirmation (positive momentum and excess with efficiency at least 0.5). Use one mean per day in each group. After 20 distinct days, shrink the mean toward zero with weight n/(n+20). Use the standard error of daily means as an uncertainty penalty. This is a heuristic, not a predictive confidence bound.
+* The Java snapshot adapter requires the same feed, decision time, horizon and closing time for all instruments. If the incumbent or any alternative lacks a valid estimate, abstain from the whole comparison. Gross forecasts enter the cost-aware selector once. Its synthetic tests cover cash, risk veto and missing histories. This remains separate from live decisions.
+* Compare day-weighted absolute errors against a zero-return forecast on identical eligible rows. A research diagnostic also counts forecasts above 10 bp after uncertainty. No activation path is present. An empty or inferior sample cannot qualify a model.
+
+### Development results
+
+Input digest `89482fb1cc7c1a80ee9ee628600bc2891274df0dc500a02d47059ac332d5430a`. September 30 through December 21, 2026. The 55 sessions yielded 118 usable ranking windows at offsets 45, 120 and 240 minutes. Missing data excluded 46 windows and 165 individual labels. 5,145 usable labels span 52 dates. The same underlying movement can contribute several outcomes. These labels provide zero new forward trials.
+
+| Minutes | Scored rows | Test days | MAE bp | Zero MAE bp | Above cost |
+|---|---|---|---|---|---|
+| 15 | 129 | 7 | 22.06 | 21.79 | 0 |
+| 30 | 127 | 7 | 31.18 | 29.71 | 0 |
+| 60 | 124 | 7 | 47.89 | 46.57 | 0 |
+
+A separate sensitivity check freezes B's top positive rank before measuring future returns. Compare an equal-weight basket of the same 15 instruments on matching complete paths. Keep holding time fixed when delaying both legs by five minutes. Excess assumes identical round-trip costs for the two alternatives. Require paired coverage for both scenarios. 136 horizon comparisons lacked coverage and nine had no positive leader. Average windows within each day first. This measures relative ranking on the development universe. It omits held-lot selection, actual fills, capacity and portfolio sizing.
+
+| Minutes | Windows / days | Leader net 10 bp | Excess bp | Delayed net 20 bp | Delayed excess bp | Delayed net ex best day bp |
+|---|---|---|---|---|---|---|
+| 15 | 81 / 47 | -3.98 | +4.16 | -22.67 | -5.28 | -24.17 |
+| 30 | 72 / 46 | -11.85 | -0.93 | -27.69 | -9.71 | -30.60 |
+| 60 | 56 / 40 | -13.70 | -0.89 | -27.31 | -7.24 | -32.19 |
+
+**Decision** — retain v1 for measurement only. Forecast errors exceed the zero baseline at every horizon. Gross relative strength on its own does not justify reallocating capital here. New hypotheses require a new frozen version, separate validation and corrections for repeated comparisons. The three time horizons do not count as three independent opportunities.
+
+### Method references
+
+* [Dynamic trading with predictable returns and transaction costs](https://www.nber.org/papers/w15205) motivates comparing the value of holding with the cost of adjustment.
+* [Market intraday momentum](https://www.sciencedirect.com/science/article/pii/S0304405X18301351) studies a specific index and window. It cannot validate a cross-sectional ETF and equity rotation rule.
+* [Time-ordered validation and gaps](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html) informs the chronological split. The implementation here groups by ET day and checks actual outcome availability.

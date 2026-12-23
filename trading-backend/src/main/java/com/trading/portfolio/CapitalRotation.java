@@ -48,8 +48,8 @@ public final class CapitalRotation {
             return name(account) && asOf != null && observedAt != null && !observedAt.isAfter(asOf)
                     && Duration.between(observedAt, asOf).compareTo(Duration.ofSeconds(60)) <= 0
                     && entryCutoff != null && exitDeadline != null && entryCutoff.isBefore(exitDeadline)
-                    && asOf.isBefore(entryCutoff) && horizon != null && horizon.compareTo(Duration.ofMinutes(15)) >= 0
-                    && horizon.compareTo(Duration.ofMinutes(60)) <= 0
+                    && asOf.isBefore(entryCutoff) && horizon != null && (horizon.equals(Duration.ofMinutes(15))
+                    || horizon.equals(Duration.ofMinutes(30)) || horizon.equals(Duration.ofMinutes(60)))
                     && Duration.between(asOf, exitDeadline).compareTo(horizon) > 0
                     && safety != null && safety.clear() && funds != null && funds.valid();
         }

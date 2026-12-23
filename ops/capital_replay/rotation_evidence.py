@@ -1,0 +1,261 @@
+"""Release C: paired, order-free stress tests of B's hypotheses, never live authorization."""
+
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date
+from itertools import groupby
+import json
+import math
+from pathlib import Path
+import random
+import statistics as st
+
+if __package__:
+    from . import shadow_portfolio as b
+else:
+    import shadow_portfolio as b
+
+SCENARIOS = {"normal": (1, 0), "double_cost": (2, 0), "double_cost_delayed": (2, 1)}
+HYPOTHESES = ("cash_add", "exit_only", "switch")
+# Do not convert development observations into new forward sessions.
+FROZEN_THROUGH = date(2026, 12, 23)
+
+
+@dataclass(frozen=True)
+class Choice:
+    minute: int
+    held: b.Lot
+    target: str
+    edge: float
+
+
+def allowed(session, t):
+    index = session.vix.get(t // 5 * 5)
+    return session.window(t) and index is not None and math.isfinite(index) and 10 <= index <= 25
+
+
+def decisions(session, counts):
+    # B emits one case per lot. A single account cannot spend the same cash twice.
+    options = []
+    for lot, minute, other, reason, _ in session.cases(counts):
+        if reason != "eligible":
+            continue
+        before = minute - session.step
+        if not all(allowed(session, t) for t in (before, minute)):
+            counts["regime_or_window"] += 1
+            continue
+        if session.choice(lot.symbol, before) != (other, "eligible"):
+            counts["not_persistent"] += 1
+            continue
+        ranks = session.ranks(minute)
+        options.append(Choice(minute, lot, other, ranks[other].value - ranks[lot.symbol].value))
+    reserved_until, seen = -1, set()
+    for t, group in groupby(sorted(options, key=lambda x: x.minute), lambda x: x.minute):
+        batch = list(group)
+        if t < reserved_until:
+            counts["overlap"] += len(batch)
+            continue
+        fresh = [x for x in batch if x.target not in seen]
+        counts["repeated_target"] += len(batch) - len(fresh)
+        if not fresh:
+            continue
+        counts["same_interval"] += len(fresh) - 1
+        selected = min(fresh, key=lambda x: (-x.edge, x.target, x.held.symbol))
+        seen.add(selected.target)
+        reserved_until = t + max(b.HORIZONS)
+        yield selected
+
+
+def outcomes(session, choice, horizon, scenario):
+    """Freeze selection and horizon. Only forward labels below may read future bars."""
+    multiple, delay = SCENARIOS[scenario]
+    t, lot, candidate = choice.minute, choice.held, choice.target
+    step, cost = session.step, session.cost * multiple
+    execute, end = t + delay * step, t + horizon
+    if horizon not in b.HORIZONS or end > session.end or execute + step >= end:
+        return None, "outside_window"
+    bars = session.bars[lot.symbol]
+    other = session.bars[candidate]
+    mark = bars[t - step][3]
+
+    def liquidation(position, start):
+        # B's helper already subtracts the regular terminal fee, replace it once.
+        value = session.liquidate(position, start, end)
+        return None if value is None else value * (1 - cost) / (1 - session.cost)
+
+    def unchanged(reason):
+        return dict.fromkeys(b.ARMS, hold), reason
+
+    hold_net = liquidation(lot, t)
+    if hold_net is None:
+        return None, "missing_held_path"
+    hold = (hold_net / mark - 1) * 5000
+    if delay:
+        lot = lot.advance(t, bars, step)
+        if not isinstance(lot, b.Lot):
+            return unchanged("protective_exit_first")
+        if not allowed(session, execute) or session.choice(lot.symbol, execute) != (candidate, "eligible"):
+            return unchanged("withdrawn_before_sale")
+    if not b.usable(bars.get(execute)):
+        return None, "missing_sale_price"
+    if (not lot.stop < bars[execute][0] < lot.target
+            or bars[execute-step][3] < lot.low * .998 or execute-lot.at >= 240):
+        return unchanged("protection_preempts")
+    if not b.usable(other.get(execute)):
+        return None, "missing_add_price"
+    sale = bars[execute][0] * (1 - cost) / mark
+    add = session.enter(candidate, execute)
+    value = liquidation(add, execute)
+    if value is None:
+        return None, "missing_add_path"
+    add_delta = value / (add.paid * (1 + cost)) - 1
+    # A successful simulated exit frees only its net proceeds, one interval later.
+    switch, reason = sale, "remain_in_cash"
+    retry = execute + step
+    if allowed(session, retry) and session.choice(lot.symbol, retry) == (candidate, "eligible"):
+        if not b.usable(other.get(retry)):
+            return None, "missing_replacement_price"
+        replacement = session.enter(candidate, retry)
+        value = liquidation(replacement, retry)
+        if value is None:
+            return None, "missing_replacement_path"
+        switch *= value / (replacement.paid * (1 + cost))
+        reason = "revalidated"
+    return dict(hold=hold, cash_add=hold + 5000*add_delta,
+                exit_only=5000*(sale-1), switch=5000*(switch-1)), reason
+
+
+def study(folder, step=5, bps=10):
+    if type(bps) not in (int, float) or not 0 < bps <= 50:
+        raise ValueError("Invalid round-trip stress assumption")
+    data, history, vix, digest = b.orb.load(folder, step)
+    counts, labels, reasons = Counter(), defaultdict(list), Counter()
+    for day in sorted(data):
+        if day in b.orb.BLACKOUT:
+            continue
+        counts["sessions"] += 1
+        sim = b.Session(day, data, history, vix[day], step, bps)
+        for choice in decisions(sim, counts):
+            counts["decisions"] += 1
+            for horizon in b.HORIZONS:
+                trials = {k: outcomes(sim, choice, horizon, k) for k in SCENARIOS}
+                for k, (_, reason) in trials.items():
+                    reasons[f"{horizon}m_{k}_{reason}"] += 1
+                if any(value is None for value, _ in trials.values()):
+                    counts[f"incomplete_{horizon}m"] += 1
+                    continue
+                for k, (value, _) in trials.items():
+                    labels[f"{horizon}m_{k}"].append((day, value))
+    return dict(tape_sha256=digest, step=step, assumed_bps=bps, coverage=counts,
+                outcomes=reasons, labels={k:b.summary(v) for k,v in labels.items()},
+                evidence="development_only", activation=False)
+
+
+def drawdown(daily):
+    """Drawdown of the cumulative paired daily score in bps, not account drawdown."""
+    peak = value = worst = 0
+    for x in daily:
+        value += x
+        peak = max(peak, value)
+        worst = max(worst, peak-value)
+    return worst
+
+
+def lower_bound(daily):
+    """Circular moving-block bootstrap, five trading days, family of three policies × three horizons."""
+    rng = random.Random(23)
+    n = len(daily)
+    blocks = [sum(daily[(i+j) % n] for j in range(5)) for i in range(n)]
+    means = []
+    for _ in range(4000):
+        total = sum(rng.choice(blocks) for _ in range(n//5))
+        start = rng.randrange(n)
+        total += sum(daily[(start+j) % n] for j in range(n % 5))
+        means.append(total/n)
+    return sorted(means)[int(len(means)*.05/(len(HYPOTHESES)*len(b.HORIZONS)))]
+
+
+def screen(rows, hypothesis, horizon):
+    """Screen one preregistered forward study. No connection to live authorization.
+
+    Each row is one non-overlapping, fully observed opportunity with all arms
+    and scenarios in net basis points. Missing or invalid rows block review.
+    A trusted caller must supply the complete set and verify source provenance.
+    """
+    if hypothesis not in HYPOTHESES or horizon not in b.HORIZONS:
+        raise ValueError("Unknown hypothesis")
+    vetoes = set()
+    sessions = defaultdict(list)
+    seen = set()
+    until = {}
+    for r in sorted(rows, key=lambda x: (x['day'],x['minute'])):
+        day = date.fromisoformat(r["day"])
+        t, target, held = r["minute"], r["target"], r["held"]
+        if (day <= FROZEN_THROUGH or day.weekday() >= 5 or type(t) is not int
+                or type(r['deadline']) is not int or not 0 < r['deadline'] <= 390
+                or t < 0 or t + horizon > r['deadline']
+                or any(type(s) is not str or not s.isascii() or not s.isalpha() or not s.isupper()
+                       for s in (held,target)) or held == target
+                or r.get('forward') is not True or r.get('complete') is not True
+                or r.get('horizon') != horizon or r.get('risk_within_limits') is not True
+                or r.get('execution_verified') is not True):
+            vetoes.add("unverified_input")
+            continue
+        if (day,target) in seen or (day,held) in seen or t < until.get(day,0):
+            vetoes.add("repeated_or_overlapping")
+            continue
+        if any(type(r[k].get(a)) not in (float,int) or not math.isfinite(r[k][a])
+               for k in SCENARIOS for a in b.ARMS):
+            vetoes.add("incomplete_pair")
+            continue
+        seen.update(((day,target),(day,held)))
+        until[day] = t + horizon
+        sessions[day].append(r)
+    n = sum(map(len,sessions.values()))
+    if n < 100:
+        vetoes.add("under_100_decisions")
+    if len(sessions) < 60:
+        vetoes.add("under_60_sessions")
+    report = dict(hypothesis=hypothesis, horizon=horizon, sessions=len(sessions), decisions=n,
+                  activation=False, scenarios={})
+    if not vetoes:
+        for k in SCENARIOS:
+            def daily(arm):
+                return [st.mean(x[k][arm] for x in batch) for batch in sessions.values()]
+            scores = daily(hypothesis)
+            baseline = daily('hold')
+            delta = [a-b for a,b in zip(scores, baseline)]
+            # Exclude every symbol in turn, including when it appears on the held side.
+            symbols = {s for batch in sessions.values() for x in batch for s in (x['held'],x['target'])}
+            leave = []
+            for s in symbols:
+                means = []
+                for batch in sessions.values():
+                    subset = [x[k][hypothesis]-x[k]['hold'] for x in batch if s not in (x['held'],x['target'])]
+                    if subset:
+                        means.append(st.mean(subset))
+                leave.append(st.mean(means) if means else 0)
+            blocks = [delta[i*len(delta)//3:(i+1)*len(delta)//3] for i in range(3)]
+            summary = dict(mean_net=st.mean(scores), mean_advantage=st.mean(delta),
+                           lower_advantage=lower_bound(delta), lower_net=lower_bound(scores),
+                           minimum_period=min(map(st.mean,blocks)), without_best_day=(sum(delta)-max(delta))/(len(delta)-1),
+                           worst_symbol_removal=min(leave), drawdown=drawdown(scores),
+                           baseline_drawdown=drawdown(baseline))
+            if any(summary[field] <= 0 for field in ('lower_net','lower_advantage','minimum_period',
+                                                      'without_best_day','worst_symbol_removal')):
+                vetoes.add(k + "_insufficient_edge")
+            if min(scores) < min(baseline) or summary['drawdown'] > summary['baseline_drawdown']:
+                vetoes.add(k + "_tail_risk")
+            report['scenarios'][k] = summary
+    report.update(blockers=sorted(vetoes), eligible_for_review=not vetoes)
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--step", type=int, choices=(1,5), default=5)
+    parser.add_argument("--bps", type=int, default=10)
+    args = parser.parse_args()
+    print(json.dumps(study(args.folder,args.step,args.bps), sort_keys=True, allow_nan=False))

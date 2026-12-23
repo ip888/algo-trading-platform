@@ -1,6 +1,7 @@
 package com.trading.strategy;
 
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
+import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MultiTimeframeAnalyzer;
 import com.trading.analysis.MultiTimeframeAnalyzer.MultiTimeframeAnalysis;
 import com.trading.api.BrokerClient;
@@ -104,6 +105,13 @@ public final class StrategyManager {
      */
     public TradingSignal evaluate(String symbol, double currentPrice, double positionQty,
                                  MarketRegime regime) {
+        currentRegime = regime == null ? MarketRegime.HIGH_VOLATILITY : regime;
+        var candidate = evaluateCandidate(symbol, currentPrice, positionQty, currentRegime);
+        return EntryRegimePolicy.filter(candidate, regime);
+    }
+
+    private TradingSignal evaluateCandidate(String symbol, double currentPrice, double positionQty,
+                                            MarketRegime regime) {
         lastSignalConfidence = 0.5; // reset every call -- see the field's own comment
         try {
             // ── Opening Range Breakout (morning power hour: 10:00–11:30am ET) ──
@@ -347,6 +355,7 @@ public final class StrategyManager {
     public TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty,
                                             List<Double> history, MarketRegime regime,
                                             boolean highMtfConfidence) {
+        if (regime == null) regime = MarketRegime.HIGH_VOLATILITY;
         currentRegime = regime;
 
         // Check if this is a momentum asset (should use momentum strategy in uptrends)
@@ -612,7 +621,7 @@ public final class StrategyManager {
         logger.info("strategy_candidate regime={} strategy={} action={}",
             regime, activeStrategy, signal.toAction());
 
-        return signal;
+        return EntryRegimePolicy.filter(signal, regime);
     }
 
     /**
@@ -803,7 +812,11 @@ public final class StrategyManager {
      * Used by the scalp-priority scan in ProfileManager to check high-liquidity symbols every cycle.
      */
     public TradingSignal evaluateScalpOnly(String symbol, double currentPrice, double positionQty) {
+        return evaluateScalpOnly(symbol, currentPrice, positionQty, currentRegime);
+    }
+
+    public TradingSignal evaluateScalpOnly(String symbol, double currentPrice, double positionQty, MarketRegime regime) {
         if (scalpStrategy == null) return new TradingSignal.Hold("Scalp disabled");
-        return scalpStrategy.evaluate(symbol, currentPrice, positionQty);
+        return EntryRegimePolicy.filter(scalpStrategy.evaluate(symbol, currentPrice, positionQty), regime);
     }
 }

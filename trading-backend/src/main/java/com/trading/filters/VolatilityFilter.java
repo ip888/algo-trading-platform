@@ -1,112 +1,71 @@
 package com.trading.filters;
 
-import com.trading.api.model.LiveBarQuality;
+import com.trading.analysis.MarketRegimeDetector.VolatilitySource;
 import com.trading.api.BrokerClient;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.trading.api.model.Bar;
+import com.trading.api.model.LiveBarQuality;
 
-/**
- * Filter to halt trading during extreme market volatility using VIX index.
- */
+import java.time.Clock;
+import java.util.Optional;
+
+/** Quote source for simple regime selection. Only a fresh index bar is an absolute VIX level. */
 public final class VolatilityFilter {
-    private static final Logger logger = LoggerFactory.getLogger(VolatilityFilter.class);
-    private static final double VIX_THRESHOLD = 30.0;  // VIX > 30 = extreme fear
     private final BrokerClient client;
+    private final Clock clock;
 
     public VolatilityFilter(BrokerClient client) {
+        this(client, Clock.systemUTC());
+    }
+
+    VolatilityFilter(BrokerClient client, Clock clock) {
         this.client = client;
+        this.clock = clock;
     }
 
-    /**
-     * Check if volatility is acceptable for trading.
-     * Returns false if VIX is too high (market panic).
-     */
     public enum VolatilityState {
-        NORMAL,
-        HIGH,
-        EXTREME
+        NORMAL, HIGH, EXTREME, UNKNOWN
     }
 
-    /**
-     * Check current volatility state.
-     */
+    public record Observation(VolatilitySource source, double vix) {
+        public boolean hasIndex() {
+            return source == VolatilitySource.VIX && Double.isFinite(vix) && vix > 0;
+        }
+    }
+
+    public Observation currentObservation() {
+        Optional<Bar> index = fresh("VIX");
+        if (index.isPresent()) return new Observation(VolatilitySource.VIX, index.get().close());
+        // ETF prices and realized SPY volatility are not index points. Preserve a
+        // fresh proxy's provenance without inventing an index or a trend.
+        VolatilitySource source = fresh("VIXY").isPresent()
+            ? VolatilitySource.VIXY_PROXY : VolatilitySource.UNAVAILABLE;
+        return new Observation(source, Double.NaN);
+    }
+
+    private Optional<Bar> fresh(String symbol) {
+        try {
+            return client.getLatestBar(symbol)
+                .filter(bar -> LiveBarQuality.assess(bar, clock.instant()) == LiveBarQuality.FRESH);
+        } catch (RuntimeException unavailable) {
+            return Optional.empty();
+        }
+    }
+
     public VolatilityState getVolatilityState() {
-        double vix = getCurrentVIX();
-        
-        if (vix > VIX_THRESHOLD) {
-            logger.warn("VIX EXTREME: {} (threshold: {}). Switching to Volatility Mode.", 
-                String.format("%.2f", vix), VIX_THRESHOLD);
-            return VolatilityState.EXTREME;
-        } else if (vix > 20.0) {
-            return VolatilityState.HIGH;
-        }
-        
-        return VolatilityState.NORMAL;
+        var quote = currentObservation();
+        if (!quote.hasIndex()) return VolatilityState.UNKNOWN;
+        if (quote.vix() > 30.0) return VolatilityState.EXTREME;
+        return quote.vix() > 20.0 ? VolatilityState.HIGH : VolatilityState.NORMAL;
     }
 
-    /**
-     * Deprecated: Use getVolatilityState() instead.
-     * Kept for backward compatibility until refactor is complete.
-     */
+    /** Legacy diagnostic flag for a confirmed index below the entry halt threshold. */
     public boolean isVolatilityAcceptable() {
-        // Always return true now, as we handle volatility in StrategyManager
-        return true; 
+        var quote = currentObservation();
+        return quote.hasIndex() && quote.vix() <= 25.0;
     }
 
-    /**
-     * Get current VIX value.
-     */
-    /**
-     * Get current VIX value with fallback logic.
-     */
+    /** Returns NaN when no fresh index is available. Use currentObservation for decisions. */
     public double getCurrentVIX() {
-        // 1. Try direct VIX index
-        try {
-            var bar = client.getLatestBar("VIX").filter(LiveBarQuality::usable);
-            return bar.get().close();
-        } catch (Exception e) {
-            logger.debug("VIX index not available, trying proxy...");
-        }
-
-        // 2. Try VIXY ETF as proxy
-    try {
-        var bar = client.getLatestBar("VIXY").filter(LiveBarQuality::usable);
-        double vixyPrice = bar.get().close();
-        
-        // CRITICAL FIX: VIXY price is NOT the same as VIX level!
-        // VIXY is a VIX futures ETF with price in dollars, VIX is a volatility index
-        // Approximate conversion: VIX ≈ (VIXY_price / 2) + 2
-        // When VIXY = $30, VIX is typically around 15-17
-        double estimatedVIX = (vixyPrice / 2.0) + 2.0;
-        
-        logger.info("Using VIXY ETF as volatility proxy: VIXY=${} -> estimated VIX={}", 
-            String.format("%.2f", vixyPrice), String.format("%.2f", estimatedVIX));
-        return estimatedVIX;
-    } catch (Exception e) {
-        logger.debug("VIXY proxy not available, trying calculation...");
-    }    
-
-        // 3. Fallback: Calculate realized volatility from SPY
-        try {
-            var bars = client.getMarketHistory("SPY", 20); // Last 20 days
-            if (bars.size() >= 2) {
-                java.util.List<Double> returns = new java.util.ArrayList<>();
-                for (int i = 1; i < bars.size(); i++) {
-                    double close = bars.get(i).close();
-                    double prevClose = bars.get(i-1).close();
-                    returns.add(Math.log(close / prevClose));
-                }
-                
-                double mean = returns.stream().mapToDouble(val -> val).average().orElse(0.0);
-                double variance = returns.stream().mapToDouble(val -> Math.pow(val - mean, 2)).sum() / (returns.size() - 1);
-                double stdDev = Math.sqrt(variance);
-                
-                return stdDev * Math.sqrt(252) * 100;
-            }
-        } catch (Exception e) {
-            logger.error("Failed to calculate volatility", e);
-        }
-
-        return 15.0; // Final fallback
+        return currentObservation().vix();
     }
 }

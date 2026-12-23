@@ -113,3 +113,35 @@ The observer looks up up to 20 retained entry and exit intents by their exact
 Alpaca client order IDs. Identity mismatches, lookup failures and truncated
 coverage are explicit. It reports order status and the observed filled quantity
 privately and leaves intent resolution to the trading reconciliation logic.
+
+## Automatic post-close reconciliation
+
+The existing Production market observation job evaluates the current private
+snapshot after the regular close, before encryption. It uses the existing reads
+and the same read-only SQLite transaction. No decryption key or new access is
+required. Scheduled skips keep their original meaning. For a later observation
+the existing manual workflow on a trusted ref uses the same checks.
+
+The Actions summary and two allowlisted boolean fields describe only the
+snapshot. Read them on a successful observe job for the intended commit and
+check the timestamp. Never reuse a previous verdict for a skipped or stale run.
+
+| Summary | post_close_check_complete | post_close_check_passed |
+| --- | --- | --- |
+| PASS | true | true |
+| BLOCKED | true | false |
+| INCOMPLETE | false | absent |
+| SKIPPED or NOT EVALUATED | absent | absent |
+
+Detailed findings stay in the encrypted artifact. The check covers the closed
+session and clock, health and pause state, account, order and activity coverage,
+positions, open orders, local inventory, entry and exit journals, urgent exit
+incidents and unresolved protected amendments. The journal and trade checks
+use the normal strict release scope across all rows, including records outside
+the bounded diagnostic samples. Historical amendments linked to closed lots
+are allowed, matching the normal deployment check.
+
+Broker and SQLite reads are not atomic together. This is a diagnostic, not
+permission to merge or deploy. It does not change the deployment preflight,
+backup, maintenance, verification or resumption checks. A successful workflow
+means collection and encryption succeeded. Check the separate summary verdict.

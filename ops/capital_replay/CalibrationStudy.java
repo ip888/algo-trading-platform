@@ -40,17 +40,21 @@ public final class CalibrationStudy {
         }
     }
 
+    static Label parse(String line) {
+        var v = line.split("\\t",-1);
+        if (v.length!=10) throw new IllegalArgumentException();
+        var x = new Signal(Feed.valueOf(v[0]), v[1], Instant.parse(v[2]), Instant.parse(v[3]),
+                Double.parseDouble(v[4]),Double.parseDouble(v[5]),Double.parseDouble(v[6]));
+        return new Label(x,Integer.parseInt(v[7]),Instant.parse(v[8]),Double.parseDouble(v[9]));
+    }
+
     public static void main(String[] args) throws IOException {
         var byDay = new TreeMap<LocalDate,List<Label>>();
         var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
         while ((line = input.readLine()) != null) {
-            var v = line.split("\\t",-1);
-            if (v.length!=10) throw new IllegalArgumentException();
-            var x = new Signal(Feed.valueOf(v[0]), v[1], Instant.parse(v[2]), Instant.parse(v[3]),
-                    Double.parseDouble(v[4]),Double.parseDouble(v[5]),Double.parseDouble(v[6]));
-            var label = new Label(x,Integer.parseInt(v[7]),Instant.parse(v[8]),Double.parseDouble(v[9]));
-            byDay.computeIfAbsent(x.day(),d->new ArrayList<>()).add(label);
+            var label = parse(line);
+            byDay.computeIfAbsent(label.signal().day(),d->new ArrayList<>()).add(label);
         }
         var history = new ArrayList<Label>();
         var results = new TreeMap<String,Metrics>();

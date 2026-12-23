@@ -138,7 +138,8 @@ public final class RotationCalibration {
             }).sum();
             double shrink = (double)n / (n + PRIOR_DAYS);
             double uncertainty = Math.sqrt(ss / (n - 1) / n);
-            var forecast = new CapitalRotation.Forecast(mean * shrink, uncertainty, oneWayExitBps);
+            var forecast = new CapitalRotation.Forecast(mean * shrink, uncertainty, oneWayExitBps,
+                    new CapitalRotation.Origin(x,minutes));
             return Optional.of(new Estimate(n, Collections.max(byDay.keySet()), forecast));
         }
     }

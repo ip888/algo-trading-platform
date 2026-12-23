@@ -116,7 +116,26 @@ def comparisons(book):
     return output
 
 
-def history(folder):
+def decision_inputs(bars, opened, close, at, ranked):
+    """Stage prefix-only observations independently of outcome availability."""
+    result = []
+    previous = rank_candidates(bars,orb.SYMBOLS,opened,at-STEP)
+    for when,ranking in ((at-STEP,previous),(at,ranked)):
+        if ranking.get("status") != "observed":
+            return None
+        rows = ranking["ranking"]
+        held = next(x for x in rows if x["symbol"] == "SPY")
+        other = next((x for x in rows if x["symbol"] != "SPY" and x["positive"]),None)
+        result.extend((stamp(when), stamp(close)))
+        for row in (held,other):
+            if row is None:
+                result.extend(("-",0,0,0))
+            else:
+                result.extend((row["symbol"],row["return_30m"],row["excess"],row["efficiency"]))
+    return '\t'.join(map(str,result))+'\n'
+
+
+def history(folder, decision_rows=None):
     book = Book()
     data,_,_,book.tape_hash = orb.load(folder,5)
     for day in sorted(data):
@@ -134,6 +153,12 @@ def history(folder):
             if at >= close:
                 continue
             ranked = rank_candidates(bars,orb.SYMBOLS,open_at,at)
+            if decision_rows is not None:
+                pair = decision_inputs(bars,open_at,close,at,ranked)
+                if pair is not None:
+                    decision_rows.append(pair)
+                else:
+                    book.coverage["missing_pairs"] += 1
             if ranked.get('status') != 'observed':
                 book.coverage["missing_windows"] += 1
                 continue
@@ -206,21 +231,31 @@ def owner_file(path):
         return json.load(f)
 
 
-def report(book):
+def report(book, decision_rows=None):
     src = ROOT/'trading-backend/src/main/java/com/trading'
     sources = (src/'risk/CapitalAllocation.java',src/'portfolio/CapitalRotation.java',
                src/'portfolio/RotationCalibration.java',Path(__file__).with_name('CalibrationStudy.java'))
+    if decision_rows is not None:
+        if not book.tape_hash:
+            raise ValueError("Development only")
+        sources += (Path(__file__).with_name('SelectorStudy.java'),)
     with tempfile.TemporaryDirectory() as out:
         subprocess.run(['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',out,*sources],
                        check=True,capture_output=True,timeout=90)
         r = subprocess.run(['java','-cp',out,'com.trading.portfolio.CalibrationStudy'],
                            input=''.join(book.lines()),text=True,capture_output=True,check=True,timeout=120)
+        if decision_rows is not None:
+            selector = subprocess.run(['java','-cp',out,'com.trading.portfolio.SelectorStudy'],
+                        input=''.join(book.lines())+'--\n'+''.join(decision_rows),
+                        text=True,capture_output=True,check=True,timeout=120)
     result = dict(schema="rotation_calibration_v1",coverage=book.coverage,rows=len(book.rows),
                   metrics=json.loads(r.stdout),activation=False)
     dates = {key[2].astimezone(ET).date() for key in book.rows}
     result.update(sessions_with_labels=len(dates),
                   first_session=min(dates).isoformat() if dates else None,
                   last_session=max(dates).isoformat() if dates else None)
+    if decision_rows is not None:
+        result.update(selector=json.loads(selector.stdout),pairs=len(decision_rows))
     if book.tape_hash:
         result.update(tape_sha256=book.tape_hash,development_leader_bps=comparisons(book))
     return result
@@ -268,10 +303,14 @@ if __name__ == "__main__":
     inputs.add_argument('--tapes',type=Path)
     inputs.add_argument('--owner-files',type=Path,nargs='+')
     parser.add_argument('--archive',type=Path,help='Existing owner-only aggregate history directory')
+    parser.add_argument('--selector',action='store_true',help='Exercise the selector with development data only')
     args = parser.parse_args()
+    if args.selector and not args.tapes:
+        parser.error('Selector study requires development tapes')
     try:
-        book = history(args.tapes) if args.tapes else observations(map(owner_file,args.owner_files))
-        result = report(book)
+        pairs = [] if args.selector else None
+        book = history(args.tapes,pairs) if args.tapes else observations(map(owner_file,args.owner_files))
+        result = report(book,pairs)
         if args.archive:
             archive(args.archive,result)
         print(json.dumps(result,sort_keys=True,allow_nan=False))

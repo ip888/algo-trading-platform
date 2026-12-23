@@ -116,3 +116,25 @@ class CalibrationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.archive(Path(folder),dict(rows=0,metrics={},activation=False))
             self.assertFalse(list(Path(folder).iterdir()))
+
+    def test_selector_pair_is_frozen_before_label_coverage(self):
+        from unittest.mock import patch
+        bars = self.b['shadow_universe']['bars']
+        at,opened,close = (c.instant(self.f.t(i)) for i in (45,0,210))
+        with patch.object(c.orb,'SYMBOLS',tuple(bars)):
+            def pair():
+                current = c.rank_candidates(bars,c.orb.SYMBOLS,opened,at)
+                return c.decision_inputs(bars,opened,close,at,current)
+            before = pair()
+            fields = before.strip().split('\t')
+            self.assertEqual(20,len(fields))
+            self.assertEqual(['SPY','AAA','SPY','AAA'],[fields[i] for i in (2,6,12,16)])
+            del bars['AAA'][9:]
+            self.assertEqual(before,pair())
+            # One missing bar exclusive to the previous window invalidates the pair.
+            del bars['AAA'][2]
+            self.assertIsNone(pair())
+
+    def test_selector_cannot_process_owner_rows(self):
+        with self.assertRaises(ValueError):
+            c.report(c.observations([self.a,self.b]),[])

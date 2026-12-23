@@ -138,4 +138,18 @@ class CapitalRotationTest {
         assertEquals(HOLD,select(List.of(pair),STEP).action());
         assertEquals(HOLD,select(List.of(pair("OLD",0,true,CASH,NEXT)),Duration.ofMillis(1)).action());
     }
+
+    @Test void saleCannotBeReplayedForAnotherTargetOrAnOffCadenceObservation() {
+        var original = pendingSwitch();
+        var other = pending(List.of(pair("OLD",10,true,FULL,candidate("OTHER",60))),STEP).orElseThrow();
+        assertNotEquals(original.exit().decisionId(),other.exit().decisionId());
+        var sold = sale(original,Phase.FILLED,10,0);
+        assertEquals(WAIT_FOR_RECONCILIATION,other.afterSale(sold,after(CASH,candidate("OTHER",60))).action());
+        var f=frame(5,CASH,OK);
+        var off=new Frame(f.account(),f.asOf(),f.observedAt().minusSeconds(20),f.entryCutoff(),
+                f.exitDeadline(),f.horizon(),OK,CASH);
+        assertEquals(STAY_IN_CASH,original.afterSale(sold,new Snapshot(off,null,List.of(NEXT))).action());
+        var prior=pair("OLD",10,true,CASH,NEXT).current();
+        assertEquals(HOLD,select(List.of(new Pair(prior,new Snapshot(off,prior.holding(),List.of(NEXT)))),STEP).action());
+    }
 }

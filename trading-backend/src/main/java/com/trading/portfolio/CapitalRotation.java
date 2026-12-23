@@ -55,7 +55,28 @@ public final class CapitalRotation {
         }
     }
 
-    public record Forecast(double forwardBps, double uncertaintyBps, double exitCostBps) {
+    // Keep the signal identity through selection and the post-sale refresh.
+    // A null origin is reserved for fully synthetic, uncalibrated research fixtures.
+    public record Origin(RotationCalibration.Signal signal, int minutes) {
+        boolean matches(Frame frame, String symbol) {
+            return signal != null && signal.symbol().equals(symbol) && signal.at().equals(frame.observedAt)
+                    && frame.horizon.equals(Duration.ofMinutes(minutes))
+                    && !signal.through(minutes).isAfter(frame.exitDeadline)
+                    && !frame.exitDeadline.isAfter(signal.close());
+        }
+    }
+
+    public record Forecast(double forwardBps, double uncertaintyBps, double exitCostBps, Origin origin) {
+        public Forecast(double forwardBps, double uncertaintyBps, double exitCostBps) {
+            this(forwardBps, uncertaintyBps, exitCostBps, null);
+        }
+        boolean aligned(Frame frame, String symbol, Forecast reference) {
+            if (origin == null || reference.origin == null) return origin == reference.origin;
+            return origin.matches(frame, symbol) && reference.origin.signal != null
+                    && origin.signal.feed() == reference.origin.signal.feed()
+                    && origin.signal.close().equals(reference.origin.signal.close());
+        }
+
         boolean valid() {
             return Double.isFinite(forwardBps) && Math.abs(forwardBps) < 10_000
                     && nonnegative(uncertaintyBps) && uncertaintyBps < 10_000
@@ -130,7 +151,8 @@ public final class CapitalRotation {
 
     private static boolean ready(Snapshot s) {
         return s != null && s.frame != null && s.frame.usable() && s.holding != null
-                && s.holding.valid(s.frame) && s.alternatives.stream().allMatch(Candidate::valid)
+                && s.holding.valid(s.frame) && s.holding.outlook.aligned(s.frame,s.holding.symbol,s.holding.outlook)
+                && s.alternatives.stream().allMatch(c -> c.valid() && c.outlook.aligned(s.frame,c.symbol,s.holding.outlook))
                 && s.alternatives.stream().map(Candidate::symbol).distinct().count() == s.alternatives.size();
     }
 
@@ -140,7 +162,8 @@ public final class CapitalRotation {
 
     private static Proposal propose(Snapshot s, Action action, String symbol, int shares, String alternative) {
         return new Proposal(action, symbol, shares, alternative, "net_advantage",
-                s.frame.account + "/" + s.holding.lot + "/" + s.frame.asOf + "/" + action + "/" + symbol);
+                s.frame.account + "/" + s.holding.lot + "/" + s.frame.asOf + "/" + action + "/" + symbol
+                        + (alternative.isEmpty() ? "" : "/" + alternative));
     }
 
     /** Compare two consecutive completed windows. Identical polls never establish persistence. */
@@ -149,8 +172,8 @@ public final class CapitalRotation {
         var f = current.frame;
         var h = current.holding;
         if (!(Duration.ofMinutes(1).equals(cadence) || Duration.ofMinutes(5).equals(cadence))
-                || !Duration.between(previous.frame.asOf, f.asOf).equals(cadence)
-                || !f.observedAt.isAfter(previous.frame.observedAt)
+                || !Duration.between(previous.frame.observedAt, f.observedAt).equals(cadence)
+                || !f.asOf.isAfter(previous.frame.asOf)
                 || !f.account.equals(previous.frame.account) || !f.horizon.equals(previous.frame.horizon)
                 || !f.entryCutoff.equals(previous.frame.entryCutoff) || !f.exitDeadline.equals(previous.frame.exitDeadline)
                 || !h.lot.equals(previous.holding.lot) || !h.symbol.equals(previous.holding.symbol)
@@ -190,6 +213,10 @@ public final class CapitalRotation {
         var held = new java.util.HashSet<String>();
         for (var pair : portfolio) {
             if (pair == null || !ready(pair.previous) || !ready(pair.current)
+                    || !pair.current.holding.outlook.aligned(pair.current.frame,pair.current.holding.symbol,
+                            portfolio.get(0).current.holding.outlook)
+                    || !pair.previous.holding.outlook.aligned(pair.previous.frame,pair.previous.holding.symbol,
+                            pair.current.holding.outlook)
                     || !pair.current.frame.equals(portfolio.get(0).current.frame)
                     || !pair.previous.frame.equals(portfolio.get(0).previous.frame)
                     || !lots.add(pair.current.holding.lot) || !held.add(pair.current.holding.symbol))
@@ -260,7 +287,9 @@ public final class CapitalRotation {
                     || !updated.frame.horizon.equals(original.frame.horizon)
                     || !updated.frame.entryCutoff.equals(original.frame.entryCutoff)
                     || !updated.frame.exitDeadline.equals(original.frame.exitDeadline)
-                    || !Duration.between(original.frame.asOf, updated.frame.asOf).equals(cadence)
+                    || !Duration.between(original.frame.observedAt, updated.frame.observedAt).equals(cadence)
+                    || updated.alternatives.stream().anyMatch(c -> c.outlook == null
+                            || !c.outlook.aligned(updated.frame,c.symbol,original.holding.outlook))
                     || updated.alternatives.stream().anyMatch(c -> !c.valid() || c.symbol.equals(exit.symbol))
                     || updated.alternatives.stream().map(Candidate::symbol).distinct().count() != updated.alternatives.size())
                 return idle(Action.STAY_IN_CASH, "stale_or_unsafe_after_exit");

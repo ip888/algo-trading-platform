@@ -133,6 +133,13 @@ def main():
     result['machine']={'id':machine['id'],'state':machine['state'],'image_ref':machine.get('image_ref'),
                        'mounts':machine.get('config',{}).get('mounts')}
     assess(result,dt.datetime.now(dt.timezone.utc))
+    # Enrich only the private envelope. Never change public status or request additional data.
+    if 'shadow_universe' in result:
+        try:
+            from shadow_followup import private_opportunities
+            result['opportunities']=private_opportunities(result)
+        except Exception:
+            result['opportunities']={'status':'incomplete','shadow_only':True}
     encryption=subprocess.run(['node',str(Path(__file__).with_name('encrypt_inventory.cjs'))],
         input=json.dumps(result,allow_nan=False).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     if encryption.returncode:raise RuntimeError('Observation encryption failed')

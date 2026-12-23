@@ -94,4 +94,59 @@ class HistoricalSessionTest {
         assertThrows(IllegalStateException.class, () -> h.finishWindow(start, EARLY.plusSeconds(1800)));
         assertEquals(1, h.closedTradesForTest().size());
     }
+
+    @Test
+    void sparseClockDrainsEarlyCloseTailWithoutBorrowingNextSession(@TempDir Path dir) {
+        var lastStep = EARLY.minusSeconds(900);
+        var nextOpen = Instant.parse("2026-12-28T14:30:00Z");
+        var h = harness(dir, lastStep);
+        h.openPositionForTest("TEST", new TradePosition("TEST", 100, 1, 99, 105, lastStep), "ORB");
+        h.getReplayClient().loadBars("TEST", "1Min", List.of(
+            new Bar(EARLY.minusSeconds(60), 100, 100, 100, 100, 500),
+            new Bar(nextOpen, 98, 98, 98, 98, 500)));
+        h.finishPriorSession(lastStep);
+        assertEquals("EOD_EXIT", h.closedTradesForTest().getFirst().exitReason());
+        assertEquals(EARLY, h.closedTradesForTest().getFirst().exitTime());
+
+        h.openPositionForTest("GAP", new TradePosition("GAP", 100, 1, 99, 105, lastStep), "ORB");
+        h.getReplayClient().loadBars("GAP", "1Min", List.of(new Bar(nextOpen, 98, 98, 98, 98, 500)));
+        assertThrows(IllegalStateException.class, () -> h.finishPriorSession(lastStep));
+        assertEquals(1, h.closedTradesForTest().size());
+    }
+
+    @Test
+    void endOfWindowUsesOnlyCompletedPrintAtRecordedTime(@TempDir Path dir) {
+        var lastStep = EARLY.minusSeconds(3600);
+        var end = lastStep.plusSeconds(960);
+        var h = harness(dir, lastStep);
+        for (String symbol : List.of("FIVE", "FIFTEEN")) {
+            h.openPositionForTest(symbol, new TradePosition(symbol, 100, 1, 99, 105, lastStep), "ORB");
+            h.getReplayClient().loadBars(symbol, "1Min", List.of(
+                new Bar(lastStep.minusSeconds(60), 95, 95, 95, 95, 500),
+                new Bar(end.minusSeconds(60), 98, 98, 98, 98, 500)));
+        }
+        h.getReplayClient().loadBars("FIVE", "5Min",
+            List.of(new Bar(lastStep.plusSeconds(600), 101, 101, 101, 101, 500)));
+        h.getReplayClient().loadBars("FIFTEEN", "15Min",
+            List.of(new Bar(lastStep, 102, 102, 102, 102, 500)));
+        h.finishWindow(lastStep, end);
+        assertEquals(2, h.closedTradesForTest().size());
+        for (var trade : h.closedTradesForTest()) {
+            assertEquals(end.minusSeconds(60), trade.exitTime());
+            assertEquals("FIVE".equals(trade.symbol()) ? 101.0 : 102.0, trade.exitPrice());
+        }
+    }
+
+    @Test
+    void missingFinalMinuteCannotBeReplacedWithOldOrBoundaryBar(@TempDir Path dir) {
+        var lastStep = EARLY.minusSeconds(3600);
+        var end = lastStep.plusSeconds(600);
+        var h = harness(dir, lastStep);
+        h.openPositionForTest("TEST", new TradePosition("TEST", 100, 1, 99, 105, lastStep), "ORB");
+        h.getReplayClient().loadBars("TEST", "1Min", List.of(
+            new Bar(lastStep, 100, 100, 100, 100, 500),
+            new Bar(end.minusSeconds(60), 98, 98, 98, 98, 500)));
+        assertThrows(IllegalStateException.class, () -> h.finishWindow(lastStep, end));
+        assertTrue(h.closedTradesForTest().isEmpty());
+    }
 }

@@ -291,8 +291,10 @@ public final class DashboardController {
         try {
             var client = cachedAlpacaClient;
             var positions = client.getPositions();
-            double vix = profileManager.getLatestVixSnapshot();
-            double takeProfitPercent = config.getVixScaledTakeProfit(vix > 0 ? vix : 12.0);
+            double vix = vixSnapshot();
+            // Match the sizing policy when the index is unavailable. Keep the
+            // missing-index sentinel on the market status endpoints.
+            double takeProfitPercent = config.getVixScaledTakeProfit(vix > 0 ? vix : 20.0);
 
             for (var pos : positions) {
                 var target = new HashMap<String, Object>();

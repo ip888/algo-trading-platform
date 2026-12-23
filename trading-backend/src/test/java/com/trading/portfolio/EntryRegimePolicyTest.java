@@ -20,7 +20,7 @@ import static org.mockito.Mockito.*;
 class EntryRegimePolicyTest extends ProfileManagerTestBase {
     private static final Instant OPEN = Instant.parse("2026-12-22T14:30:00Z");
 
-    private MarketRegimeAnalysis reading(MarketRegime regime, double confidence, double vix) {
+    static MarketRegimeAnalysis reading(MarketRegime regime, double confidence, double vix) {
         return new MarketRegimeAnalysis(regime, confidence,
             new TrendAnalysis(TrendDirection.NEUTRAL, .6, 100, 100, 100, false, false),
             new VolumeAnalysis(VolumeTrend.STABLE, 100, 100, 1),
@@ -69,14 +69,15 @@ class EntryRegimePolicyTest extends ProfileManagerTestBase {
         setUpCommon();
         var detector = mock(MarketRegimeDetector.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
         setField("regimeDetector", detector);
+        setField("scanSource", VolatilitySource.VIX);
         when(mockConfig.isRegimeDetectionEnabled()).thenReturn(true);
         when(mockConfig.getMinRegimeConfidence()).thenReturn(.6);
         when(detector.getCurrentRegime()).thenReturn(reading(WEAK_BULL,.7,16),
                 reading(STRONG_BULL,.8,17), reading(HIGH_VOLATILITY,.9,30))
                 .thenThrow(new IllegalStateException());
-        assertTrue(profileManager.entryRegimeStillValid(WEAK_BULL));
-        assertFalse(profileManager.entryRegimeStillValid(WEAK_BULL));
-        assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL));
-        assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL));
+        assertTrue(profileManager.entryRegimeStillValid(WEAK_BULL,16));
+        assertFalse(profileManager.entryRegimeStillValid(WEAK_BULL,16));
+        assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL,17));
+        assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL,17));
     }
 }

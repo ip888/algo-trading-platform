@@ -62,6 +62,7 @@ public class ProfileManager implements Runnable {
     private final SymbolSelector symbolSelector;
     private final MarketRegimeDetector regimeDetector;
     private boolean entryRegimeUnknown;
+    private MarketRegimeDetector.VolatilitySource scanSource;
     private final com.trading.autonomous.AdaptiveParameterManager adaptiveManager;
     private final com.trading.exits.ExitStrategyManager exitStrategyManager;
     private final com.trading.exits.Phase2ExitStrategies phase2ExitStrategies;
@@ -861,7 +862,8 @@ public class ProfileManager implements Runnable {
             entryRegimeUnknown = !decision.known();
             regime = decision.regime();
             currentVix = regimeAnalysis.vix();
-            measuredVix = regimeAnalysis.volatilitySource() == MarketRegimeDetector.VolatilitySource.VIX;
+            scanSource = regimeAnalysis.volatilitySource();
+            measuredVix = scanSource == MarketRegimeDetector.VolatilitySource.VIX;
 
             // ── Bearish regime persistence clock ──────────────────────────────
             // Track how long we've been in a bearish regime during market hours.
@@ -896,6 +898,7 @@ public class ProfileManager implements Runnable {
             // Fallback to simple VIX-based selection
             var reading = volatilityFilter.currentObservation();
             var decision = EntryRegimePolicy.simple(reading);
+            scanSource = reading.source();
             measuredVix = reading.hasIndex();
             currentVix = measuredVix ? reading.vix() : 20.0;
             entryRegimeUnknown = !decision.known();
@@ -1223,7 +1226,7 @@ public class ProfileManager implements Runnable {
         broadcastMarketAnalysis();  // Populate Asset Rankings widget
         
         // Broadcast Real-Time Focus Dashboard data
-        broadcastBotStatusData(isMarketOpen, currentVix);
+        broadcastBotStatusData(isMarketOpen, measuredVix ? currentVix : 0.0);
         broadcastProfitTargetsData();
     }
     
@@ -2171,12 +2174,25 @@ public class ProfileManager implements Runnable {
 
     // Re-evaluate after slow sizing and after SQLite admission. Never reuse a
     // signal under a different regime, even if the new regime permits entries.
-    boolean entryRegimeStillValid(MarketRegime scanned) {
+    boolean entryRegimeStillValid(MarketRegime scanned, double sizingVix) {
         try {
-            var decision = config.isRegimeDetectionEnabled()
-                    ? EntryRegimePolicy.resolve(regimeDetector.getCurrentRegime(), config.getMinRegimeConfidence())
-                    : EntryRegimePolicy.simple(volatilityFilter.currentObservation());
-            if (!entryRegimeUnknown && decision.admits(scanned)) return true;
+            EntryRegimePolicy.Decision decision;
+            MarketRegimeDetector.VolatilitySource source;
+            double refreshed;
+            if (config.isRegimeDetectionEnabled()) {
+                var analysis = regimeDetector.getCurrentRegime();
+                decision = EntryRegimePolicy.resolve(analysis, config.getMinRegimeConfidence());
+                source = analysis.volatilitySource();
+                refreshed = analysis.vix();
+            } else {
+                var quote = volatilityFilter.currentObservation();
+                decision = EntryRegimePolicy.simple(quote);
+                source = quote.source();
+                refreshed = quote.hasIndex() ? quote.vix() : 20.0;
+            }
+            // The same enum may span multiple sizing buckets and VIX veto thresholds.
+            if (!entryRegimeUnknown && decision.admits(scanned)
+                    && source == scanSource && refreshed == sizingVix) return true;
             observed(!decision.known() || entryRegimeUnknown ? "ENTRY_REGIME_UNKNOWN" :
                     decision.regime() == MarketRegime.HIGH_VOLATILITY ? "ENTRY_REGIME_EXIT_ONLY" : "ENTRY_REGIME_CHANGED");
         } catch (RuntimeException unavailable) {
@@ -2386,7 +2402,7 @@ public class ProfileManager implements Runnable {
                 observed("PAUSED");
                 return;
             }
-            if (!entryRegimeStillValid(regime)) return;
+            if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
@@ -2396,7 +2412,7 @@ public class ProfileManager implements Runnable {
                 observed("FINAL_RISK");
                 return;
             }
-            if (!entryRegimeStillValid(regime)) {
+            if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) {
                 database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
                 return;
             }
@@ -3287,12 +3303,11 @@ public class ProfileManager implements Runnable {
                 double currentPrice = Math.abs(pos.marketValue() / pos.quantity());
                 double pnlPercent = ((currentPrice - entryPrice) / entryPrice) * 100.0;
                 
-                // Use actual profit target from config (1.25% for Main)
-                double targetPercent = profile.takeProfitPercent();
+                double targetPercent = config.getVixScaledTakeProfit(latestVix > 0 ? latestVix : 20.0);
                 logger.debug("Position {} using target from config: {}%", pos.symbol(), targetPercent);
                 double distancePercent = targetPercent - pnlPercent;
                 
-                String eta = distancePercent < 0.5 ? "Soon" : "-";
+                String eta = distancePercent < 0.3 ? "Soon" : "-";
                 
                 logger.debug("Adding target: {} P&L={}% Target={}%", 
                     pos.symbol(), String.format("%.2f", pnlPercent), String.format("%.2f", targetPercent));

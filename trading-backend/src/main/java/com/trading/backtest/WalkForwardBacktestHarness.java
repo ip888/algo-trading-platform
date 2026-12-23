@@ -265,10 +265,7 @@ public final class WalkForwardBacktestHarness {
 
         for (Instant t : steps) {
             var session = HistoricalSession.at(t);
-            if (config.isEodExitEnabled() && !openPositions.isEmpty() && prevStep != null
-                    && prevStep.isBefore(session.open())) {
-                throw new IllegalStateException("Missing replay EOD observation before session rollover");
-            }
+            if (prevStep != null && prevStep.isBefore(session.open())) finishPriorSession(prevStep);
             simNow = t;
             replayClient.advanceTo(t);
             // No explicit day-rollover handling needed: ORB's own date check
@@ -356,8 +353,23 @@ public final class WalkForwardBacktestHarness {
         return BacktestReportGenerator.generate(closedTrades, initialCapital, equity, equityCurve);
     }
 
+    void finishPriorSession(Instant lastStep) {
+        if (!config.isEodExitEnabled() || openPositions.isEmpty()) return;
+        // A sparse 15Min clock may end before the last 1Min risk and EOD observations.
+        // Resolve them before resetting the daily breaker or advancing to the next session.
+        var close = HistoricalSession.at(lastStep).close();
+        if (intrabarExits) {
+            for (String symbol : new ArrayList<>(openPositions.keySet())) {
+                scanIntrabarExit(symbol, lastStep, close);
+            }
+        }
+        if (!openPositions.isEmpty()) {
+            throw new IllegalStateException("Missing replay EOD observation before session rollover");
+        }
+    }
+
     void finishWindow(Instant lastStep, Instant end) {
-        // Observe the remaining completed bars before liquidating at the exclusive boundary.
+        // The exclusive end is never itself an observed price or an execution time.
         var session = HistoricalSession.at(lastStep);
         Instant finalObservation = end.minusNanos(1);
         if (config.isEodExitEnabled() && finalObservation.isAfter(session.close())) {
@@ -370,10 +382,14 @@ public final class WalkForwardBacktestHarness {
             if (config.isEodExitEnabled() && !end.isBefore(session.close())) {
                 throw new IllegalStateException("Missing pre-close replay EOD observation");
             }
-            double price = latestClose(symbol, finalObservation);
-            if (!Double.isNaN(price)) {
-                closePosition(symbol, price, "END_OF_REPLAY_WINDOW", end);
+            var exitTime = finalObservation.truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
+            var entryTime = openPositions.get(symbol).entryTime();
+            double price = executionPrice(symbol, session, exitTime);
+            if (!session.isOpen(exitTime) || exitTime.isBefore(lastStep)
+                    || (entryTime != null && !exitTime.isAfter(entryTime)) || !Double.isFinite(price)) {
+                throw new IllegalStateException("Incomplete replay: missing final regular-session price");
             }
+            closePosition(symbol, price, "END_OF_REPLAY_WINDOW", exitTime);
         }
         equityCurve.add(new double[]{end.getEpochSecond(), equity + openPositionsValue(finalObservation)});
     }

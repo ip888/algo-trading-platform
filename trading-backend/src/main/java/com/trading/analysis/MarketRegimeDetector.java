@@ -101,17 +101,19 @@ public class MarketRegimeDetector {
         }
 
         public boolean dataAvailable() {
-            return volatilitySource != VolatilitySource.UNAVAILABLE && hasDailyFactors();
+            return volatilitySource != null && volatilitySource != VolatilitySource.UNAVAILABLE
+                && hasDailyFactors();
         }
 
         private boolean hasDailyFactors() {
-            return trend.currentPrice > 0 && Double.isFinite(trend.currentPrice)
+            return trend != null && volume != null && breadth != null
+                && trend.currentPrice > 0 && Double.isFinite(trend.currentPrice)
                 && trend.ma50 > 0 && Double.isFinite(trend.ma50)
                 && trend.ma200 > 0 && Double.isFinite(trend.ma200)
                 && volume.avgVolume > 0 && Double.isFinite(volume.volumeRatio)
+                && Double.isFinite(breadth.strength)
                 && breadth.advancingStocks + breadth.decliningStocks > 0;
         }
-
 
         public String getSummary() {
             return String.format("%s (%.0f%% confidence) - Trend: %s, Volume: %s, Breadth: %.0f%%, Volatility: %s",

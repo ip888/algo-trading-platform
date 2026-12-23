@@ -1,7 +1,9 @@
 package com.trading.portfolio;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.trading.analysis.MarketRegimeDetector;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
+import static com.trading.portfolio.EntryRegimePolicyTest.reading;
 import com.trading.risk.AdvancedPositionSizer;
 import com.trading.risk.RiskManager;
 import com.trading.scoring.MLEntryScorer;
@@ -144,7 +146,7 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
             anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
     }
 
-    private void prepareBuyCandidate(ObjectNode funds) throws Exception {
+    private MarketRegimeDetector prepareBuyCandidate(ObjectNode funds) throws Exception {
         var sizer = sizer();
         setField("positionSizer", sizer);
         setField("sessionRiskAccountId", "fixture-account");
@@ -154,6 +156,37 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
         when(mockClient.getAccount()).thenReturn(funds);
         when(mockDatabase.claimBrokerEntryIntent(anyString(), anyString(), anyString(),
             anyDouble(), anyDouble(), anyDouble())).thenReturn(true);
+        var detector = mock(MarketRegimeDetector.class, withSettings().mockMaker(MockMakers.SUBCLASS));
+        setField("regimeDetector", detector);
+        setField("scanSource", MarketRegimeDetector.VolatilitySource.VIX);
+        when(mockConfig.isRegimeDetectionEnabled()).thenReturn(true);
+        when(mockConfig.getMinRegimeConfidence()).thenReturn(.6);
+        when(detector.getCurrentRegime()).thenReturn(reading(MarketRegime.WEAK_BULL, .8, 15));
+        return detector;
+    }
+
+    @Test void spikeBeforeClaimLeavesNoNewIntent() throws Exception {
+        var detector = prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        when(detector.getCurrentRegime()).thenReturn(reading(MarketRegime.HIGH_VOLATILITY, .1, 30));
+        invokeRealBuyCandidate();
+        verify(detector).getCurrentRegime();
+        verify(mockDatabase, never()).claimBrokerEntryIntent(anyString(), anyString(), anyString(),
+            anyDouble(), anyDouble(), anyDouble());
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    @Test void sameRegimeLowerIndexAfterClaimReleasesOnlyUnsubmittedIntent() throws Exception {
+        var detector = prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        when(detector.getCurrentRegime()).thenReturn(reading(MarketRegime.WEAK_BULL, .8, 15),
+            reading(MarketRegime.WEAK_BULL, .8, 9));
+        invokeRealBuyCandidate();
+        var id = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mockDatabase).claimBrokerEntryIntent(eq("alpaca"), eq("SPY"), id.capture(),
+            anyDouble(), anyDouble(), anyDouble());
+        verify(mockDatabase).releaseBrokerEntryIntent("alpaca", "SPY", id.getValue());
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
     }
 
     private void invokeRealBuyCandidate() throws Exception {

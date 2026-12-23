@@ -900,6 +900,27 @@ final class ExitEvaluator {
                 // time-decay state. Still do the ordinary pass for every untouched lot.
                 if (lossOnly && (trackedPos.isEmpty()
                         || !breached(trackedPos.get(), currentPrice, config.getMaxLossPercent()))) continue;
+                // A crossed, persisted floor is an exit threshold, not a request for a
+                // weaker replacement stop. Restore a single matching lot and let the
+                // ordinary loss path below verify the live book, size, deadline and fill.
+                if (durable && profile.isMainProfile() && trackedPos.isEmpty() && !lossOnly) {
+                    var saved = openDbRecordsBySymbol.get(symbol);
+                    if (saved != null && saved.stopLoss() >= entryPrice && currentPrice <= saved.stopLoss()) {
+                        if (!Double.isFinite(saved.stopLoss()) || !Double.isFinite(saved.takeProfit())
+                                || saved.stopLoss() >= saved.takeProfit() || saved.entryTime() == null
+                                || saved.quantity() != qty || saved.entryPrice() != entryPrice
+                                || openDbRecords.stream().filter(r -> symbol.equalsIgnoreCase(r.symbol())).count() != 1
+                                || database.wasRecentlyClosed(symbol, brokerName, 15 * 60 * 1000L)) {
+                            complete = false;
+                            continue;
+                        }
+                        trackedPos = Optional.of(new TradePosition(symbol, entryPrice, qty,
+                                saved.stopLoss(), saved.takeProfit(), saved.entryTime(), entryPrice,
+                                saved.partialExitsExecuted()));
+                        portfolio.setPosition(symbol, trackedPos);
+                    }
+                }
+
                 // Use enhanced exit strategy if position is tracked
                 if (trackedPos.isPresent()) {
                     TradePosition position = trackedPos.get();

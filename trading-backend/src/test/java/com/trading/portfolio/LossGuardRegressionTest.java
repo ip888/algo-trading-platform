@@ -168,6 +168,41 @@ class LossGuardRegressionTest extends ProfileManagerTestBase {
         assertEquals(101,portfolio.getPosition("SPY").orElseThrow().stopLoss());
     }
 
+    @Test void orphanAtRaisedFloorRetainsWorkingStopWithoutSecondSale() throws Exception {
+        when(mockDatabase.getOpenTradeRecords("alpaca")).thenReturn(List.of(
+                new TradeDatabase.OpenTradeRecord("SPY",100,2,101,110,Instant.now(),0)));
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,101)));
+        when(mockClient.getOpenOrders("SPY")).thenReturn(MAPPER.readTree(STOP.replace("99.00","101.00")));
+        var handled = new java.util.HashSet<String>();
+        exits.checkAllPositionsForRiskExits("[MAIN]",close,handled,false);
+        assertEquals(101,portfolio.getPosition("SPY").orElseThrow().stopLoss());
+        assertTrue(handled.contains("SPY"));
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+        verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
+    }
+
+    @Test void orphanBelowRaisedFloorUsesVerifiedExitInSamePass() throws Exception {
+        when(mockDatabase.getOpenTradeRecords("alpaca")).thenReturn(List.of(
+                new TradeDatabase.OpenTradeRecord("SPY",100,2,102,110,Instant.now(),0)));
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,101)));
+        when(mockClient.getConfirmedSellFillPrice("SPY")).thenReturn(100.75);
+        exits.checkAllPositionsForRiskExits("[MAIN]",close);
+        verify(mockClient).placeUrgentSellBefore("SPY",2,close);
+        verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
+        verify(mockDatabase).closeTrade(eq("SPY"),any(),eq(100.75),anyDouble(),eq("alpaca"),eq("strategy_exit"));
+        assertTrue(portfolio.getPosition("SPY").isEmpty());
+    }
+
+    @Test void ambiguousCrossedFloorCannotAuthorizeAnOrder() throws Exception {
+        var row = new TradeDatabase.OpenTradeRecord("SPY",100,2,102,110,Instant.now(),0);
+        when(mockDatabase.getOpenTradeRecords("alpaca")).thenReturn(List.of(row,row));
+        when(mockClient.getPositions()).thenReturn(List.of(brokerPos("SPY",2,100,101)));
+        assertFalse(exits.checkAllPositionsForRiskExits("[MAIN]",close));
+        verify(mockClient,never()).placeUrgentSellBefore(anyString(),anyDouble(),any());
+        verify(mockClient,never()).placeNativeStopOrder(anyString(),anyDouble(),anyDouble());
+        assertTrue(portfolio.getPosition("SPY").isEmpty());
+    }
+
     @Test void weakProtectionIsNotEnoughAndPriceUsesTheWirePrecision() throws Exception {
         var positions=List.of(brokerPos("SPY",2,100,102));
         track("SPY",99.004);

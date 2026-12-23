@@ -24,6 +24,7 @@ import com.trading.risk.RiskManager;
 import com.trading.risk.PortfolioRiskManager;
 import com.trading.risk.TradePosition;
 import com.trading.analysis.MarketRegimeDetector;
+import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.strategy.StrategyManager;
 import com.trading.strategy.SymbolSelector;
@@ -60,6 +61,7 @@ public class ProfileManager implements Runnable {
     private final PortfolioRiskManager portfolioRiskManager;
     private final SymbolSelector symbolSelector;
     private final MarketRegimeDetector regimeDetector;
+    private boolean entryRegimeUnknown;
     private final com.trading.autonomous.AdaptiveParameterManager adaptiveManager;
     private final com.trading.exits.ExitStrategyManager exitStrategyManager;
     private final com.trading.exits.Phase2ExitStrategies phase2ExitStrategies;
@@ -459,8 +461,10 @@ public class ProfileManager implements Runnable {
         );
         
         // Initialize with VIX-based symbol selection
-        var initialVix = volatilityFilter.getCurrentVIX();
-        var initialSymbols = symbolSelector.selectSymbols(initialVix);
+        var initialReading = volatilityFilter.currentObservation();
+        var initialSymbols = Double.isFinite(initialReading.vix())
+                ? symbolSelector.selectSymbols(initialReading.vix())
+                : symbolSelector.selectSymbols(MarketRegime.RANGE_BOUND);
         
         this.portfolio = new PortfolioManager(initialSymbols, capital);
         // Sync existing positions from Alpaca using profile-specific risk settings
@@ -847,27 +851,17 @@ public class ProfileManager implements Runnable {
         MarketRegime regime;
         List<String> targetSymbols;
         double currentVix;
+        boolean measuredVix;
         
         com.trading.analysis.MarketRegimeDetector.MarketRegimeAnalysis lastRegimeAnalysis = null;
         if (config.isRegimeDetectionEnabled()) {
             var regimeAnalysis = regimeDetector.getCurrentRegime();
             lastRegimeAnalysis = regimeAnalysis;
-            regime = regimeAnalysis.regime();
+            var decision = EntryRegimePolicy.resolve(regimeAnalysis, config.getMinRegimeConfidence());
+            entryRegimeUnknown = !decision.known();
+            regime = decision.regime();
             currentVix = regimeAnalysis.vix();
-
-            // ── Regime confidence gate ─────────────────────────────────────────
-            // If the detector isn't confident, fall back to the safer RANGE_BOUND.
-            // This protects against low-quality signals (stale overnight data, few
-            // bars, all indicators in conflict).
-            double minConfidence = config.getMinRegimeConfidence();
-            if (regimeAnalysis.confidence() < minConfidence && regime != MarketRegime.RANGE_BOUND) {
-                logger.info("{} Regime confidence {}% < minimum {}% — using RANGE_BOUND fallback (was {})",
-                    profilePrefix,
-                    String.format("%.0f", regimeAnalysis.confidence() * 100),
-                    String.format("%.0f", minConfidence * 100),
-                    regime);
-                regime = MarketRegime.RANGE_BOUND;
-            }
+            measuredVix = regimeAnalysis.volatilitySource() == MarketRegimeDetector.VolatilitySource.VIX;
 
             // ── Bearish regime persistence clock ──────────────────────────────
             // Track how long we've been in a bearish regime during market hours.
@@ -890,15 +884,6 @@ public class ProfileManager implements Runnable {
                 bearishRegimeMarketStart = null;
             }
 
-            // VIX spike override: bypass the cached regime when VIX > 25.
-            // The cache can be up to REGIME_UPDATE_INTERVAL minutes stale — a spike
-            // from 18 → 28 mid-session would be invisible until the next cache refresh.
-            if (currentVix > 25.0 && regime != MarketRegime.HIGH_VOLATILITY) {
-                logger.warn("{} ⚠️ VIX spike override: {} → HIGH_VOLATILITY (VIX={})",
-                    profilePrefix, regime, String.format("%.1f", currentVix));
-                regime = MarketRegime.HIGH_VOLATILITY;
-            }
-
             targetSymbols = symbolSelector.selectSymbols(regime);
             logger.debug("{} {}", profilePrefix, regimeAnalysis.getSummary());
 
@@ -909,11 +894,19 @@ public class ProfileManager implements Runnable {
             marketBreadthAnalyzer.updateBreadth(regimeAnalysis.breadth().strength());
         } else {
             // Fallback to simple VIX-based selection
-            currentVix = volatilityFilter.getCurrentVIX();
-            targetSymbols = symbolSelector.selectSymbols(currentVix);
-            regime = currentVix >= 20.0 ? MarketRegime.STRONG_BEAR : MarketRegime.STRONG_BULL;
+            var reading = volatilityFilter.currentObservation();
+            var decision = EntryRegimePolicy.simple(reading);
+            measuredVix = reading.hasIndex();
+            currentVix = measuredVix ? reading.vix() : 20.0;
+            entryRegimeUnknown = !decision.known();
+            regime = decision.regime();
+            targetSymbols = Double.isFinite(reading.vix()) ? symbolSelector.selectSymbols(currentVix)
+                    : symbolSelector.selectSymbols(regime);
         }
         
+        if (entryRegimeUnknown) observed("ENTRY_REGIME_UNKNOWN");
+        else if (regime == MarketRegime.HIGH_VOLATILITY) observed("ENTRY_REGIME_EXIT_ONLY");
+
         // Get account equity (cash + position values) for accurate P&L calculation
         var funds = readCycleFunds(client::getAccount, () -> {
             this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
@@ -949,7 +942,7 @@ public class ProfileManager implements Runnable {
 
         // Store latest market state for use in profit target checks
         this.latestVix = currentVix;
-        if (regime != this.latestRegime) {
+        if (!entryRegimeUnknown && regime != this.latestRegime) {
             logger.info("[REGIME_CHANGE] {} {}→{} vix={}", profile.name(),
                 this.latestRegime != null ? this.latestRegime.name() : "INIT", regime.name(),
                 String.format("%.1f", currentVix));
@@ -966,13 +959,13 @@ public class ProfileManager implements Runnable {
 
         // Persist regime streak — used by position sizing to reduce exposure after
         // 3+ consecutive bearish days (WEAK_BEAR or STRONG_BEAR).
-        if (regime != null) {
+        if (!entryRegimeUnknown && regime != null) {
             database.updateRegimePersistence(regime.name());
         }
 
         // Update static snapshots for dashboard visibility
-        riskGate.setLatestVixSnapshot(currentVix);
-        riskGate.setLatestRegimeSnapshot(regime != null ? regime.name() : "UNKNOWN");
+        riskGate.setLatestVixSnapshot(measuredVix ? currentVix : 0.0);
+        riskGate.setLatestRegimeSnapshot(!entryRegimeUnknown && regime != null ? regime.name() : "UNKNOWN");
         riskGate.setLatestTargetSymbolsSnapshot(String.join(",", targetSymbols));
         
         logger.debug("{} Account equity: ${}, Buying power: ${}, Using: ${}", 
@@ -1004,7 +997,8 @@ public class ProfileManager implements Runnable {
         }
         if (com.trading.bot.TradingBot.isTradingPaused()) {
             // Exercise the downstream gates under maintenance without permitting a BUY.
-            if (deployPaused() && config.isCircuitBreakerEnabled() && !targetSymbols.isEmpty()
+            if (deployPaused() && !entryRegimeUnknown && regime != MarketRegime.HIGH_VOLATILITY
+                    && config.isCircuitBreakerEnabled() && !targetSymbols.isEmpty()
                     && accountCanEnter(account) && !com.trading.bot.TradingBot.isHeartbeatPaused()
                     && riskGate.circuitBreakers().get(brokerName) != null && !isAnyCircuitBreakerTripped()
                     && !portfolioRiskManager.shouldHaltTrading(equity) && !riskManager.shouldHaltTrading(equity)
@@ -1225,7 +1219,7 @@ public class ProfileManager implements Runnable {
         // Broadcast account data (equity, buying power, profit targets from config)
         broadcastAccountData(equity);
         // Broadcast system status and market analysis for dashboard
-        broadcastSystemStatus(isMarketOpen, currentVix);
+        broadcastSystemStatus(isMarketOpen, measuredVix ? currentVix : 0.0);
         broadcastMarketAnalysis();  // Populate Asset Rankings widget
         
         // Broadcast Real-Time Focus Dashboard data
@@ -1586,7 +1580,7 @@ public class ProfileManager implements Runnable {
         try {
             var analysis = marketAnalyzer.analyze(portfolio.getSymbols());
             var stats = database.getTradeStatistics();
-            boolean volatilityOk = currentVix < 30.0;
+            boolean volatilityOk = !entryRegimeUnknown && latestRegime != MarketRegime.HIGH_VOLATILITY;
             
             // Fetch current buying power from Alpaca
             double buyingPower = 0.0;
@@ -1961,7 +1955,7 @@ public class ProfileManager implements Runnable {
                 double qty = portfolio.getPosition(symbol).map(com.trading.risk.TradePosition::quantity).orElse(0.0);
                 if (qty > 0) continue; // already have position in this symbol
 
-                var signal = strategyManager.evaluateScalpOnly(symbol, price, qty);
+                var signal = strategyManager.evaluateScalpOnly(symbol, price, qty, regime);
                 evaluatedSymbols++;
                 if (signal instanceof TradingSignal.Hold) holdDecisions++;
                 else if (signal instanceof TradingSignal.Sell) sells++;
@@ -2175,9 +2169,29 @@ public class ProfileManager implements Runnable {
         return false;
     }
 
+    // Re-evaluate after slow sizing and after SQLite admission. Never reuse a
+    // signal under a different regime, even if the new regime permits entries.
+    boolean entryRegimeStillValid(MarketRegime scanned) {
+        try {
+            var decision = config.isRegimeDetectionEnabled()
+                    ? EntryRegimePolicy.resolve(regimeDetector.getCurrentRegime(), config.getMinRegimeConfidence())
+                    : EntryRegimePolicy.simple(volatilityFilter.currentObservation());
+            if (!entryRegimeUnknown && decision.admits(scanned)) return true;
+            observed(!decision.known() || entryRegimeUnknown ? "ENTRY_REGIME_UNKNOWN" :
+                    decision.regime() == MarketRegime.HIGH_VOLATILITY ? "ENTRY_REGIME_EXIT_ONLY" : "ENTRY_REGIME_CHANGED");
+        } catch (RuntimeException unavailable) {
+            observed("ENTRY_REGIME_UNKNOWN");
+        }
+        return false;
+    }
+
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
+            observed(entryRegimeUnknown || regime == null ? "ENTRY_REGIME_UNKNOWN" : "ENTRY_REGIME_EXIT_ONLY");
+            return;
+        }
         if (riskScanIncomplete || unverifiedSubmission) {
             observed(unverifiedSubmission ? "ENTRY_INTENT_UNKNOWN" : "ENTRY_HELD_DATA");
             return;
@@ -2372,6 +2386,7 @@ public class ProfileManager implements Runnable {
                 observed("PAUSED");
                 return;
             }
+            if (!entryRegimeStillValid(regime)) return;
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
@@ -2379,6 +2394,10 @@ public class ProfileManager implements Runnable {
                 logger.warn("{} {}: final risk or durable intent gate refused BUY",
                     profilePrefix, symbol);
                 observed("FINAL_RISK");
+                return;
+            }
+            if (!entryRegimeStillValid(regime)) {
+                database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
                 return;
             }
             if (!validateUnsubmittedBuy(symbol, clientOrderId, referenceBar)) return;

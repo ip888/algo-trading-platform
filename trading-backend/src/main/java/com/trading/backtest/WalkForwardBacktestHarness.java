@@ -1,6 +1,7 @@
 package com.trading.backtest;
 
 import com.trading.backtest.BacktestReportGenerator.BacktestReport;
+import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MarketAnalyzer;
 import com.trading.analysis.MarketRegimeDetector;
 import com.trading.analysis.MultiTimeframeAnalyzer;
@@ -221,13 +222,12 @@ public final class WalkForwardBacktestHarness {
             replayClient.loadBars(symbol, "15Min", cache.getOrFetch(liveClient, symbol, "15Min", fifteenMinLimit));
             replayClient.loadBars(symbol, "1Hour", cache.getOrFetch(liveClient, symbol, "1Hour", oneHourLimit));
         }
-        // VIX often isn't fetchable directly via the equities bars endpoint; try VIXY as the
-        // detector's own fallback does live. Best-effort — regime detection falls back to a
-        // default VIX of 20.0 if neither is available, same as live.
+        // A daily close cannot establish a fresh intraday proxy. Completed 5Min bars
+        // are visible at the 300-second freshness boundary on the replay clock.
         try {
-            replayClient.loadBars("VIXY", "1Day", cache.getOrFetch(liveClient, "VIXY", "1Day", dailyLimit));
+            replayClient.loadBars("VIXY", "5Min", cache.getOrFetch(liveClient, "VIXY", "5Min", fiveMinLimit));
         } catch (Exception e) {
-            logger.debug("VIXY history unavailable for replay: {}", e.getMessage());
+            logger.warn("VIXY intraday history unavailable. Entries require valid regime inputs.");
         }
         logger.info("Loaded replay history for {} symbols ({} traded)", allSymbols.size(), tradedSymbols.size());
     }
@@ -257,10 +257,18 @@ public final class WalkForwardBacktestHarness {
         circuitBreaker.resetForNewSession(initialCapital);
         postLossCooldown.clear();
 
+        if (!HistoricalSession.covered(start) || !HistoricalSession.covered(end.minusNanos(1))) {
+            logger.warn("Outside the verified 2025–2027 replay calendar, only weekday hours are assumed");
+        }
         List<Instant> steps = stepTimestamps(tradedSymbols, start, end);
         logger.info("Replaying {} steps from {} to {}", steps.size(), start, end);
 
         for (Instant t : steps) {
+            var session = HistoricalSession.at(t);
+            if (config.isEodExitEnabled() && !openPositions.isEmpty() && prevStep != null
+                    && prevStep.isBefore(session.open())) {
+                throw new IllegalStateException("Missing replay EOD observation before session rollover");
+            }
             simNow = t;
             replayClient.advanceTo(t);
             // No explicit day-rollover handling needed: ORB's own date check
@@ -268,7 +276,11 @@ public final class WalkForwardBacktestHarness {
             // constructor) already recomputes its range automatically whenever the simulated
             // date changes — see OpeningRangeBreakoutStrategy.evaluate().
 
-            var regimeAnalysis = regimeDetector.getCurrentRegime();
+            var observed = regimeDetector.getCurrentRegime();
+            var policy = EntryRegimePolicy.resolve(observed, config.getMinRegimeConfidence());
+            var regimeAnalysis = new MarketRegimeDetector.MarketRegimeAnalysis(
+                policy.regime(), observed.confidence(), observed.trend(), observed.volume(),
+                observed.breadth(), observed.vix(), observed.timestamp(), observed.volatilitySource());
             lastRunRegimeCounts.merge(regimeAnalysis.regime(), 1, Integer::sum);
 
             // Day rollover: reset the daily P&L halt and the session circuit breaker, same as
@@ -284,33 +296,30 @@ public final class WalkForwardBacktestHarness {
             circuitBreaker.updateEquity(totalEquity);
             breadthAnalyzer.updateBreadth(regimeAnalysis.breadth().strength());
 
-            // Manage open positions first — exits before new entries, matching live priority.
+            // Only a completed, same-symbol regular bar can price an execution.
+            // A closing print can trigger the native stop, but cannot start a new EOD order.
+            boolean pastEod = config.isEodExitEnabled() && !t.isBefore(session.deadline(config.getEodExitTime()));
             for (String symbol : new ArrayList<>(openPositions.keySet())) {
-                // Native-stop/TP fidelity: did the 1-min bars since the last step touch either level?
                 if (intrabarExits && prevStep != null && scanIntrabarExit(symbol, prevStep, t)) continue;
-                double price = latestClose(symbol, t);
+                if (!session.isOpen(t)) {
+                    if (pastEod) throw new IllegalStateException("Missing pre-close replay EOD observation");
+                    continue;
+                }
+                double price = executionPrice(symbol, session, t);
                 if (Double.isNaN(price)) continue;
-                checkExit(symbol, price, t);
+                if (pastEod) closePosition(symbol, price, "EOD_EXIT", t);
+                else checkExit(symbol, price, t);
             }
             prevStep = t;
 
-            // Live flattens everything at EOD_EXIT_TIME and takes no new entries after it.
-            boolean pastEod = false;
-            if (config.isEodExitEnabled()) {
-                var et = ZonedDateTime.ofInstant(t, ET).toLocalTime();
-                pastEod = !et.isBefore(java.time.LocalTime.parse(config.getEodExitTime()));
-                if (pastEod) {
-                    for (String symbol : new ArrayList<>(openPositions.keySet())) {
-                        double price = latestClose(symbol, t);
-                        if (!Double.isNaN(price)) closePosition(symbol, price, "EOD_EXIT", t);
-                    }
-                }
-            }
-
             // Cycle-level halts (apply to every symbol, matching live's pre-loop circuit-breaker
             // and daily-loss/profit checks in ProfileManager.handleBuy/EntryEvaluator).
-            boolean haltAllEntries = false;
-            if (gatesEnabled) {
+            boolean haltAllEntries = !session.isOpen(t) || !policy.admits(regimeAnalysis.regime());
+            if (haltAllEntries) {
+                String reason = !session.isOpen(t) ? "market closed"
+                    : !policy.known() ? "regime inputs unavailable" : "high volatility";
+                gateBlockCounts.merge(reason, 1, Integer::sum);
+            } else if (gatesEnabled) {
                 if (circuitBreaker.shouldHaltEntries()) {
                     haltAllEntries = true;
                     gateBlockCounts.merge("circuit breaker " + circuitBreaker.tripReason(), 1, Integer::sum);
@@ -331,7 +340,7 @@ public final class WalkForwardBacktestHarness {
                 for (String symbol : tradedSymbols) {
                     if (openPositions.containsKey(symbol)) continue;
                     if (openPositions.size() >= effectiveMaxPositions) break;
-                    double price = latestClose(symbol, t);
+                    double price = executionPrice(symbol, session, t);
                     if (Double.isNaN(price)) continue;
                     tryEnter(symbol, price, regimeAnalysis, t);
                 }
@@ -349,11 +358,18 @@ public final class WalkForwardBacktestHarness {
 
     void finishWindow(Instant lastStep, Instant end) {
         // Observe the remaining completed bars before liquidating at the exclusive boundary.
+        var session = HistoricalSession.at(lastStep);
         Instant finalObservation = end.minusNanos(1);
+        if (config.isEodExitEnabled() && finalObservation.isAfter(session.close())) {
+            finalObservation = session.close();
+        }
         simNow = finalObservation;
         replayClient.advanceTo(finalObservation);
         for (String symbol : new ArrayList<>(openPositions.keySet())) {
             if (intrabarExits && scanIntrabarExit(symbol, lastStep, finalObservation)) continue;
+            if (config.isEodExitEnabled() && !end.isBefore(session.close())) {
+                throw new IllegalStateException("Missing pre-close replay EOD observation");
+            }
             double price = latestClose(symbol, finalObservation);
             if (!Double.isNaN(price)) {
                 closePosition(symbol, price, "END_OF_REPLAY_WINDOW", end);
@@ -485,17 +501,14 @@ public final class WalkForwardBacktestHarness {
             }
         }
 
-        // Time-of-day gates — scalp-exempt live (ScalpStrategy has its own window), so exempt here too.
+        // ProfileManager applies the calendar cutoff before strategy-specific checks, including scalp.
+        var session = HistoricalSession.at(t);
+        if (!session.isOpen(t)) return "market closed";
+        if (config.isEodExitEnabled() && session.entryCutoffReached(t,
+                config.getEodExitTime(), config.getMainEodEntryCutoffMinutes())) {
+            return "within " + config.getMainEodEntryCutoffMinutes() + "min of EOD";
+        }
         if (!isScalp) {
-            if (config.isEodExitEnabled()) {
-                try {
-                    var eodTime = java.time.LocalTime.parse(config.getEodExitTime());
-                    var mainCutoff = eodTime.minusMinutes(config.getMainEodEntryCutoffMinutes());
-                    if (!zdt.toLocalTime().isBefore(mainCutoff)) {
-                        return "within " + config.getMainEodEntryCutoffMinutes() + "min of EOD";
-                    }
-                } catch (Exception ignored) { /* malformed EOD_EXIT_TIME: fail open, matches live's catch */ }
-            }
             if (config.isLunchBlackoutEnabled()) {
                 try {
                     var lunchStart = java.time.LocalTime.parse(config.getLunchBlackoutStart());
@@ -559,31 +572,38 @@ public final class WalkForwardBacktestHarness {
         return null;
     }
 
-    private void checkExit(String symbol, double price, Instant t) {
+    void checkExit(String symbol, double price, Instant t) {
         var position = openPositions.get(symbol);
         if (position == null) return;
         boolean isScalp = "SCALP".equals(openPositionStrategy.get(symbol));
 
         // Live SCALP_MAX_HOLD_MINUTES timeout (ExitEvaluator) — scalp is exempt from time-decay there.
-        if (isScalp && position.entryTime() != null
+        if (isScalp && !position.isStopLossHit(price) && position.entryTime() != null
                 && java.time.Duration.between(position.entryTime(), simNow).toMinutes() >= config.getScalpMaxHoldMinutes()) {
             closePosition(symbol, price, "SCALP_TIMEOUT", t);
             return;
         }
 
-        if (timeDecayExitManager.shouldExit(position, price)) {
-            closePosition(symbol, price, "TIME_DECAY", t);
-            return;
+        // Every replay lot models a native broker stop. Historical bars cannot
+        // establish two empty order inventories (ExitEvaluator.prepareTimeDecayExit).
+        // Keep the lot and its capital committed, then evaluate protective exits.
+        if (!isScalp && !position.isStopLossHit(price) && timeDecayExitManager.shouldExit(position, price)) {
+            gateBlockCounts.merge("time decay deferred by broker protection", 1, Integer::sum);
         }
 
         var decision = exitStrategyManager.evaluateExit(position, price, 0.0, Map.of(), isScalp);
-        if (decision.type() == ExitStrategyManager.ExitType.NONE) return;
+        if (decision.type() == ExitStrategyManager.ExitType.NONE || deferredTimedExit(decision)) return;
         if (decision.isPartial()) {
             if (!intrabarExits) return; // legacy mode: whole-position round trips only
             applyPartial(symbol, position, decision, price);
         } else {
             closePosition(symbol, decision.expectedPrice(), decision.type().name(), t);
         }
+    }
+
+    private static boolean deferredTimedExit(ExitStrategyManager.ExitDecision decision) {
+        return decision.type() == ExitStrategyManager.ExitType.TIME_DECAY
+            || decision.type() == ExitStrategyManager.ExitType.TIME_STOP;
     }
 
     /**
@@ -615,6 +635,8 @@ public final class WalkForwardBacktestHarness {
                 var pos = openPositions.get(symbol);
                 if (pos == null) return true;
                 Instant barEnd = b.timestamp().plusSeconds(60);
+                var session = HistoricalSession.at(b.timestamp());
+                if (!session.containsBar(b.timestamp(), barEnd)) continue;
                 simNow = barEnd; // time-aware exit logic (hold-time rules) sees the bar's own time
                 boolean isScalp = "SCALP".equals(openPositionStrategy.get(symbol));
 
@@ -629,7 +651,13 @@ public final class WalkForwardBacktestHarness {
                 }
 
                 // --- bot-polled logic at the bar close ---
+                if (!session.isOpen(barEnd)) continue;
                 double c = b.close();
+                if (config.isEodExitEnabled() && !barEnd.isBefore(session.deadline(config.getEodExitTime()))) {
+                    if (!Double.isFinite(c) || c <= 0) continue;
+                    closePosition(symbol, c, "EOD_EXIT", barEnd);
+                    return true;
+                }
                 if (config.isBreakevenStopEnabled() && pos.stopLoss() < pos.entryPrice()
                         && (c - pos.entryPrice()) / pos.entryPrice() * 100.0 >= config.getBreakevenTriggerPercent()) {
                     pos = new TradePosition(symbol, pos.entryPrice(), pos.quantity(), pos.entryPrice(),
@@ -641,7 +669,7 @@ public final class WalkForwardBacktestHarness {
                     continue;
                 }
                 var decision = exitStrategyManager.evaluateExit(pos, c, 0.0, Map.of(), isScalp);
-                if (decision.type() == ExitStrategyManager.ExitType.NONE) continue;
+                if (decision.type() == ExitStrategyManager.ExitType.NONE || deferredTimedExit(decision)) continue;
                 if (decision.isPartial()) {
                     applyPartial(symbol, pos, decision, c);
                 } else {
@@ -753,14 +781,27 @@ public final class WalkForwardBacktestHarness {
         return bar.map(Bar::close).orElse(Double.NaN);
     }
 
-    private List<Instant> stepTimestamps(List<String> tradedSymbols, Instant start, Instant end) {
+    double executionPrice(String symbol, HistoricalSession session, Instant t) {
+        for (String timeframe : List.of("1Min", "5Min", "15Min")) {
+            var bars = replayClient.getBars(symbol, timeframe, 1);
+            if (bars.isEmpty()) continue;
+            var bar = bars.getFirst();
+            if (session.containsBar(bar.timestamp(), t)
+                    && HistoricalReplayBrokerClient.completionTime(bar.timestamp(), timeframe).equals(t)
+                    && Double.isFinite(bar.close()) && bar.close() > 0) return bar.close();
+        }
+        return Double.NaN;
+    }
+
+    List<Instant> stepTimestamps(List<String> tradedSymbols, Instant start, Instant end) {
         // Use the union of all traded symbols' 15-min bar completion times within [start, end) as the
         // step sequence, sorted — real data points only, no fabricated calendar.
         var steps = new TreeSet<Instant>();
         for (String symbol : tradedSymbols) {
             for (Bar b : replayClient.seriesFor(symbol, "15Min")) {
                 var completedAt = HistoricalReplayBrokerClient.completionTime(b.timestamp(), "15Min");
-                if (!completedAt.isBefore(start) && completedAt.isBefore(end)) {
+                if (!completedAt.isBefore(start) && completedAt.isBefore(end)
+                        && HistoricalSession.at(b.timestamp()).containsBar(b.timestamp(), completedAt)) {
                     steps.add(completedAt);
                 }
             }

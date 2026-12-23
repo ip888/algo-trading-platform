@@ -1,5 +1,6 @@
 package com.trading.analysis;
 
+import com.trading.api.model.Bar;
 import com.trading.api.model.LiveBarQuality;
 import com.trading.api.BrokerClient;
 import com.trading.config.Config;
@@ -30,6 +31,10 @@ public class MarketRegimeDetector {
     // Cache for regime detection (expensive operation)
     private MarketRegimeAnalysis cachedRegime;
     private Instant lastUpdate;
+    private Bar volatilityBar;
+    // Numeric fallback for existing sizing consumers. Never compare it to index thresholds.
+    private static final double FALLBACK_VIX = 20.0;
+    private static final Duration QUOTE_TTL = Duration.ofMinutes(1);
     private final Duration cacheExpiry;
 
     // Overridable clock — replaced by the backtest harness so cache staleness is judged
@@ -39,16 +44,24 @@ public class MarketRegimeDetector {
     private java.util.function.Supplier<Instant> nowSupplier = Instant::now;
 
     /** Visible for the backtest harness — injects a fixed/moving clock instead of the real one. */
-    public void setNowSupplier(java.util.function.Supplier<Instant> supplier) {
-        this.nowSupplier = supplier;
+    public synchronized void setNowSupplier(java.util.function.Supplier<Instant> supplier) {
+        this.nowSupplier = Objects.requireNonNull(supplier);
+        cachedRegime = null;
+        lastUpdate = null;
+        volatilityBar = null;
     }
 
     public MarketRegimeDetector(BrokerClient client, Config config, MarketAnalyzer marketAnalyzer) {
+        this(client, config, marketAnalyzer, new RegimeClassifierClient());
+    }
+
+    MarketRegimeDetector(BrokerClient client, Config config, MarketAnalyzer marketAnalyzer,
+                         RegimeClassifierClient sidecarClient) {
         this.client = client;
         this.config = config;
         this.marketAnalyzer = marketAnalyzer;
         this.cacheExpiry = Duration.ofMinutes(config.getRegimeUpdateIntervalMinutes());
-        this.sidecarClient = new RegimeClassifierClient();
+        this.sidecarClient = sidecarClient;
 
         logger.info("MarketRegimeDetector initialized with {}min cache",
             config.getRegimeUpdateIntervalMinutes());
@@ -66,6 +79,8 @@ public class MarketRegimeDetector {
         HIGH_VOLATILITY   // Choppy + high VIX
     }
     
+    public enum VolatilitySource { VIX, VIXY_PROXY, UNAVAILABLE }
+
     /**
      * Complete regime analysis with confidence
      */
@@ -76,11 +91,31 @@ public class MarketRegimeDetector {
         VolumeAnalysis volume,
         BreadthAnalysis breadth,
         double vix,
-        Instant timestamp
+        Instant timestamp,
+        VolatilitySource volatilitySource
     ) {
+        public MarketRegimeAnalysis(MarketRegime regime, double confidence, TrendAnalysis trend,
+                                    VolumeAnalysis volume, BreadthAnalysis breadth, double vix, Instant timestamp) {
+            this(regime, confidence, trend, volume, breadth, vix, timestamp,
+                 Double.isFinite(vix) && vix > 0 ? VolatilitySource.VIX : VolatilitySource.UNAVAILABLE);
+        }
+
+        public boolean dataAvailable() {
+            return volatilitySource != VolatilitySource.UNAVAILABLE && hasDailyFactors();
+        }
+
+        private boolean hasDailyFactors() {
+            return trend.currentPrice > 0 && Double.isFinite(trend.currentPrice)
+                && trend.ma50 > 0 && Double.isFinite(trend.ma50)
+                && trend.ma200 > 0 && Double.isFinite(trend.ma200)
+                && volume.avgVolume > 0 && Double.isFinite(volume.volumeRatio)
+                && breadth.advancingStocks + breadth.decliningStocks > 0;
+        }
+
+
         public String getSummary() {
-            return String.format("%s (%.0f%% confidence) - Trend: %s, Volume: %s, Breadth: %.0f%%",
-                regime, confidence * 100, trend.direction, volume.trend, breadth.strength * 100);
+            return String.format("%s (%.0f%% confidence) - Trend: %s, Volume: %s, Breadth: %.0f%%, Volatility: %s",
+                regime, confidence * 100, trend.direction, volume.trend, breadth.strength * 100, volatilitySource);
         }
     }
     
@@ -126,58 +161,52 @@ public class MarketRegimeDetector {
     ) {}
     
     /**
-     * Get current market regime (cached)
+     * Daily factors remain on the configured interval. Only the latest volatility
+     * quote is polled once a minute, on demand. Never reuse a quote past its own
+     * freshness limit or use a cached future observation after a replay rewind.
      */
-    public MarketRegimeAnalysis getCurrentRegime() {
-        if (cachedRegime != null && lastUpdate != null) {
-            Duration age = Duration.between(lastUpdate, nowSupplier.get());
-            if (age.compareTo(cacheExpiry) < 0) {
-                logger.debug("Using cached regime: {} (age: {}s)",
-                    cachedRegime.regime, age.getSeconds());
-                return cachedRegime;
-            }
+    public synchronized MarketRegimeAnalysis getCurrentRegime() {
+        Instant now = nowSupplier.get();
+        boolean cached = cachedRegime != null && !now.isBefore(cachedRegime.timestamp)
+            && lastUpdate != null && now.isBefore(lastUpdate.plus(cacheExpiry));
+        if (cached && now.isBefore(cachedRegime.timestamp.plus(QUOTE_TTL))
+                && (volatilityBar == null || LiveBarQuality.assess(volatilityBar, now) == LiveBarQuality.FRESH)) {
+            return cachedRegime;
         }
 
-        // Cache expired or not set, recalculate
-        cachedRegime = detectRegime();
-        lastUpdate = nowSupplier.get();
-        
-        logger.info("🎯 Market Regime: {}", cachedRegime.getSummary());
+        boolean refreshDaily = !cached || !cachedRegime.hasDailyFactors();
+        cachedRegime = detectRegime(now, refreshDaily);
+        if (refreshDaily) {
+            lastUpdate = now;
+            logger.info("🎯 Market Regime: {}", cachedRegime.getSummary());
+        }
         return cachedRegime;
     }
-    
-    /**
-     * Detect market regime using all factors
-     */
-    private MarketRegimeAnalysis detectRegime() {
+
+    private MarketRegimeAnalysis detectRegime(Instant now, boolean refreshDaily) {
         try {
-            // Use SPY as market proxy
-            String marketProxy = "SPY";
-            
-            // Get trend analysis
-            TrendAnalysis trend = analyzeTrend(marketProxy);
-            
-            // Get volume analysis
-            VolumeAnalysis volume = analyzeVolume(marketProxy);
-            
-            // Get breadth analysis (using market momentum as proxy)
-            BreadthAnalysis breadth = analyzeBreadth();
-            
-            // Get current VIX
-            double vix = getCurrentVIX();
-            
-            // Determine regime based on all factors
+            TrendAnalysis trend = refreshDaily ? analyzeTrend("SPY") : cachedRegime.trend;
+            VolumeAnalysis volume = refreshDaily ? analyzeVolume("SPY") : cachedRegime.volume;
+            BreadthAnalysis breadth = refreshDaily ? analyzeBreadth() : cachedRegime.breadth;
+
+            VolatilitySource source = refreshVolatility(now);
+            // Only the index can satisfy absolute VIX thresholds. The ETF price
+            // depends on futures rolls and splits and cannot stand in for it.
+            double vix = source == VolatilitySource.VIX ? volatilityBar.close() : Double.NaN;
             MarketRegime regime = classifyRegime(trend, volume, breadth, vix);
-
-            // Calculate confidence based on factor agreement
             double confidence = calculateConfidence(trend, volume, breadth, vix, regime);
-
             // ── ML sidecar overlay ────────────────────────────────────────────
             // Consult the Python RandomForest sidecar trained on trade history.
             // Agreement boosts confidence; disagreement is logged but rule-based wins.
             try {
                 double breadthFraction = breadth.strength();
-                var sidecar = sidecarClient.classify(vix, breadthFraction);
+                var sidecar = source == VolatilitySource.VIX && refreshDaily
+                    ? sidecarClient.classify(vix, breadthFraction) : null;
+                if (!refreshDaily && source == VolatilitySource.VIX
+                        && cachedRegime.volatilitySource == source && cachedRegime.regime == regime
+                        && cachedRegime.vix == vix) {
+                    confidence = cachedRegime.confidence;
+                }
                 if (sidecar != null) {
                     if (sidecar.modelTrades() < 30) {
                         // Fallback mode: model has not seen enough data to be informative.
@@ -203,18 +232,18 @@ public class MarketRegimeDetector {
             }
 
             return new MarketRegimeAnalysis(
-                regime, confidence, trend, volume, breadth, vix, Instant.now()
+                regime, confidence, trend, volume, breadth, Double.isFinite(vix) ? vix : FALLBACK_VIX, now, source
             );
             
         } catch (Exception e) {
             logger.error("Failed to detect market regime", e);
-            // Return safe default
+            volatilityBar = null;
             return new MarketRegimeAnalysis(
                 MarketRegime.RANGE_BOUND, 0.5,
                 new TrendAnalysis(TrendDirection.NEUTRAL, 0.5, 0, 0, 0, false, false),
                 new VolumeAnalysis(VolumeTrend.STABLE, 0, 0, 1.0),
                 new BreadthAnalysis(0.5, 0, 0, 1.0),
-                20.0, Instant.now()
+                FALLBACK_VIX, now, VolatilitySource.UNAVAILABLE
             );
         }
     }
@@ -345,6 +374,7 @@ public class MarketRegimeDetector {
                 if (bars.size() < 2) continue;
                 double recent = bars.get(bars.size() - 1).close();
                 double older  = bars.get(0).close();
+                if (!Double.isFinite(recent) || !Double.isFinite(older) || recent <= 0 || older <= 0) continue;
                 if (recent > older) advancing++;
                 else declining++;
             } catch (Exception e) {
@@ -360,47 +390,24 @@ public class MarketRegimeDetector {
         return new BreadthAnalysis(strength, advancing, declining, adRatio);
     }
     
-    /**
-     * Get current VIX (or proxy)
-     */
-    private double getCurrentVIX() {
-        try {
-            // Try to get VIX
-            var bar = client.getLatestBar("VIX").filter(LiveBarQuality::usable);
-            if (bar.isPresent()) {
-                return bar.get().close();
-            }
-        } catch (Exception e) {
-            logger.debug("VIX not available, using proxy");
-        }
-        
-        // Use VIXY as proxy
-        try {
-            var bar = client.getLatestBar("VIXY").filter(LiveBarQuality::usable);
-            if (bar.isPresent()) {
-                double vixyPrice = bar.get().close();
-                // CRITICAL FIX (2026-08-31): this was the one VIXY→VIX conversion in the
-                // codebase that never received the "VIXY price is NOT the same as VIX level"
-                // correction already applied in VolatilityFilter.getCurrentVIX() and
-                // MarketAnalyzer.getVIX() (both use the formula below). The old vixyPrice/1.8
-                // formula ran ~1 point (~10%) LOW versus the other two at typical levels
-                // (e.g. VIXY=$17.51 → 9.73 here vs. 10.76 there) — and this is the value that
-                // actually feeds regimeAnalysis.vix() → currentVix → the VIX_ENTRY_MINIMUM entry
-                // gate, so the gate was blocking swing entries longer than it should have
-                // whenever VIX was hovering near that threshold (observed live 2026-08-31).
-                // Approximate conversion: VIX ≈ (VIXY_price / 2) + 2
-                double estimatedVIX = (vixyPrice / 2.0) + 2.0;
-                logger.info("Using VIXY ETF as volatility proxy: VIXY={} -> estimated VIX={}",
-                    String.format("%.2f", vixyPrice), String.format("%.2f", estimatedVIX));
-                return estimatedVIX;
-            }
-        } catch (Exception e) {
-            logger.warn("Failed to get VIX proxy: {}", e.getMessage());
-        }
-        
-        return 20.0; // Default moderate volatility
+    private VolatilitySource refreshVolatility(Instant now) {
+        volatilityBar = latestFreshBar("VIX", now);
+        if (volatilityBar != null) return VolatilitySource.VIX;
+        volatilityBar = latestFreshBar("VIXY", now);
+        return volatilityBar != null ? VolatilitySource.VIXY_PROXY : VolatilitySource.UNAVAILABLE;
     }
-    
+
+    private Bar latestFreshBar(String symbol, Instant now) {
+        try {
+            return client.getLatestBar(symbol)
+                .filter(bar -> LiveBarQuality.assess(bar, now) == LiveBarQuality.FRESH)
+                .orElse(null);
+        } catch (Exception e) {
+            logger.debug("Volatility bar unavailable for {}", symbol);
+            return null;
+        }
+    }
+
     /**
      * Classify regime based on all factors
      */

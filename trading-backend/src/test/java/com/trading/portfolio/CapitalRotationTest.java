@@ -1,0 +1,128 @@
+package com.trading.portfolio;
+
+import com.trading.portfolio.CapitalRotation.*;
+import org.junit.jupiter.api.Test;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import static com.trading.portfolio.CapitalRotation.*;
+import static com.trading.portfolio.CapitalRotation.Action.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class CapitalRotationTest {
+    private static final Instant T = Instant.parse("2026-12-24T16:00:00Z");
+    private static final Duration STEP = Duration.ofMinutes(5);
+    private static final Safety OK = new Safety(true,true,true,true,true,true,true,true,true);
+    private static final Funds FULL = new Funds(2000,0,5000,0,.10,0);
+    private static final Funds CASH = new Funds(2000,600,5000,500,.10,1);
+    private static final Candidate NEXT = candidate("NEXT",60);
+
+    private static Candidate candidate(String s, double bps) {
+        return new Candidate(s,100,15,1,new Forecast(bps,5,5),5,5,true);
+    }
+    private static Frame frame(int minute, Funds funds, Safety safety) {
+        Instant now = T.plusSeconds(minute*60L);
+        return new Frame("test",now,now,T.plusSeconds(3600),T.plusSeconds(6300),
+                Duration.ofMinutes(30),safety,funds);
+    }
+    private static Pair pair(String held, double bps, boolean canExit, Funds funds, Candidate... alternatives) {
+        Holding lot = new Holding(held,"lot-"+held,T.minusSeconds(5400),10,100,
+                new Forecast(bps,5,5),canExit);
+        return new Pair(new Snapshot(frame(-5,funds,OK),lot,List.of(alternatives)),
+                        new Snapshot(frame(0,funds,OK),lot,List.of(alternatives)));
+    }
+    private static Pending pendingSwitch() {
+        return pending(List.of(pair("OLD",10,true,FULL,NEXT)),STEP).orElseThrow();
+    }
+    private static Sale sale(Pending p, Phase phase, int filled, int left) {
+        return new Sale("test",p.exit().decisionId(),"lot-OLD","OLD",phase,filled,left,T.plusSeconds(60),true);
+    }
+    private static Snapshot after(Funds funds, Candidate... names) {
+        return new Snapshot(frame(5,funds,OK),null,List.of(names));
+    }
+
+    @Test void usesFreeCashFirstAndRespectsReservePowerCostsAndWholeShares() {
+        var pair = pair("OLD",-20,true,CASH,NEXT);
+        var p = select(List.of(pair),STEP);
+        assertEquals(ADD_FROM_CASH,p.action());
+        assertEquals(2,p.shares());
+        assertEquals("NEXT",p.symbol());
+        assertTrue(pending(List.of(pair),STEP).isEmpty());
+    }
+    @Test void accountsForUncertaintyFrictionAndHoldingAtCurrentMark() {
+        assertEquals(HOLD,select(List.of(pair("OLD",35,true,FULL,NEXT)),STEP).action());
+        assertEquals(HOLD,select(List.of(pair("OLD",0,true,CASH,candidate("X",19))),STEP).action());
+        assertEquals(EXIT_ONLY,select(List.of(pair("OLD",-25,true,FULL)),STEP).action());
+        assertEquals(HOLD,select(List.of(pair("OLD",-25,false,FULL,NEXT)),STEP).action());
+    }
+    @Test void singleWinnerForCompetingLotsIsStableAcrossOrderAndRetries() {
+        var a = pair("A",10,true,CASH,NEXT);
+        var b = pair("B",-10,true,CASH,NEXT);
+        var winner = select(List.of(a,b),STEP);
+        assertEquals(ADD_FROM_CASH,winner.action());
+        assertEquals(winner,select(List.of(b,a),STEP));
+        assertEquals(HOLD,select(List.of(a,a),STEP).action());
+        assertEquals(HOLD,select(List.of(a,pair("NEXT",10,true,CASH,NEXT)),STEP).action());
+    }
+    @Test void requireTwoCompletedIntervalsAndSameWinner() {
+        var a=pair("OLD",0,true,CASH,NEXT);
+        var b=pair("OLD",0,true,CASH,candidate("OTHER",60));
+        assertEquals(HOLD,select(List.of(new Pair(a.previous(),b.current())),STEP).action());
+        assertEquals(HOLD,select(List.of(new Pair(a.current(),a.current())),STEP).action());
+        assertEquals(HOLD,select(List.of(a),Duration.ofMinutes(1)).action());
+    }
+    @Test void everySafetyVetoWinsEvenOverHighScore() {
+        var a=pair("OLD",0,true,CASH,NEXT);
+        for (int i=0;i<9;i++) {
+            var safety=new Safety(i!=0,i!=1,i!=2,i!=3,i!=4,i!=5,i!=6,i!=7,i!=8);
+            var bad=new Snapshot(frame(0,CASH,safety),a.current().holding(),List.of(NEXT));
+            assertEquals(HOLD,select(List.of(new Pair(a.previous(),bad)),STEP).action());
+        }
+    }
+    @Test void badDataOrMixedAccountsNeverCreateAProposal() {
+        assertEquals(HOLD,select(List.of(pair("OLD",0,true,CASH,candidate("X",Double.NaN))),STEP).action());
+        var a=pair("OLD",0,true,CASH,NEXT);
+        for (var f : List.of(
+                new Frame("other",T,T,T.plusSeconds(3600),T.plusSeconds(6300),Duration.ofMinutes(30),OK,CASH),
+                new Frame("test",T,T.minusSeconds(61),T.plusSeconds(3600),T.plusSeconds(6300),Duration.ofMinutes(30),OK,CASH),
+                new Frame("test",T,T.plusSeconds(1),T.plusSeconds(3600),T.plusSeconds(6300),Duration.ofMinutes(30),OK,CASH),
+                new Frame("test",T,T,T,T.plusSeconds(6300),Duration.ofMinutes(30),OK,CASH),
+                new Frame("test",T,T,T.plusSeconds(60),T.plusSeconds(1800),Duration.ofMinutes(30),OK,CASH))) {
+            var b = new Snapshot(f,a.current().holding(),List.of(NEXT));
+            assertEquals(HOLD,select(List.of(new Pair(a.previous(),b)),STEP).action());
+        }
+    }
+    @Test void noSyntheticProceedsOrFollowupOnUnknownPartialOrCrossedIdentity() {
+        var p=pendingSwitch();
+        assertEquals(EXIT_FOR_SWITCH,p.exit().action());
+        assertEquals("OLD",p.exit().symbol());
+        for (var phase: Phase.values()) {
+            if (phase == Phase.FILLED) continue;
+            assertEquals(WAIT_FOR_RECONCILIATION,p.afterSale(sale(p,phase,10,0),after(CASH,NEXT)).action());
+        }
+        for (var invalid: List.of(sale(p,Phase.FILLED,9,0),sale(p,Phase.FILLED,10,1),
+                new Sale("test","wrong","lot-OLD","OLD",Phase.FILLED,10,0,T,true),
+                new Sale("test",p.exit().decisionId(),"lot-OLD","OLD",Phase.FILLED,10,0,T,false))) {
+            assertEquals(WAIT_FOR_RECONCILIATION,p.afterSale(invalid,after(CASH,NEXT)).action());
+        }
+    }
+    @Test void expiredChangedOrUnfundedReplacementStaysInCash() {
+        var p=pendingSwitch();
+        var sold=sale(p,Phase.FILLED,10,0);
+        for (var s: List.of(after(FULL,NEXT),after(CASH,candidate("OTHER",90)),
+                after(CASH,candidate("NEXT",15)),new Snapshot(frame(10,CASH,OK),null,List.of(NEXT)),
+                new Snapshot(frame(0,CASH,OK),null,List.of(NEXT)))) {
+            assertEquals(STAY_IN_CASH,p.afterSale(sold,s).action());
+        }
+    }
+    @Test void onlyFreshFundsAndFrozenTargetAfterMatchedFill() {
+        var p=pendingSwitch();
+        var sold=sale(p,Phase.FILLED,10,0);
+        var buy=p.afterSale(sold,after(CASH,NEXT));
+        assertEquals(REPLACEMENT_FROM_REFRESHED_CASH,buy.action());
+        assertEquals(2,buy.shares());
+        assertEquals(buy,p.afterSale(sold,after(CASH,NEXT)));
+        var wealthy = new Funds(2000,2000,2000,2000,0,1);
+        assertEquals(9,p.afterSale(sold,after(wealthy,NEXT)).shares());
+    }
+}

@@ -152,4 +152,64 @@ class CapitalRotationTest {
         var prior=pair("OLD",10,true,CASH,NEXT).current();
         assertEquals(HOLD,select(List.of(new Pair(prior,new Snapshot(off,prior.holding(),List.of(NEXT)))),STEP).action());
     }
+
+    @Test void ownedLeaderCannotHideTheEligibleRunnerUpOrSetItsSwitchLimit() {
+        var owned = candidate("HELD",120);
+        var target = new Candidate("NEXT",100,2,1,NEXT.outlook(),5,5,true);
+        var a = pair("OLD",0,true,CASH,owned,target);
+        var b = pair("HELD",0,true,CASH);
+        var add = select(List.of(a,b),STEP);
+        assertEquals(ADD_FROM_CASH,add.action());
+        assertEquals("NEXT",add.symbol());
+        assertEquals(add,select(List.of(b,a),STEP));
+
+        var x = pair("OLD",0,true,FULL,owned,target);
+        var y = pair("HELD",0,true,FULL);
+        var p = pending(List.of(x,y),STEP).orElseThrow();
+        var replay = pending(List.of(y,x),STEP).orElseThrow();
+        assertEquals("NEXT",p.exit().alternative());
+        assertEquals(p.exit(),replay.exit());
+        var funds = new Funds(2000,2000,2000,2000,0,1);
+        var result = replay.afterSale(sale(p,Phase.FILLED,10,0),after(funds,owned,NEXT));
+        assertEquals(REPLACEMENT_FROM_REFRESHED_CASH,result.action());
+        assertEquals("NEXT",result.symbol());
+        assertEquals(2,result.shares());
+    }
+
+    @Test void contradictoryCandidateCannotBypassAnotherLotVeto() {
+        for (Funds f : List.of(CASH,FULL)) {
+            var allow = pair("OLD",0,true,f,NEXT);
+            var deny = pair("HELD",0,true,f,new Candidate("NEXT",100,15,1,NEXT.outlook(),5,5,false));
+            var equal = pair("HELD",0,true,f,NEXT);
+            for (var other : List.of(deny,new Pair(deny.previous(),equal.current()),
+                    new Pair(equal.previous(),deny.current()))) {
+                assertEquals(HOLD,select(List.of(allow,other),STEP).action());
+                assertEquals(HOLD,select(List.of(other,allow),STEP).action());
+                assertTrue(pending(List.of(allow,other),STEP).isEmpty());
+            }
+        }
+    }
+
+    @Test void changedSizingApprovalCannotReuseEarlierSaleConfirmation() {
+        var capped = new Candidate("NEXT",100,2,1,NEXT.outlook(),5,5,true);
+        var p = pending(List.of(pair("OLD",0,true,FULL,capped)),STEP).orElseThrow();
+        var sold = sale(p,Phase.FILLED,10,0);
+        for (var revised : List.of(NEXT,new Candidate("NEXT",101,2,1,NEXT.outlook(),5,5,true),
+                new Candidate("NEXT",100,2,1,NEXT.outlook(),6,5,true))) {
+            var replay = pending(List.of(pair("OLD",0,true,FULL,revised)),STEP).orElseThrow();
+            assertNotEquals(p.exit().decisionId(),replay.exit().decisionId());
+            assertEquals(WAIT_FOR_RECONCILIATION,replay.afterSale(sold,after(CASH,NEXT)).action());
+        }
+    }
+
+    @Test void frozenQuantityAppliesBeforeComparingTheRefreshedWinner() {
+        var capped = new Candidate("NEXT",100,2,1,NEXT.outlook(),5,5,true);
+        var p = pending(List.of(pair("OLD",0,true,FULL,capped)),STEP).orElseThrow();
+        var sold = sale(p,Phase.FILLED,10,0);
+        var funds = new Funds(2000,2000,2000,2000,0,1);
+        var other = new Candidate("OTHER",100,8,1,new Forecast(50,5,5),5,5,true);
+        assertEquals(STAY_IN_CASH,p.afterSale(sold,after(funds,NEXT,other)).action());
+        assertEquals(STAY_IN_CASH,p.afterSale(sold,after(funds,other,NEXT)).action());
+        assertEquals(2,p.afterSale(sold,after(funds,NEXT)).shares());
+    }
 }

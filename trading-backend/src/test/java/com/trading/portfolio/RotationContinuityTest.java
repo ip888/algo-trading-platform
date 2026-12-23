@@ -82,4 +82,36 @@ class RotationContinuityTest {
         var pair=new Pair(view(fit,-1,Feed.IEX,CASH),latest);
         assertEquals(ADD_FROM_CASH,select(List.of(pair),STEP).action());
     }
+
+    @Test void mixedPortfolioFeedsVetoEvenWhenEachPairIsIndividuallyConsistent() {
+        var fit=fit(10,120);
+        var first=pair(fit,CASH).get(0);
+        for (var feed : List.of(Feed.IEX,Feed.SIP)) {
+            var other=new ArrayList<Snapshot>();
+            for (var step : List.of(-1,0)) {
+                var frame=view(fit,step,feed,CASH).frame();
+                var x=signal(feed,frame.observedAt(),false);
+                var y=new Signal(feed,"HELD",x.at(),x.close(),x.momentum(),x.excess(),x.efficiency());
+                other.add(fit.snapshot(frame,new Lot(y,"sibling",T.minusSeconds(5400),5,100,5,true),
+                        List.of()).orElseThrow());
+            }
+            var second=new Pair(other.get(0),other.get(1));
+            var expected=feed==Feed.IEX ? ADD_FROM_CASH : HOLD;
+            assertEquals(expected,select(List.of(first,second),STEP).action());
+            assertEquals(expected,select(List.of(second,first),STEP).action());
+        }
+    }
+
+    @Test void repeatedPollOfSameCompletedBarKeepsTheDecisionIdentity() {
+        var fit=fit(10,120);
+        var old=pair(fit,FULL).get(0);
+        var f=old.current().frame();
+        var later=new Frame(f.account(),T.plusSeconds(10),T,f.entryCutoff(),f.exitDeadline(),f.horizon(),OK,FULL);
+        var update=new Snapshot(later,old.current().holding(),old.current().alternatives());
+        var first=pending(List.of(old),STEP).orElseThrow();
+        var second=pending(List.of(new Pair(old.previous(),update)),STEP).orElseThrow();
+        assertEquals(first.exit(),second.exit());
+        var sip=pending(List.of(new Pair(view(fit,-1,Feed.SIP,FULL),view(fit,0,Feed.SIP,FULL))),STEP).orElseThrow();
+        assertNotEquals(first.exit().decisionId(),sip.exit().decisionId());
+    }
 }

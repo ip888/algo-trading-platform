@@ -6,6 +6,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Map;
+import java.util.Set;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 /**
  * One account, one completed decision interval, at most one proposal.
@@ -132,13 +140,32 @@ public final class CapitalRotation {
 
     private record Pick(Candidate candidate, int shares, double advantage) {}
 
+    private record SwitchLimit(String symbol, int shares, double notional) {
+        static SwitchLimit from(Pick pick) {
+            return new SwitchLimit(pick.candidate.symbol, pick.shares, pick.shares * pick.candidate.unitCost());
+        }
+
+        int constrain(Candidate c, int quantity) {
+            // A competing name can veto the frozen target but can never replace it.
+            if (!symbol.equals(c.symbol)) return quantity;
+            int n = Math.min(shares, quantity);
+            if (n * c.unitCost() > notional) n = (int) Math.floor(notional / c.unitCost());
+            return n * c.unitCost() <= notional ? n : 0;
+        }
+    }
+
     private static Pick best(Snapshot s, boolean cash) {
+        return best(s, cash, null);
+    }
+
+    private static Pick best(Snapshot s, boolean cash, SwitchLimit limit) {
         Pick best = null;
         for (var c : s.alternatives) {
             if (!c.entryAndRiskApproved || c.symbol.equals(s.holding.symbol) || c.netBps() <= 0) continue;
             // Never label expected sale proceeds spendable. Compare at most one marked sleeve.
             int quantity = cash ? c.affordable(s.frame.funds) :
                     Math.min(c.approvedShares, (int) Math.floor(s.holding.mark * s.holding.shares / c.unitCost()));
+            if (limit != null) quantity = limit.constrain(c, quantity);
             if (quantity < c.minimumShares) continue;
             double gain = quantity * c.limit * (c.netBps() / 10_000);
             if (!positive(gain)) continue;
@@ -160,10 +187,26 @@ public final class CapitalRotation {
         return new Proposal(action, "", 0, "", reason, "");
     }
 
-    private static Proposal propose(Snapshot s, Action action, String symbol, int shares, String alternative) {
-        return new Proposal(action, symbol, shares, alternative, "net_advantage",
-                s.frame.account + "/" + s.holding.lot + "/" + s.frame.asOf + "/" + action + "/" + symbol
-                        + (alternative.isEmpty() ? "" : "/" + alternative));
+    /** Bind a replay to the observed interval and its exact authorization, independent of poll time. */
+    private static Proposal propose(Snapshot s, Duration cadence, Action action, String symbol, int shares, Pick pick) {
+        String alternative = action == Action.EXIT_FOR_SWITCH ? pick.candidate.symbol : "";
+        var origin = s.holding.outlook.origin;
+        String scope = String.join("/", "rotation-v2", s.frame.account, s.holding.lot, s.holding.symbol,
+                s.holding.opened.toString(), s.frame.observedAt.toString(), cadence.toString(),
+                s.frame.horizon.toString(), s.frame.entryCutoff.toString(), s.frame.exitDeadline.toString(),
+                origin == null ? "synthetic" : origin.signal.feed().name() + "/" + origin.signal.close(),
+                action.name(), symbol, Integer.toString(shares), alternative);
+        if (pick != null) {
+            var c = pick.candidate;
+            scope += "/" + pick.shares + "/" + c.minimumShares + "/" + c.approvedShares
+                    + "/" + Double.toHexString(c.limit) + "/" + Double.toHexString(c.entryCostBps);
+        }
+        try {
+            var digest = MessageDigest.getInstance("SHA-256").digest(scope.getBytes(StandardCharsets.UTF_8));
+            return new Proposal(action, symbol, shares, alternative, "net_advantage", HexFormat.of().formatHex(digest));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** Compare two consecutive completed windows. Identical polls never establish persistence. */
@@ -183,7 +226,7 @@ public final class CapitalRotation {
         if (add != null) {
             var before = best(previous, true);
             if (before != null && before.candidate.symbol.equals(add.candidate.symbol))
-                return propose(current, Action.ADD_FROM_CASH, add.candidate.symbol, add.shares, "");
+                return propose(current, cadence, Action.ADD_FROM_CASH, add.candidate.symbol, add.shares, add);
             return idle(Action.HOLD, "cash_signal_not_persistent");
         }
         if (!h.discretionaryExitPermitted || !previous.holding.discretionaryExitPermitted
@@ -194,10 +237,10 @@ public final class CapitalRotation {
         if (replacement != null && prior != null && best(previous, true) == null
                 && replacement.candidate.symbol.equals(prior.candidate.symbol)
                 && beatsHolding(current, replacement) && beatsHolding(previous, prior)) {
-            return propose(current, Action.EXIT_FOR_SWITCH, h.symbol, h.shares, replacement.candidate.symbol);
+            return propose(current, cadence, Action.EXIT_FOR_SWITCH, h.symbol, h.shares, replacement);
         }
         if (beatsHolding(current, null) && beatsHolding(previous, null))
-            return propose(current, Action.EXIT_ONLY, h.symbol, h.shares, "");
+            return propose(current, cadence, Action.EXIT_ONLY, h.symbol, h.shares, null);
         return idle(Action.HOLD, "no_persistent_advantage");
     }
 
@@ -208,9 +251,34 @@ public final class CapitalRotation {
     public record Pair(Snapshot previous, Snapshot current) {}
 
     public static Proposal select(List<Pair> portfolio, Duration cadence) {
-        if (portfolio == null || portfolio.isEmpty()) return idle(Action.HOLD, "no_inventory");
-        var lots = new java.util.HashSet<String>();
-        var held = new java.util.HashSet<String>();
+        return resolve(portfolio, cadence).proposal;
+    }
+
+    private record Resolution(Proposal proposal, Snapshot snapshot, Set<String> held) {}
+
+    private static Resolution hold(String reason) {
+        return new Resolution(idle(Action.HOLD, reason), null, Set.of());
+    }
+
+    private static boolean consistent(Snapshot snapshot, Map<String,Candidate> known) {
+        for (var candidate : snapshot.alternatives) {
+            var other = known.putIfAbsent(candidate.symbol, candidate);
+            if (other != null && !other.equals(candidate)) return false;
+        }
+        return true;
+    }
+
+    private static Snapshot eligible(Snapshot snapshot, Set<String> held) {
+        return new Snapshot(snapshot.frame, snapshot.holding,
+                snapshot.alternatives.stream().filter(c -> !held.contains(c.symbol)).toList());
+    }
+
+    private static Resolution resolve(List<Pair> portfolio, Duration cadence) {
+        if (portfolio == null || portfolio.isEmpty()) return hold("no_inventory");
+        var lots = new HashSet<String>();
+        var held = new HashSet<String>();
+        var previousCandidates = new HashMap<String,Candidate>();
+        var currentCandidates = new HashMap<String,Candidate>();
         for (var pair : portfolio) {
             if (pair == null || !ready(pair.previous) || !ready(pair.current)
                     || !pair.current.holding.outlook.aligned(pair.current.frame,pair.current.holding.symbol,
@@ -219,29 +287,33 @@ public final class CapitalRotation {
                             pair.current.holding.outlook)
                     || !pair.current.frame.equals(portfolio.get(0).current.frame)
                     || !pair.previous.frame.equals(portfolio.get(0).previous.frame)
+                    || !consistent(pair.previous, previousCandidates) || !consistent(pair.current, currentCandidates)
                     || !lots.add(pair.current.holding.lot) || !held.add(pair.current.holding.symbol))
-                return idle(Action.HOLD, "ambiguous_inventory");
+                return hold("ambiguous_inventory");
         }
         Proposal winner = idle(Action.HOLD, "no_portfolio_advantage");
+        Snapshot selected = null;
         double advantage = 0;
         for (var pair : portfolio) {
-            var p = evaluate(pair.previous, pair.current, cadence);
-            if ("not_consecutive".equals(p.reason)) return idle(Action.HOLD, "not_consecutive");
+            var current = eligible(pair.current, held);
+            var p = evaluate(eligible(pair.previous, held), current, cadence);
+            if ("not_consecutive".equals(p.reason)) return hold("not_consecutive");
             boolean add = p.action == Action.ADD_FROM_CASH;
-            if (p.action == Action.HOLD || held.contains(add ? p.symbol : p.alternative)) continue;
+            if (p.action == Action.HOLD) continue;
             var h = pair.current.holding;
-            double delta = add ? best(pair.current, true).advantage
+            double delta = add ? best(current, true).advantage
                     : -h.mark * h.shares * ((h.outlook.forwardBps + h.outlook.uncertaintyBps) / 10_000);
-            if (p.action == Action.EXIT_FOR_SWITCH) delta += best(pair.current, false).advantage;
+            if (p.action == Action.EXIT_FOR_SWITCH) delta += best(current, false).advantage;
             // A funded addition takes precedence over any discretionary liquidation.
             boolean sameTier = add == (winner.action == Action.ADD_FROM_CASH);
             if (positive(delta) && ((add && !sameTier) || (sameTier && (delta > advantage
                     || (delta == advantage && p.decisionId.compareTo(winner.decisionId) < 0))))) {
                 winner = p;
+                selected = current;
                 advantage = delta;
             }
         }
-        return winner;
+        return new Resolution(winner, selected, Set.copyOf(held));
     }
 
     private static boolean beatsHolding(Snapshot s, Pick pick) {
@@ -262,15 +334,14 @@ public final class CapitalRotation {
         private final Snapshot original;
         private final Proposal exit;
         private final Duration cadence;
-        private final int maxReplacementShares;
-        private final double maxNotional;
-        private Pending(Snapshot original, Proposal exit, Duration cadence) {
-            this.original = original;
-            this.exit = exit;
+        private final SwitchLimit limit;
+        private final Set<String> held;
+        private Pending(Resolution resolution, Duration cadence) {
+            this.original = resolution.snapshot;
+            this.exit = resolution.proposal;
             this.cadence = cadence;
-            var selected = best(original, false);
-            this.maxReplacementShares = selected.shares;
-            this.maxNotional = selected.shares * selected.candidate.unitCost();
+            this.held = resolution.held;
+            this.limit = SwitchLimit.from(best(original, false));
         }
         public Proposal exit() { return exit; }
 
@@ -293,25 +364,19 @@ public final class CapitalRotation {
                     || updated.alternatives.stream().anyMatch(c -> !c.valid() || c.symbol.equals(exit.symbol))
                     || updated.alternatives.stream().map(Candidate::symbol).distinct().count() != updated.alternatives.size())
                 return idle(Action.STAY_IN_CASH, "stale_or_unsafe_after_exit");
-            var candidate = best(new Snapshot(updated.frame, original.holding, updated.alternatives), true);
+            var refreshed = eligible(new Snapshot(updated.frame, original.holding, updated.alternatives), held);
+            var candidate = best(refreshed, true, limit);
             if (candidate == null || !candidate.candidate.symbol.equals(exit.alternative))
                 return idle(Action.STAY_IN_CASH, "candidate_or_funding_changed");
-            int quantity = Math.min(maxReplacementShares, candidate.shares);
-            // A gap up must not enlarge the approved notional even with ample free cash.
-            if (quantity * candidate.candidate.unitCost() > maxNotional)
-                quantity = (int) Math.floor(maxNotional / candidate.candidate.unitCost());
-            if (quantity < candidate.candidate.minimumShares)
-                return idle(Action.STAY_IN_CASH, "minimum_changed");
             return new Proposal(Action.REPLACEMENT_FROM_REFRESHED_CASH, exit.alternative,
-                    quantity, "", "confirmed_and_revalidated", exit.decisionId + "/replacement");
+                    candidate.shares, "", "confirmed_and_revalidated", exit.decisionId + "/replacement");
         }
     }
 
     public static Optional<Pending> pending(List<Pair> portfolio, Duration cadence) {
-        var exit = select(portfolio, cadence);
-        if (exit.action != Action.EXIT_FOR_SWITCH) return Optional.empty();
-        return portfolio.stream().map(Pair::current).filter(s -> s.holding.symbol.equals(exit.symbol))
-                .findFirst().map(s -> new Pending(s, exit, cadence));
+        var resolution = resolve(portfolio, cadence);
+        if (resolution.proposal.action != Action.EXIT_FOR_SWITCH) return Optional.empty();
+        return Optional.of(new Pending(resolution, cadence));
     }
 
     private static boolean positive(double x) { return Double.isFinite(x) && x > 0; }

@@ -125,4 +125,17 @@ class CapitalRotationTest {
         var wealthy = new Funds(2000,2000,2000,2000,0,1);
         assertEquals(9,p.afterSale(sold,after(wealthy,NEXT)).shares());
     }
+
+    @Test void priceGapCannotEnlargeReplacementNotional() {
+        var p=pendingSwitch();
+        var sold=sale(p,Phase.FILLED,10,0);
+        var wealthy=new Funds(4000,4000,4000,4000,0,1);
+        var gap=new Candidate("NEXT",200,15,1,NEXT.outlook(),5,5,true);
+        assertEquals(4,p.afterSale(sold,after(wealthy,gap)).shares());
+    }
+    @Test void noncanonicalSymbolOrSubsecondRepeatCannotCreateExposure() {
+        var pair=pair("OLD",0,true,CASH,candidate("old",60));
+        assertEquals(HOLD,select(List.of(pair),STEP).action());
+        assertEquals(HOLD,select(List.of(pair("OLD",0,true,CASH,NEXT)),Duration.ofMillis(1)).action());
+    }
 }

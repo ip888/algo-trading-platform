@@ -75,16 +75,34 @@ def example_rows():
         idx = len(rows) % 2
         r = dict(day=day.isoformat(),minute=75,deadline=195,horizon=30,held=('A','C')[idx],
                  target=('B','D')[idx],forward=True,complete=True,
-                 risk_within_limits=True,execution_verified=True)
+                 risk_within_limits=True,execution_verified=True,calendar_verified=True,
+                 held_out=True,policy_version='test')
         for k in c.SCENARIOS:
             r[k] = dict(hold=0, cash_add=1, switch=2, exit_only=-2)
         rows.append(r)
     return rows
 
 
+def screen(rows,hypothesis,horizon):
+    return c.screen(rows,hypothesis,horizon,before=c.date(2027,12,31))
+
+
 class ScreenTest(unittest.TestCase):
+    def test_forward_clock_and_study_provenance(self):
+        doc=dict(schema="rotation_forward_v1",policy_version="test",complete_export=True,
+                 rows=example_rows(),hypothesis="switch",horizon=30)
+        report=c.review_document(doc,c.date(2026,12,24))
+        self.assertEqual(0,report['decisions'])
+        self.assertFalse(report['eligible_for_review'])
+        doc['rows'][0]['policy_version']="mixed"
+        with self.assertRaises(ValueError):
+            c.review_document(doc,c.date(2027,12,31))
+        with self.assertRaises(ValueError):
+            c.unique_keys([('day','d1'),('day','d2')])
+
+
     def test_sufficient_clean_fixture_only_qualifies_for_review(self):
-        report=c.screen(example_rows(),'switch',30)
+        report=screen(example_rows(),'switch',30)
         self.assertTrue(report['eligible_for_review'])
         self.assertFalse(report['activation'])
 
@@ -92,7 +110,7 @@ class ScreenTest(unittest.TestCase):
         rows=example_rows()
         for r in rows:
             r['double_cost_delayed']['switch'] = -2
-        result=c.screen(rows,'switch',30)
+        result=screen(rows,'switch',30)
         self.assertIn('double_cost_delayed_insufficient_edge',result['blockers'])
         self.assertIn('double_cost_delayed_tail_risk',result['blockers'])
 
@@ -100,12 +118,12 @@ class ScreenTest(unittest.TestCase):
         rows=example_rows()
         for key,value in [('forward',False),('complete',None),('day','2026-12-22'),
                           ('execution_verified',1),('risk_within_limits',False),('minute',170)]:
-            result=c.screen([dict(rows[0],**{key:value})]+rows[1:],'cash_add',30)
+            result=screen([dict(rows[0],**{key:value})]+rows[1:],'cash_add',30)
             self.assertIn('unverified_input',result['blockers'])
             self.assertEqual(99,result['decisions'])
         rows[0]['normal']['hold']=float('inf')
-        self.assertIn('incomplete_pair', c.screen(rows,'switch',30)['blockers'])
-        repeated=c.screen([rows[1]]*100,'cash_add',30)
+        self.assertIn('incomplete_pair', screen(rows,'switch',30)['blockers'])
+        repeated=screen([rows[1]]*100,'cash_add',30)
         self.assertEqual(1,repeated['decisions'])
         self.assertIn('under_60_sessions',repeated['blockers'])
 
@@ -113,4 +131,4 @@ class ScreenTest(unittest.TestCase):
         rows=example_rows()
         for r in rows:
             r['target']='ONLY'
-        self.assertIn('normal_insufficient_edge', c.screen(rows,'switch',30)['blockers'])
+        self.assertIn('normal_insufficient_edge', screen(rows,'switch',30)['blockers'])

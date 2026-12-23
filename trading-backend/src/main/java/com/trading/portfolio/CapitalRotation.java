@@ -66,7 +66,7 @@ public final class CapitalRotation {
     public record Holding(String symbol, String lot, Instant opened, int shares, double mark,
                           Forecast outlook, boolean discretionaryExitPermitted) {
         boolean valid(Frame frame) {
-            return name(symbol) && name(lot) && opened != null && opened.isBefore(frame.asOf)
+            return ticker(symbol) && name(lot) && opened != null && opened.isBefore(frame.asOf)
                     && shares > 0 && positive(mark) && positive(shares * mark)
                     && shares * mark <= frame.funds.equity && outlook != null && outlook.valid();
         }
@@ -80,7 +80,7 @@ public final class CapitalRotation {
                             Forecast outlook, double entryCostBps, double correlationPenaltyBps,
                             boolean entryAndRiskApproved) {
         boolean valid() {
-            return name(symbol) && positive(limit) && approvedShares > 0 && minimumShares > 0
+            return ticker(symbol) && positive(limit) && approvedShares > 0 && minimumShares > 0
                     && minimumShares <= approvedShares && outlook != null && outlook.valid()
                     && positive(entryCostBps) && entryCostBps < 10_000 && nonnegative(correlationPenaltyBps)
                     && correlationPenaltyBps < 10_000 && positive(unitCost() * approvedShares);
@@ -148,7 +148,7 @@ public final class CapitalRotation {
         if (!ready(previous) || !ready(current)) return idle(Action.HOLD, "unsafe_or_incomplete");
         var f = current.frame;
         var h = current.holding;
-        if (cadence == null || cadence.isNegative() || cadence.isZero() || cadence.compareTo(Duration.ofMinutes(5)) > 0
+        if (!(Duration.ofMinutes(1).equals(cadence) || Duration.ofMinutes(5).equals(cadence))
                 || !Duration.between(previous.frame.asOf, f.asOf).equals(cadence)
                 || !f.observedAt.isAfter(previous.frame.observedAt)
                 || !f.account.equals(previous.frame.account) || !f.horizon.equals(previous.frame.horizon)
@@ -236,11 +236,14 @@ public final class CapitalRotation {
         private final Proposal exit;
         private final Duration cadence;
         private final int maxReplacementShares;
+        private final double maxNotional;
         private Pending(Snapshot original, Proposal exit, Duration cadence) {
             this.original = original;
             this.exit = exit;
             this.cadence = cadence;
-            this.maxReplacementShares = best(original, false).shares;
+            var selected = best(original, false);
+            this.maxReplacementShares = selected.shares;
+            this.maxNotional = selected.shares * selected.candidate.unitCost();
         }
         public Proposal exit() { return exit; }
 
@@ -265,6 +268,9 @@ public final class CapitalRotation {
             if (candidate == null || !candidate.candidate.symbol.equals(exit.alternative))
                 return idle(Action.STAY_IN_CASH, "candidate_or_funding_changed");
             int quantity = Math.min(maxReplacementShares, candidate.shares);
+            // A gap up must not enlarge the approved notional even with ample free cash.
+            if (quantity * candidate.candidate.unitCost() > maxNotional)
+                quantity = (int) Math.floor(maxNotional / candidate.candidate.unitCost());
             if (quantity < candidate.candidate.minimumShares)
                 return idle(Action.STAY_IN_CASH, "minimum_changed");
             return new Proposal(Action.REPLACEMENT_FROM_REFRESHED_CASH, exit.alternative,
@@ -281,5 +287,8 @@ public final class CapitalRotation {
 
     private static boolean positive(double x) { return Double.isFinite(x) && x > 0; }
     private static boolean nonnegative(double x) { return Double.isFinite(x) && x >= 0; }
+    private static boolean ticker(String s) {
+        return s != null && s.matches("[A-Z]{1,8}");
+    }
     private static boolean name(String s) { return s != null && !s.isBlank() && !s.contains("/"); }
 }

@@ -3,7 +3,8 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from itertools import groupby
 import json
 import math
@@ -176,7 +177,7 @@ def lower_bound(daily):
     return sorted(means)[int(len(means)*.05/(len(HYPOTHESES)*len(b.HORIZONS)))]
 
 
-def screen(rows, hypothesis, horizon):
+def screen(rows, hypothesis, horizon, *, before):
     """Screen one preregistered forward study. No connection to live authorization.
 
     Each row is one non-overlapping, fully observed opportunity with all arms
@@ -192,13 +193,14 @@ def screen(rows, hypothesis, horizon):
     for r in sorted(rows, key=lambda x: (x['day'],x['minute'])):
         day = date.fromisoformat(r["day"])
         t, target, held = r["minute"], r["target"], r["held"]
-        if (day <= FROZEN_THROUGH or day.weekday() >= 5 or type(t) is not int
+        if (day <= FROZEN_THROUGH or day >= before or day.weekday() >= 5 or type(t) is not int
                 or type(r['deadline']) is not int or not 0 < r['deadline'] <= 390
                 or t < 0 or t + horizon > r['deadline']
                 or any(type(s) is not str or not s.isascii() or not s.isalpha() or not s.isupper()
                        for s in (held,target)) or held == target
                 or r.get('forward') is not True or r.get('complete') is not True
                 or r.get('horizon') != horizon or r.get('risk_within_limits') is not True
+                or r.get('held_out') is not True or r.get('calendar_verified') is not True
                 or r.get('execution_verified') is not True):
             vetoes.add("unverified_input")
             continue
@@ -252,10 +254,35 @@ def screen(rows, hypothesis, horizon):
     return report
 
 
+def review_document(document, before):
+    # This is an offline trust boundary. A user-supplied flag cannot authorize production.
+    if (document.get("schema") != "rotation_forward_v1" or document.get("complete_export") is not True
+            or not isinstance(document.get("rows"),list) or not document.get("policy_version")
+            or any(row.get("policy_version") != document["policy_version"] for row in document["rows"])):
+        raise ValueError("invalid study provenance")
+    return screen(document["rows"], document["hypothesis"], document["horizon"], before=before)
+
+
+def unique_keys(items):
+    if len(dict(items)) != len(items):
+        raise ValueError("duplicate evidence key")
+    return dict(items)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("folder", type=Path, nargs="?")
+    source.add_argument("--forward", type=Path)
     parser.add_argument("--step", type=int, choices=(1,5), default=5)
     parser.add_argument("--bps", type=int, default=10)
     args = parser.parse_args()
-    print(json.dumps(study(args.folder,args.step,args.bps), sort_keys=True, allow_nan=False))
+    try:
+        if args.forward:
+            doc = json.loads(args.forward.read_text(), object_pairs_hook=unique_keys)
+            result = review_document(doc,datetime.now(ZoneInfo("America/New_York")).date())
+        else:
+            result = study(args.folder,args.step,args.bps)
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, IndexError):
+        parser.exit(2, "Incomplete or invalid evidence. No decision.\n")

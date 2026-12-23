@@ -78,3 +78,20 @@ class PrivateOpportunitiesTest(unittest.TestCase):
         self.first['shadow_universe']['targets'] = ['CCC']
         self.first['opportunities'] = private_opportunities(self.first)
         self.assertEqual('abstained',compare_horizons(self.first,self.later)['horizons']['15']['status'])
+
+    def test_contradictory_or_truncated_later_observation_is_incomplete(self):
+        for field, value in [('as_of',self.t(55)), ('as_of',self.t(116)), ('as_of',self.t(114)),
+                             ('status','unknown_or_truncated'), ('capture_finished_at',self.t(50)),
+                             ('capture_finished_at',self.t(120))]:
+            with self.subTest(field=field,value=value):
+                changed = copy.deepcopy(self.later)
+                target = changed if field == 'capture_finished_at' else changed['shadow_universe']
+                target[field] = value
+                self.assertEqual('incomplete',compare_horizons(self.first,changed)['status'])
+
+    def test_after_close_capture_cannot_extend_session(self):
+        later = self.snapshot(210)
+        later.update(observed_at=self.t(220),capture_finished_at=self.t(221))
+        self.assertEqual('complete',compare_horizons(self.first,later)['horizons']['60']['status'])
+        later['shadow_universe']['as_of'] = self.t(220)
+        self.assertEqual('incomplete',compare_horizons(self.first,later)['status'])

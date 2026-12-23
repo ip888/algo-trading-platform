@@ -207,14 +207,24 @@ def compare_horizons(first, later):
     unknown = dict(status='incomplete', shadow_only=True, linked_to_order=False)
     try:
         frozen = first['opportunities']['frozen']
-        if (private_opportunities(first).get('frozen') != frozen or later['completed'] is not True
+        b = later['shadow_universe']
+        observed = instant(later['observed_at'])
+        finished = instant(later['capture_finished_at'])
+        opened = instant(first['session']['open'])
+        close = instant(first['session']['close'])
+        as_of = instant(b['as_of'])
+        if (not frozen or private_opportunities(first).get('frozen') != frozen
+                or later['completed'] is not True or b['status'] != 'observed'
+                or (as_of - opened) % STEP or not opened <= as_of <= close
+                or not as_of <= observed <= finished or finished - observed >= STEP
+                or not as_of <= min(observed, close) < as_of + STEP
+                or (as_of < close and finished >= as_of + STEP)
                 or first['shadow_universe']['feed'] != later['shadow_universe']['feed']
                 or later['shadow_universe']['shadow_only'] is not True
                 or any(first['session'][k] != later['session'][k] for k in ('open','close'))
                 or instant(first['capture_finished_at']) >= instant(later['observed_at'])):
             return unknown
-        labels = _labels(frozen, later['shadow_universe']['bars'], instant(later['observed_at']),
-                         instant(first['session']['close']))
+        labels = _labels(frozen, b['bars'], as_of, close)
         return dict(unknown, status='observed', choice=frozen, horizons=labels)
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return unknown

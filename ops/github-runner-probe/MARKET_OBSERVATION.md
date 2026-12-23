@@ -113,3 +113,50 @@ The observer looks up up to 20 retained entry and exit intents by their exact
 Alpaca client order IDs. Identity mismatches, lookup failures and truncated
 coverage are explicit. It reports order status and the observed filled quantity
 privately and leaves intent resolution to the trading reconciliation logic.
+
+## Automatic post-close reconciliation
+
+The existing Production market observation job evaluates the current private
+snapshot after the regular close, before encryption. It uses the existing reads
+and the same read-only SQLite transaction. No decryption key or new access is
+required. Scheduled skips keep their original meaning. For a later observation
+the existing manual workflow on a trusted ref uses the same checks.
+
+The Actions summary and two allowlisted boolean fields describe only the
+snapshot. Read them on a successful observe job for the intended commit and
+check the timestamp. Never reuse a previous verdict for a skipped or stale run.
+
+| Summary | post_close_check_complete | post_close_check_passed |
+| --- | --- | --- |
+| PASS | true | true |
+| BLOCKED | true | false |
+| INCOMPLETE | false | absent |
+| SKIPPED or NOT EVALUATED | absent | absent |
+
+Detailed findings stay in the encrypted artifact. The check covers the closed
+session and clock, health and pause state, account, order and activity coverage,
+positions, open orders, local inventory, entry and exit journals, urgent exit
+incidents and unresolved protected amendments. The diagnostic checks for empty journals across all rows, including records
+outside the bounded samples. Historical amendments linked to closed lots are
+allowed. Broker and SQLite reads are not atomic together.
+
+## Releasing a fix or a regular version
+
+Merge the tested change to main with an ordinary title. For application and
+release changes covered by ci.yml, push CI stages the tested image and runs
+release.py on the exact main commit. No manual observer run, artifact download,
+owner key or special commit prefix is needed. A skipped observer conveys no
+information about production readiness.
+
+The production job reads current broker and SQLite state before maintenance,
+after draining entries and immediately before changing the Machine. It requires
+a flat account with no open orders, no unresolved exits or amendments, and
+either empty journals or verified terminal links. Only isolated retired rows
+can be excluded from open inventory. An open session also requires a verified
+risk baseline. The release does not erase history or reset risk.
+
+The job backs up SQLite before rollout. After rollout it checks the image,
+persistent volume, health, entry readiness and three distinct completed cycles
+before releasing its maintenance pause. During an open session it also checks
+for resumed evaluation. Use the production job's release_verified result to
+confirm deployment. A successful PR build or observation alone is insufficient.

@@ -620,6 +620,26 @@ def sqlite_observation(path,session_info,now):
         output['integrity_ok']=connection.execute('PRAGMA quick_check').fetchone()[0]=='ok'
         tables={r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         output['cycle'] = cycle_observation(connection, now) if 'evaluation_buckets' in tables else {'status': 'unavailable'}
+        if session_info.get('status') == 'after_close':
+            # Same read transaction as quick_check and the inventory. Avoid inferring
+            # emptiness from the broker-filtered, bounded diagnostic samples below.
+            try:
+                flags=connection.execute("""
+                    SELECT NOT EXISTS (SELECT 1 FROM trades
+                              WHERE status IS NULL OR status NOT IN ('CLOSED','CANCELLED')),
+                           NOT EXISTS (SELECT 1 FROM broker_entry_intents),
+                           NOT EXISTS (SELECT 1 FROM broker_exit_intents),
+                           NOT EXISTS (SELECT 1 FROM urgent_exit_incidents),
+                           NOT EXISTS (SELECT 1 FROM protected_exit_amendments a
+                              LEFT JOIN trades t ON t.id=a.lot_id
+                              WHERE t.id IS NULL OR t.status IS NULL OR t.status<>'CLOSED')
+                """).fetchone()
+                output['post_close']=dict(zip(
+                    ('trades_clear','entries_clear','exits_clear','urgent_clear','amendments_clear'),
+                    (v == 1 for v in flags)))
+            except sqlite3.Error:
+                # Keep the rest of the private observation when a table is unavailable.
+                output['post_close']={}
         if 'trades' in tables:
             output['open_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' AND status='OPEN' LIMIT 101")]
             output['recent_trades']=[dict(r) for r in connection.execute("SELECT * FROM trades WHERE broker='alpaca' ORDER BY id DESC LIMIT 100")]
@@ -734,4 +754,3 @@ def main():
 
 
 if __name__=='__main__':main()
-

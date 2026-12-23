@@ -81,6 +81,29 @@ public class OpeningRangeBreakoutStrategy {
         // Exit signal is valid all day (not just morning) — if structure fails, sell
         var level = levels.get(symbol);
 
+        // A restart must not disable a structural exit for the rest of the day.
+        // Recover only for existing longs after the entry window has closed.
+        if (currentTime.isBefore(orbEnd) || !currentTime.isBefore(LocalTime.of(16, 0))
+                || (!currentTime.isBefore(activeEnd) && !(positionQty > 0))) {
+            return new TradingSignal.Hold("outside ORB active window");
+        }
+
+        // Compute ORB if not yet done for today
+        if (level == null || !level.date().equals(today)) {
+            int depth = Math.max(ORB_FETCH_BARS, 2 + (int) java.time.Duration.between(
+                    LocalTime.of(9, 30), currentTime).toMinutes());
+            level = computeOrb(symbol, today, client, depth);
+            if (level == null) {
+                return new TradingSignal.Hold("ORB not yet computed for " + symbol);
+            }
+            levels.put(symbol, level);
+            logger.info("ORB {} range: low=${} high=${} width={}%",
+                symbol,
+                String.format("%.2f", level.low()),
+                String.format("%.2f", level.high()),
+                String.format("%.2f", level.rangeWidth()));
+        }
+
         // SELL: holding position and ORB structure fails (price breaks range low)
         if (positionQty > 0 && level != null && level.date().equals(today)) {
             if (currentPrice < level.breakdownBelow()) {
@@ -92,25 +115,6 @@ public class OpeningRangeBreakoutStrategy {
                 return new TradingSignal.Sell(
                     String.format("ORB structure failed — below range low $%.2f", level.low()));
             }
-        }
-
-        // Outside active BUY window → HOLD (defer to MACD/MTF)
-        if (currentTime.isBefore(orbEnd) || !currentTime.isBefore(activeEnd)) {
-            return new TradingSignal.Hold("outside ORB active window");
-        }
-
-        // Compute ORB if not yet done for today
-        if (level == null || !level.date().equals(today)) {
-            level = computeOrb(symbol, today, client);
-            if (level == null) {
-                return new TradingSignal.Hold("ORB not yet computed for " + symbol);
-            }
-            levels.put(symbol, level);
-            logger.info("ORB {} range: low=${} high=${} width={}%",
-                symbol,
-                String.format("%.2f", level.low()),
-                String.format("%.2f", level.high()),
-                String.format("%.2f", level.rangeWidth()));
         }
 
         // BUY: price clears ORB high (with buffer), no existing position
@@ -146,9 +150,9 @@ public class OpeningRangeBreakoutStrategy {
         levels.clear();
     }
 
-    private OrbLevel computeOrb(String symbol, LocalDate date, BrokerClient client) {
+    private OrbLevel computeOrb(String symbol, LocalDate date, BrokerClient client, int depth) {
         try {
-            List<Bar> bars = client.getBars(symbol, "1Min", ORB_FETCH_BARS);
+            List<Bar> bars = client.getBars(symbol, "1Min", depth);
             if (bars == null || bars.isEmpty()) return null;
 
             Instant openInstant = date.atTime(9, 30).atZone(ET).toInstant();

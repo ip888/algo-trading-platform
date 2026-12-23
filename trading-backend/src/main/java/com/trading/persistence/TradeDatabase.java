@@ -793,6 +793,39 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /** Raise the floor on exactly one unchanged live lot. Never transfer a
+     * trailing level to a reopened symbol or lower a stronger persisted stop. */
+    public boolean raiseOpenLotStop(String symbol, String broker, Instant entryTime, double quantity,
+                                    double expectedStop, double raisedStop) {
+        if (entryTime == null || !Double.isFinite(quantity) || quantity <= 0
+                || !Double.isFinite(expectedStop) || !Double.isFinite(raisedStop)
+                || expectedStop <= 0 || raisedStop <= expectedStop) return false;
+        long stamp = lock.writeLock();
+        try (var stmt = connection.prepareStatement("""
+                UPDATE trades SET stop_loss = ?
+                WHERE symbol = ? AND broker = ? AND status = 'OPEN' AND entry_time = ?
+                  AND quantity = ? AND stop_loss = ? AND take_profit > ?
+                  AND (SELECT COUNT(*) FROM trades WHERE symbol = ? COLLATE NOCASE
+                       AND broker = ? COLLATE NOCASE AND status='OPEN') = 1
+                """)) {
+            stmt.setDouble(1, raisedStop);
+            stmt.setString(2, symbol);
+            stmt.setString(3, broker);
+            stmt.setString(4, entryTime.toString());
+            stmt.setDouble(5, quantity);
+            stmt.setDouble(6, expectedStop);
+            stmt.setDouble(7, raisedStop);
+            stmt.setString(8, symbol);
+            stmt.setString(9, broker);
+            return stmt.executeUpdate() == 1;
+        } catch (SQLException unavailable) {
+            logger.error("Unable to persist the raised floor", unavailable);
+            return false;
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
     /**
      * Record the realized proceeds of a partial exit on the open lot so closeTrade() can price only
      * the REMAINING shares at the final exit and add these proceeds on top.

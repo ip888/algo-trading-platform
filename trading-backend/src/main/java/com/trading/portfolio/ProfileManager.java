@@ -208,6 +208,164 @@ public class ProfileManager implements Runnable {
     private volatile EntryCheck lastEntryCheck;
     private List<String> reasons = new ArrayList<>();
 
+    // No cross-cycle cache. A later fill cannot clear a warning about another position.
+    private boolean coverUnknown;
+    private Instant nextBracketAudit;
+    private int bracketCursor;
+    private List<Position> auditInventory;
+    private Set<String> earlyRiskChecked = new HashSet<>();
+    private boolean riskScanIncomplete;
+    private boolean unverifiedSubmission;
+    private List<Position> reconciledInventory;
+
+    enum StopCheck { OBSERVED, UNVERIFIED, UNKNOWN }
+
+    static StopCheck inspectStops(List<Position> positions, Supplier<JsonNode> readOrders) {
+        if (positions == null || positions.isEmpty()) return StopCheck.UNKNOWN;
+        try {
+            var orders = readOrders.get();
+            if (orders == null || !orders.isArray() || orders.size() >= 500) return StopCheck.UNKNOWN;
+            var symbols = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+            for (var p : positions) {
+                if (p == null || p.symbol() == null || p.symbol().isBlank()
+                        || !p.isConfirmedLong() || !symbols.add(p.symbol())) return StopCheck.UNKNOWN;
+                if (!com.trading.monitoring.PositionProtectionAuditor.hasSufficientBrokerStop(
+                        orders, p.symbol(), p.quantity())) return StopCheck.UNVERIFIED;
+            }
+            return StopCheck.OBSERVED;
+        } catch (RuntimeException unavailable) {
+            return StopCheck.UNKNOWN;
+        }
+    }
+
+    void noteCoverage(StopCheck status) {
+        if (status == StopCheck.OBSERVED || coverUnknown) return;
+        coverUnknown = true;
+        observed(status == StopCheck.UNKNOWN ? "STOP_AUDIT_UNKNOWN" : "STOP_AUDIT_UNVERIFIED");
+        logger.error("Stop coverage unconfirmed. New entries withheld for this cycle.");
+        try {
+            TradingWebSocketHandler.broadcastActivity(
+                    "Stop coverage unconfirmed. Check broker orders. Existing exit checks remain active.", "ERROR");
+        } catch (RuntimeException ignored) {
+            logger.warn("Could not broadcast stop warning");
+        }
+    }
+
+    StopCheck inspectLocalStops(List<Position> positions) {
+        if (positions == null || positions.isEmpty()) return StopCheck.UNKNOWN;
+        try {
+            var orders = client.getOpenOrders(null);
+            var status = inspectStops(positions, () -> orders);
+            if (status != StopCheck.OBSERVED) return status;
+            for (var p : positions) {
+                if (!Double.isFinite(ExitEvaluator.verifiedMark(p))) return StopCheck.UNKNOWN;
+                var local = portfolio.getPosition(p.symbol()).orElse(null);
+                if (local == null || !Double.isFinite(local.stopLoss()) || local.stopLoss() <= 0) return StopCheck.UNKNOWN;
+                // The original bracket is serialized to cents at submission.
+                var floor = BigDecimal.valueOf(local.stopLoss()).setScale(2, java.math.RoundingMode.HALF_UP);
+                if (!com.trading.monitoring.PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(
+                        orders, p.symbol(), p.quantity(), floor.doubleValue())) return StopCheck.UNVERIFIED;
+            }
+            return StopCheck.OBSERVED;
+        } catch (RuntimeException unavailable) {
+            return StopCheck.UNKNOWN;
+        }
+    }
+
+    private void runLiveRiskScan(String prefix, Instant close, boolean lossOnly) {
+        if (earlyRiskChecked == null) earlyRiskChecked = new HashSet<>();
+        if (!exitEvaluator.checkAllPositionsForRiskExits(prefix, close, earlyRiskChecked, lossOnly)) {
+            riskScanIncomplete = true;
+            observed("RISK_SCAN_INCOMPLETE");
+        }
+    }
+
+    // EOD and urgent retries retain priority. The regular risk manager re-reads the
+    // actual long and order book. A missing stop alone never authorizes a sale.
+    void checkLocalProtection(String prefix, java.util.function.BooleanSupplier regularMarketOpen) {
+        if (!profile.isMainProfile() || !client.hasDurableSellSafety()) return;
+        var inventory = reconciledInventory;
+        if (inventory != null && inventory.isEmpty() && portfolio.getActivePositionCount() == 0) return;
+        auditInventory = inventory;
+        noteCoverage(inspectLocalStops(inventory));
+        boolean breach = inventory != null && inventory.stream()
+                .filter(p -> p != null && p.symbol() != null)
+                .anyMatch(p -> portfolio.getPosition(p.symbol()).filter(local ->
+                        ExitEvaluator.breached(local, ExitEvaluator.verifiedMark(p), config.getMaxLossPercent())).isPresent());
+        if ((breach || coverUnknown) && inventory != null && !inventory.isEmpty() && regularMarketOpen.getAsBoolean()) {
+            var close = verifiedUrgentClose();
+            if (close != null) {
+                runLiveRiskScan(prefix, close, true);
+            }
+        }
+    }
+
+    // Conditional legs can be absent from a flat order list. Collect extra
+    // evidence after risk handling, without granting trading permission.
+    void describeHeldStop() {
+        if (!coverUnknown || auditInventory == null || auditInventory.isEmpty()
+                || riskScanIncomplete || unverifiedSubmission) return;
+        var now = Instant.now();
+        if (eodClockClose == null || eodClockValidUntil == null || !now.isBefore(eodClockValidUntil)
+                || !now.plusSeconds(600).isBefore(eodClockClose)
+                || (nextBracketAudit != null && now.isBefore(nextBracketAudit))) return;
+        try {
+            if (!profile.isMainProfile() || !client.hasDurableSellSafety()
+                    || !riskGate.urgentExitQueue().isEmpty()) return;
+            nextBracketAudit = now.plusSeconds(60);
+            var pos = auditInventory.get(Math.floorMod(bracketCursor++, auditInventory.size()));
+            if (pos == null || !confirmsWholeBuyPosition(auditInventory,pos.symbol(),pos.quantity())) return;
+            var local = portfolio.getPosition(pos.symbol()).orElse(null);
+            if (local == null || local.quantity() != pos.quantity()
+                    || database.hasPendingExitAmendment(brokerName,pos.symbol())) return;
+            var rows = database.openReconciliationLots(brokerName).stream()
+                    .filter(row -> pos.symbol().equalsIgnoreCase(row.symbol())).toList();
+            if (rows.size() != 1) return;
+            var lot = rows.getFirst();
+            if (!pos.symbol().equals(lot.symbol()) || lot.quantity() != pos.quantity()
+                    || lot.alreadySold() != 0 || lot.exitClientId() != null || lot.observedTargetId() != null
+                    || !isCanonicalBuyIdentity(lot.entryClientId()) || !local.entryTime().equals(lot.entryTime())
+                    || lot.price() != local.entryPrice() || lot.price() != pos.avgEntryPrice()) return;
+            var parent = client.getOrderByClientOrderId(lot.entryClientId());
+            if (verifiedBuyFillPrice(parent,lot.entryClientId(),lot.symbol(),lot.quantity()) != lot.price()
+                    || !"bracket".equals(parent.path("order_class").textValue())) return;
+            String id = parent.path("id").textValue();
+            var nested = client.getOrderById(id);
+            if (nested == null || !id.equals(nested.path("id").textValue())
+                    || verifiedBuyFillPrice(nested,lot.entryClientId(),lot.symbol(),lot.quantity()) != lot.price()
+                    || !"bracket".equals(nested.path("order_class").textValue())) return;
+            if (matchesHeldStop(nested,local)) observed("STOP_AUDIT_HELD_LINKED");
+        } catch (RuntimeException unavailable) {
+            logger.debug("Nested bracket evidence unavailable");
+        }
+    }
+
+    private static boolean matchesHeldStop(JsonNode parent, TradePosition local) {
+        var legs = parent.path("legs");
+        if (!legs.isArray() || legs.size() != 2 || !Double.isFinite(local.stopLoss())
+                || local.stopLoss() <= 0) return false;
+        var ids = new HashSet<String>();
+        ids.add(parent.path("id").textValue());
+        var floor = BigDecimal.valueOf(local.stopLoss()).setScale(2,java.math.RoundingMode.HALF_UP);
+        boolean stop = false, target = false;
+        for (var leg : legs) {
+            String legId = leg.path("id").textValue();
+            if (!isCanonicalBuyIdentity(legId) || !ids.add(legId)
+                    || !local.symbol().equals(leg.path("symbol").textValue())
+                    || !"sell".equals(leg.path("side").textValue())
+                    || !exactBuyQuantity(leg.path("qty"),local.quantity())
+                    || !exactBuyQuantity(leg.path("filled_qty"),0)
+                    || leg.hasNonNull("replaced_by") || leg.hasNonNull("canceled_at")
+                    || leg.hasNonNull("failed_at") || leg.hasNonNull("expired_at")) return false;
+            if ("stop".equals(leg.path("type").textValue()) && "held".equals(leg.path("status").textValue())
+                    && new BigDecimal(leg.path("stop_price").asText("")).compareTo(floor) >= 0) stop = true;
+            else if ("limit".equals(leg.path("type").textValue()) && "new".equals(leg.path("status").textValue())
+                    && new BigDecimal(leg.path("limit_price").asText("")).compareTo(floor) > 0) target = true;
+            else return false;
+        }
+        return stop && target;
+    }
+
     private void observed(String reason) {
         if (reasons == null) reasons = new ArrayList<>();
         reasons.add(reason);
@@ -553,15 +711,21 @@ public class ProfileManager implements Runnable {
             buys = sells = attempts = 0;
             reasons.clear();
             cycleOutcome = "SCANNED";
+            coverUnknown = riskScanIncomplete = unverifiedSubmission = false;
+            earlyRiskChecked = new HashSet<>();
+            auditInventory = null;
+            reconciledInventory = null;
             releaseCandidate = "NOT_TESTED";
             evaluatedSymbols = holdDecisions = missingBars = staleBars = symbolErrors = 0;
             boolean completed = false;
             try {
                 cycle.run();
+                describeHeldStop();
                 completed = true;
             } finally {
                 recordCycle(completed);
-                String result = evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
+                String result = coverUnknown || riskScanIncomplete || unverifiedSubmission ? "BLOCKED"
+                        : evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
                 lastEntryCheck = new EntryCheck(Instant.now(), completed ? result : "BLOCKED");
             }
         }
@@ -676,6 +840,8 @@ public class ProfileManager implements Runnable {
                     profilePrefix, riskGate.urgentExitQueue().size());
             }
         }
+
+        checkLocalProtection(profilePrefix, this::guardedRegularMarketOpen);
 
         // Get current market regime (uses advanced detection if enabled)
         MarketRegime regime;
@@ -932,7 +1098,9 @@ public class ProfileManager implements Runnable {
         // Auto-close worst positions if over limit
         // Only during market hours — sell orders can't fill pre-market
         if (guardedRegularMarketOpen()) {
-            exitEvaluator.cleanupExcessPositions(profilePrefix);
+            exitEvaluator.cleanupExcessPositions(profilePrefix,
+                    client.hasDurableSellSafety() && portfolio.getActivePositionCount() > config.getMaxPositionsAtOnce()
+                            ? verifiedUrgentClose() : null);
         }
 
         // Check market hours
@@ -962,29 +1130,17 @@ public class ProfileManager implements Runnable {
             riskGate.setMaxDrawdownHaltActive(false);
         }
 
-        // Determine symbols to process (target + active positions not in target).
-        // LinkedHashSet, not HashSet (2026-10-29 modernization item 3, scoped down from a full
-        // signal-ranking rewrite -- see that commit's message for why): a plain HashSet iterates
-        // in JVM hash-bucket order, which has nothing to do with signal quality and isn't even
-        // reproducible run-to-run. This at least makes the order deterministic and equal to
-        // targetSymbols' own order (which MAIN_BULLISH_SYMBOLS/MOMENTUM_ASSETS in config.properties
-        // already control), so which candidate gets a limited position slot when several fire in
-        // the same cycle is no longer arbitrary.
-        Set<String> symbolsToProcess = new LinkedHashSet<>(targetSymbols);
+        // Run held-symbol strategy exits before consuming funds or rejecting other
+        // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
-
-        for (String activeSymbol : activeSymbols) {
-            if (!targetSymbols.contains(activeSymbol)) {
-                symbolsToProcess.add(activeSymbol);
-                logger.debug("{} Including {} for exit management", profilePrefix, activeSymbol);
-            }
-        }
+        Set<String> symbolsToProcess = exitFirstOrder(targetSymbols, activeSymbols);
 
         logger.debug("{} Processing {} symbols", profilePrefix, symbolsToProcess.size());
         
         // Trade each symbol
         for (String symbol : symbolsToProcess) {
             try {
+                if (earlyRiskChecked != null && earlyRiskChecked.contains(symbol)) continue;
                 tradeSymbol(symbol, targetSymbols, equity, buyingPower, regime, currentVix, profilePrefix);
             } catch (PDTRejectedException e) {
                 symbolErrors++;
@@ -1296,7 +1452,47 @@ public class ProfileManager implements Runnable {
         return outcome;
     }
 
+    static Set<String> exitFirstOrder(List<String> targets, Collection<String> held) {
+        Set<String> order = new LinkedHashSet<>();
+        for (var symbol : targets) if (held.contains(symbol)) order.add(symbol);
+        order.addAll(held);
+        order.addAll(targets);
+        return order;
+    }
+
     record CycleFunds(JsonNode account, double equity, double buyingPower) {}
+
+    // Never infer available cash from a signal, an order acknowledgement or a mark.
+    // A newly absent lot must have a confirmed full fill and no surviving orders.
+    // Inconclusive evidence defers the candidate to a fresh reconciliation cycle.
+    CycleFunds afterExitFunds(CycleFunds initial, String prefix) {
+        if (reconciledInventory == null || reconciledInventory.isEmpty()) return initial;
+        var exited = reconciledInventory.stream().filter(p -> p != null && p.isConfirmedLong())
+                .map(Position::symbol).filter(s -> portfolio.getPosition(s).isEmpty()).toList();
+        if (exited.isEmpty()) return initial;
+        if (exitEvaluator.urgentIncidentBlocksEntries(prefix)) return null;
+        for (var symbol : exited) {
+            double fill = client.getConfirmedSellFillPrice(symbol);
+            if (!Double.isFinite(fill) || fill <= 0 || database.hasOpenTrade(symbol, brokerName)
+                    || database.hasPendingExitAmendment(brokerName, symbol)) return null;
+        }
+        var live = client.getPositions();
+        var orders = client.getOpenOrders(null);
+        if (live == null || orders == null || !orders.isArray() || orders.size() >= 500) return null;
+        for (var position : live) {
+            if (position == null || position.symbol() == null || !position.isConfirmedLong()
+                    || exited.stream().anyMatch(s -> s.equalsIgnoreCase(position.symbol()))) return null;
+        }
+        for (var order : orders) {
+            var symbol = order.path("symbol").textValue();
+            if (symbol == null || symbol.isBlank() || exited.stream().anyMatch(s -> s.equalsIgnoreCase(symbol))) return null;
+        }
+        if (!live.isEmpty() && inspectLocalStops(live) != StopCheck.OBSERVED) return null;
+        var fresh = readCycleFunds(client::getAccount, () -> {});
+        if (!accountCanEnter(fresh.account()) || !isCanonicalBuyIdentity(sessionRiskAccountId)
+                || !sessionRiskAccountId.equals(fresh.account().path("id").textValue())) return null;
+        return new CycleFunds(fresh.account(), Math.min(initial.equity(), fresh.equity()), fresh.buyingPower());
+    }
 
     static CycleFunds readCycleFunds(Supplier<JsonNode> accountReader, Runnable exitsOnFailure) {
         try {
@@ -1330,7 +1526,7 @@ public class ProfileManager implements Runnable {
         // Only run during market hours — orders with extended_hours=false can't fill pre-market
         if (guardedRegularMarketOpen()) {
             if (client.hasDurableSellSafety()) {
-                exitEvaluator.checkAllPositionsForRiskExits(profilePrefix, verifiedUrgentClose());
+                runLiveRiskScan(profilePrefix, verifiedUrgentClose(), false);
             } else {
                 exitEvaluator.checkAllPositionsForRiskExits(profilePrefix);
             }
@@ -1438,6 +1634,19 @@ public class ProfileManager implements Runnable {
         }
     }
 
+    private void executeSignalExit(String symbol, double price, TradePosition position, String prefix) throws Exception {
+        var close = client.hasDurableSellSafety() ? verifiedUrgentClose() : null;
+        try {
+            exitEvaluator.handleSell(symbol, price, position, prefix, close);
+        } catch (Exception failure) {
+            if (client.hasDurableSellSafety()) {
+                riskScanIncomplete = true;
+                observed("RISK_SCAN_INCOMPLETE");
+            }
+            throw failure;
+        }
+    }
+
     private void evaluateSymbol(String symbol, List<String> targetSymbols, double equity, double buyingPower,
                                 MarketRegime regime, double currentVix, String profilePrefix) throws Exception {
         // ========== SYMBOL BLACKLIST ==========
@@ -1501,6 +1710,8 @@ public class ProfileManager implements Runnable {
                     // Do not close a trade at the last quote or fabricate a fill.
                     return;
                 } catch (Exception e) {
+                    riskScanIncomplete = true;
+                    observed("RISK_SCAN_INCOMPLETE");
                     logger.error("{} MAX LOSS SELL unresolved for {}. Inspect broker order status; no blind retry.",
                         profilePrefix, symbol, e);
                     TradingWebSocketHandler.broadcastActivity(
@@ -1521,17 +1732,15 @@ public class ProfileManager implements Runnable {
                     
                     try {
                         exitEvaluator.cancelExistingOrders(profilePrefix, symbol);
-                        if (config.isEodExitEnabled() && client.hasDurableSellSafety() && !guardedRegularMarketOpen()) return;
-                        client.placeOrder(symbol, qty, "sell", "market", "day", null);
-                        logger.info("{} ✅ Time-based exit order placed for {}", profilePrefix, symbol);
-
-                        // Record trade close
-                        database.closeTrade(symbol, Instant.now(),
-                            client.hasDurableSellSafety() ? client.getConfirmedSellFillPrice(symbol) : currentPrice,
-                            pnl, brokerName, "max_hold_time");
-                        portfolio.setPosition(symbol, Optional.empty());
-                        exitEvaluator.clearPositionTracking(symbol);
-                        exitEvaluator.applyPostExitCooldown(symbol, currentPrice, pnl, profilePrefix, "time-based");
+                    var deadline = client.hasDurableSellSafety() ? verifiedUrgentClose() : null;
+                    exitEvaluator.submitDiscretionaryExit(symbol, qty, deadline);
+                    double realized = client.hasDurableSellSafety()
+                            ? client.getConfirmedSellFillPrice(symbol) : currentPrice;
+                    pnl = pos.calculatePnL(realized);
+                    database.closeTrade(symbol, Instant.now(), realized, pnl, brokerName, "max_hold_time");
+                    portfolio.setPosition(symbol, Optional.empty());
+                    exitEvaluator.clearPositionTracking(symbol);
+                    exitEvaluator.applyPostExitCooldown(symbol, realized, pnl, profilePrefix, "time-based");
 
                         TradingWebSocketHandler.broadcastActivity(
                             String.format("[%s] TIME-BASED EXIT: %s (held %d hours)",
@@ -1542,6 +1751,11 @@ public class ProfileManager implements Runnable {
                         return;
                     } catch (Exception e) {
                         logger.error("{} Failed to place time-based exit order for {}", profilePrefix, symbol, e);
+                    if (client.hasDurableSellSafety()) {
+                        riskScanIncomplete = true;
+                        observed("RISK_SCAN_INCOMPLETE");
+                        return; // A second signal is not authority to retry this SELL.
+                    }
                     }
                 }
             }
@@ -1663,7 +1877,7 @@ public class ProfileManager implements Runnable {
                             profile.name(), symbol, lossPercent, emergencyThreshold),
                         "ERROR"
                     );
-                    exitEvaluator.handleSell(symbol, currentPrice, position, profilePrefix);
+                    executeSignalExit(symbol, currentPrice, position, profilePrefix);
                     return;
                 }
 
@@ -1689,7 +1903,7 @@ public class ProfileManager implements Runnable {
                 if (lossPercent <= -0.25) {
                     logger.info("{} {}: Early loss cut — {}%, bypassing min-hold restriction",
                         profilePrefix, symbol, String.format("%.2f", lossPercent));
-                    exitEvaluator.handleSell(symbol, currentPrice, position, profilePrefix);
+                    executeSignalExit(symbol, currentPrice, position, profilePrefix);
                     return;
                 }
 
@@ -1713,7 +1927,7 @@ public class ProfileManager implements Runnable {
                     logger.warn("{} {}: SELL blocked by PDT protection", profilePrefix, symbol);
                     return;
                 }
-                exitEvaluator.handleSell(symbol, currentPrice, currentPosition.get(), profilePrefix);
+                executeSignalExit(symbol, currentPrice, currentPosition.get(), profilePrefix);
             }
         } else {
             // HOLD - update trailing stop if position exists
@@ -1964,6 +2178,14 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        if (riskScanIncomplete || unverifiedSubmission) {
+            observed(unverifiedSubmission ? "ENTRY_INTENT_UNKNOWN" : "ENTRY_HELD_DATA");
+            return;
+        }
+        if (coverUnknown) {
+            observed(com.trading.ops.EntryBlockCode.STOP_UNVERIFIED.code());
+            return;
+        }
         // Reject stale/invalid data before even checking broker-dependent timing.
         if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
         if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
@@ -1999,6 +2221,27 @@ public class ProfileManager implements Runnable {
         // key stuck for RiskGate.PENDING_BUY_TTL_MS (5 min), silently blocking all buys on this symbol.
         try {
 
+        if (testSimulator == null && client.hasDurableSellSafety()) {
+            try {
+                var initial = new CycleFunds(null, equity, buyingPower);
+                var refreshed = afterExitFunds(initial, profilePrefix);
+                if (refreshed == null) {
+                    observed("POST_EXIT_UNVERIFIED");
+                    return;
+                }
+                if (refreshed != initial) {
+                    equity = refreshed.equity();
+                    buyingPower = refreshed.buyingPower();
+                    if (portfolioRiskManager.shouldHaltTrading(equity) || riskManager.shouldHaltTrading(equity)) {
+                        observed("FINAL_RISK");
+                        return;
+                    }
+                }
+            } catch (RuntimeException unavailable) {
+                observed("POST_EXIT_UNVERIFIED");
+                return;
+            }
+        }
         // Every pre-sizing gate (cooldowns, PDT, VIX/regime guards, AI filters, etc.) lives in
         // EntryEvaluator now — see its class Javadoc. Each gate's `return;` became a Blocked
         // result; handle that here at exactly the point the old inline code would have returned.
@@ -2006,7 +2249,7 @@ public class ProfileManager implements Runnable {
             scalpOverrides, profilePrefix);
         if (entryResult instanceof EntryEvaluator.Blocked blocked) {
             logger.info("{} {}: entry blocked by EntryEvaluator: {}", profilePrefix, symbol, blocked.reason());
-            observed("ENTRY_FILTER");
+            observed(blocked.category().code());
             return;
         }
 
@@ -2154,6 +2397,9 @@ public class ProfileManager implements Runnable {
                 "INFO"
             );
             attempts++;
+            // Partial fills, timeouts and failed journal writes must not admit a second
+            // BUY before the next reconciliation. An acknowledgement is not a fill.
+            unverifiedSubmission = client.hasDurableSellSafety();
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
 
@@ -2210,6 +2456,7 @@ public class ProfileManager implements Runnable {
             }
         }
 
+        List<Position> confirmedInventory = null;
         // Broker order acceptance is not a fill. A pending or partially-filled
         // order must not be recorded internally as a fully filled position.
         // The regular reconciliation cycle will recover fills from broker truth.
@@ -2228,6 +2475,7 @@ public class ProfileManager implements Runnable {
                 }
                 verifiedFillPrice = orderFillPrice;
                 var filledPositions = client.getPositions();
+                confirmedInventory = filledPositions;
                 if (filledPositions == null) {
                     logger.error("{} {}: broker positions unavailable after order submission; delaying local recording",
                         profilePrefix, symbol);
@@ -2273,6 +2521,12 @@ public class ProfileManager implements Runnable {
             currentVix,
             marketBreadthAnalyzer.getCurrentBreadth(), submittedClientOrderId
         );
+        if (testSimulator == null && client.hasDurableSellSafety()) {
+            // Keep verified fills even if the broker legs have not activated yet.
+            auditInventory = confirmedInventory;
+            noteCoverage(inspectLocalStops(confirmedInventory));
+            unverifiedSubmission = false;
+        }
         // Stamp entry_reason: strategy tag + VIX + regime so post-analysis can filter by conditions.
         // The `strategy` column carries only profile.strategyType() ("MACD") for every non-scalp
         // entry, so it cannot tell a Momentum/MTF/ORB/MeanReversion entry from a MACD one — the
@@ -2295,6 +2549,7 @@ public class ProfileManager implements Runnable {
         } // Release mutation scope after final caller-owned local acknowledgement.
 
         } finally {
+            if (unverifiedSubmission) noteCoverage(StopCheck.UNKNOWN);
             // Always release the in-flight lock — covers success, early returns, and thrown exceptions.
             riskGate.pendingBuySymbols().remove(pendingBuyKey);
         }
@@ -2345,6 +2600,7 @@ public class ProfileManager implements Runnable {
     private boolean reconcilePortfolioWithBroker(String profilePrefix) {
         try {
             var brokerPositions = client.getPositions();
+            reconciledInventory = brokerPositions;
             boolean durable = client.hasDurableSellSafety();
             var lots = durable ? database.openReconciliationLots(brokerName)
                     : java.util.List.<TradeDatabase.ReconciliationLot>of();

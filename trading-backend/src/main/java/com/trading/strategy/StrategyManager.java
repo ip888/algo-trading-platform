@@ -115,6 +115,14 @@ public final class StrategyManager {
             if (client != null) {
                 var orbSignal = orbStrategy.evaluate(symbol, currentPrice, positionQty, client);
                 if (orbSignal instanceof TradingSignal.Buy || orbSignal instanceof TradingSignal.Sell) {
+                    // Do not route a breakout around existing directional BUY vetoes.
+                    // A SELL must remain independent of daily data and volume checks.
+                    if (orbSignal instanceof TradingSignal.Buy) {
+                        var veto = breakoutVeto(symbol, currentPrice);
+                        if (veto != null) return veto;
+                        if (!orbStrategy.isActiveWindow() || !orbStrategy.hasLevel(symbol))
+                            return new TradingSignal.Hold("ORB: entry window expired");
+                    }
                     activeStrategy = "ORB";
                     logger.info("strategy_candidate regime={} strategy=ORB action={}",
                         regime, orbSignal instanceof TradingSignal.Buy ? "BUY" : "SELL");
@@ -680,6 +688,29 @@ public final class StrategyManager {
 
     boolean isShortTermDowntrend(List<Double> closes, double livePrice) {
         return isShortTermDowntrend(closes, livePrice, null);
+    }
+
+    private TradingSignal.Hold breakoutVeto(String symbol, double price) throws Exception {
+        // Use settled daily history, not the still-forming volume of the breakout minute.
+        var history = client.getMarketHistory(symbol, 100);
+        if (history == null || history.size() < 52) return new TradingSignal.Hold("ORB: missing trend evidence");
+        var window = history.subList(history.size() - 52, history.size());
+        java.time.Instant last = null;
+        for (var bar : window) {
+            if (bar == null || bar.timestamp() == null || (last != null && !bar.timestamp().isAfter(last))
+                    || !Double.isFinite(bar.close()) || bar.close() <= 0 || bar.volume() <= 0) {
+                return new TradingSignal.Hold("ORB: invalid daily history");
+            }
+            last = bar.timestamp();
+        }
+        if (isShortTermDowntrend(window.stream().map(Bar::close).toList(), price, last))
+            return new TradingSignal.Hold("ORB: downtrend");
+        if (!isVolumeConfirming(window.stream().mapToLong(Bar::volume).boxed().toList()))
+            return new TradingSignal.Hold("ORB: low volume");
+        double previous = window.getLast().close();
+        if ((price - previous) / previous * 100.0 < -0.50)
+            return new TradingSignal.Hold("ORB: intraday decline");
+        return null;
     }
 
     private boolean isShortTermDowntrend(List<Double> closes, double livePrice, java.time.Instant historyThrough) {

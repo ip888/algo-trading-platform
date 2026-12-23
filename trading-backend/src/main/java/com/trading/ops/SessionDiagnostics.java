@@ -17,7 +17,7 @@ public final class SessionDiagnostics {
     private static final Set<String> REASONS = Set.of("BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
         "DB_OPEN", "OFF_TARGET", "ENTRY_CAP", "POSITION_CAP", "EXISTING_POSITION", "SCALP_ONLY",
         "EOD_ENTRY_WINDOW", "PAUSED", "PENDING_BUY", "ENTRY_FILTER", "SIZING", "FRACTIONAL",
-        "MIN_NOTIONAL", "FINAL_RISK", "FINAL_AFFORDABILITY", "FINAL_FUNDS_UNAVAILABLE",
+        "MIN_NOTIONAL", "POST_EXIT_UNVERIFIED", "FINAL_RISK", "FINAL_AFFORDABILITY", "FINAL_FUNDS_UNAVAILABLE",
         "URGENT_STATE_UNKNOWN", "URGENT_SELL_INTENT_PENDING", "URGENT_AMENDMENT_PENDING",
         "URGENT_ORDERS_UNKNOWN", "URGENT_ORDERS_UNRESOLVED", "URGENT_POSITION_HELD",
         "URGENT_ENTRY_INTENT_UNRESOLVED", "URGENT_JOURNAL_CHANGED", "URGENT_LOCAL_HISTORY_UNRESOLVED");
@@ -26,7 +26,11 @@ public final class SessionDiagnostics {
         return value != null && OUTCOMES.contains(value) ? value : "UNCLASSIFIED";
     }
 
+    private static final Set<String> ENTRY_BLOCKS = Arrays.stream(EntryBlockCode.values())
+            .map(EntryBlockCode::code).collect(java.util.stream.Collectors.toUnmodifiableSet());
+
     private static String publicReason(String value) {
+        if (ENTRY_BLOCKS.contains(value)) return value;
         if (REASONS.contains(value)) return value;
         // Fixed bar-stage/quality names only, never a permissive pattern accepting identifiers.
         for (String stage : List.of("ANALYSIS", "SCALP", "ENTRY", "SIZED", "SUBMISSION", "FINAL")) {
@@ -56,6 +60,7 @@ public final class SessionDiagnostics {
         var details = snapshot.details();
         int buys = 0, sells = 0, attempts = 0;
         var stops = new TreeMap<String,Integer>();
+        var stopAlerts = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();
         for (var row : details) {
             buys += row.buys();
@@ -63,7 +68,10 @@ public final class SessionDiagnostics {
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
-                if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
+                if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)
+                        || "STOP_AUDIT_HELD_LINKED".equals(code) || "RISK_SCAN_INCOMPLETE".equals(code)) {
+                    stopAlerts.merge(code, 1, Integer::sum);
+                } else if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
             }
         }
         boolean partial = details.size() != cycles + failed || buys + sells + holds != evaluated;
@@ -108,6 +116,7 @@ public final class SessionDiagnostics {
         result.put("sell", details.isEmpty() ? null : sells);
         result.put("buyAttempts", details.isEmpty() ? null : attempts);
         result.put("cycleStops", stops);
+        result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
         result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));
         result.put("entryObservation", entryObservation);

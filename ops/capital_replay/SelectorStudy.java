@@ -33,6 +33,8 @@ public final class SelectorStudy {
     }
 
     public static void main(String[] args) throws IOException {
+        boolean byWindow = Arrays.equals(args,new String[]{"--by-window"});
+        if (args.length != 0 && !byWindow) throw new IllegalArgumentException();
         var in = new BufferedReader(new InputStreamReader(System.in,StandardCharsets.UTF_8));
         var labels = new ArrayList<Label>();
         String line;
@@ -44,9 +46,22 @@ public final class SelectorStudy {
         if (line == null) throw new IllegalArgumentException();
         var counts = new TreeMap<String,Integer>();
         var fits = new HashMap<LocalDate,Fit>();
+        var windows = new TreeMap<Instant,String>();
         while ((line=in.readLine()) != null) {
             var v = line.split("\\t",-1);
             if (v.length != 20) throw new IllegalArgumentException();
+            var earlier = signal(v,0,2);
+            var current = signal(v,10,12);
+            if (!earlier.at().plus(STEP).equals(current.at()) || !earlier.close().equals(current.close())
+                    || !"SPY".equals(earlier.symbol()) || !"SPY".equals(current.symbol()))
+                throw new IllegalArgumentException("Inconsistent window");
+            String prior = windows.putIfAbsent(current.at(),line);
+            if (prior != null && !prior.equals(line)) throw new IllegalArgumentException("Revised window");
+        }
+        var details = new StringJoiner(",","{","}");
+        for (var entry : windows.entrySet()) {
+            var v = entry.getValue().split("\\t",-1);
+            var outcomes = new StringJoiner(",","[","]");
             var day = signal(v,10,12).day();
             var fit = fits.computeIfAbsent(day,d -> new Fit(d,labels));
             for (int h : List.of(15,30,60)) {
@@ -58,9 +73,16 @@ public final class SelectorStudy {
                         var pair = new Pair(previous.get(),current.get());
                         action = select(List.of(pair),STEP).action().name();
                     }
-                    counts.merge((funds.equals(CASH) ? "cash_" : "full_")+h+"_"+action,1,Integer::sum);
+                    var name = (funds.equals(CASH) ? "cash_" : "full_")+h+"_"+action;
+                    counts.merge(name,1,Integer::sum);
+                    if (byWindow) outcomes.add("\""+name+"\"");
                 }
             }
+            if (byWindow) details.add("\""+entry.getKey()+"\":"+outcomes);
+        }
+        if (byWindow) {
+            System.out.println(details);
+            return;
         }
         var out = new StringJoiner(",","{","}");
         counts.forEach((k,n) -> out.add("\""+k+"\":"+n));

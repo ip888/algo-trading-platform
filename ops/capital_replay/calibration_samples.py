@@ -23,8 +23,10 @@ try:
 finally:
     sys.path.pop(0)
 if __package__:
+    from . import selector_replay as replay
     from . import orb_portfolio as orb
 else:
+    import selector_replay as replay
     import orb_portfolio as orb
 
 HORIZONS = (15, 30, 60)
@@ -231,13 +233,16 @@ def owner_file(path):
         return json.load(f)
 
 
-def report(book, decision_rows=None):
+def report(book, decision_rows=None, *, replay_dir=None, initialize=False):
+    if (replay_dir is not None and decision_rows is None) or (initialize and replay_dir is None):
+        raise ValueError("Replay requires a selector study")
     src = ROOT/'trading-backend/src/main/java/com/trading'
     sources = (src/'risk/CapitalAllocation.java',src/'portfolio/CapitalRotation.java',
                src/'portfolio/RotationCalibration.java',Path(__file__).with_name('CalibrationStudy.java'))
     if decision_rows is not None:
         if not book.tape_hash:
             raise ValueError("Development only")
+        windows = replay.unique_windows(decision_rows)
         sources += (Path(__file__).with_name('SelectorStudy.java'),)
     with tempfile.TemporaryDirectory() as out:
         subprocess.run(['java','-m','jdk.compiler/com.sun.tools.javac.Main','-d',out,*sources],
@@ -245,8 +250,8 @@ def report(book, decision_rows=None):
         r = subprocess.run(['java','-cp',out,'com.trading.portfolio.CalibrationStudy'],
                            input=''.join(book.lines()),text=True,capture_output=True,check=True,timeout=120)
         if decision_rows is not None:
-            selector = subprocess.run(['java','-cp',out,'com.trading.portfolio.SelectorStudy'],
-                        input=''.join(book.lines())+'--\n'+''.join(decision_rows),
+            selector = subprocess.run(['java','-cp',out,'com.trading.portfolio.SelectorStudy','--by-window'],
+                        input=''.join(book.lines())+'--\n'+''.join(windows.values()),
                         text=True,capture_output=True,check=True,timeout=120)
     result = dict(schema="rotation_calibration_v1",coverage=book.coverage,rows=len(book.rows),
                   metrics=json.loads(r.stdout),activation=False)
@@ -255,7 +260,13 @@ def report(book, decision_rows=None):
                   first_session=min(dates).isoformat() if dates else None,
                   last_session=max(dates).isoformat() if dates else None)
     if decision_rows is not None:
-        result.update(selector=json.loads(selector.stdout),pairs=len(decision_rows))
+        decisions = json.loads(selector.stdout)
+        result.update(selector=replay.summarize(windows,decisions),pairs=len(windows))
+        if replay_dir is not None:
+            policy = (*sources,Path(__file__),Path(replay.__file__),Path(orb.__file__),
+                      ROOT/'ops/github-runner-probe/market_observation.py')
+            prefixes = list(replay.fingerprints(windows,decisions,book.lines(),policy))
+            result['replay'] = replay.checkpoint(replay_dir,prefixes,initialize)
     if book.tape_hash:
         result.update(tape_sha256=book.tape_hash,development_leader_bps=comparisons(book))
     return result
@@ -304,13 +315,19 @@ if __name__ == "__main__":
     inputs.add_argument('--owner-files',type=Path,nargs='+')
     parser.add_argument('--archive',type=Path,help='Existing owner-only aggregate history directory')
     parser.add_argument('--selector',action='store_true',help='Exercise the selector with development data only')
+    parser.add_argument('--replay-dir',type=Path,help='Dedicated private selector checkpoint directory')
+    parser.add_argument('--init-replay',action='store_true',help='Create the first checkpoint in an empty directory')
     args = parser.parse_args()
+    if (args.replay_dir and not args.selector) or (args.init_replay and not args.replay_dir):
+        parser.error('Replay requires --selector --tapes and --replay-dir')
+    if args.replay_dir and args.archive and args.replay_dir.resolve() == args.archive.resolve():
+        parser.error('Use separate directories for archives and replay')
     if args.selector and not args.tapes:
         parser.error('Selector study requires development tapes')
     try:
         pairs = [] if args.selector else None
         book = history(args.tapes,pairs) if args.tapes else observations(map(owner_file,args.owner_files))
-        result = report(book,pairs)
+        result = report(book,pairs,replay_dir=args.replay_dir,initialize=args.init_replay)
         if args.archive:
             archive(args.archive,result)
         print(json.dumps(result,sort_keys=True,allow_nan=False))

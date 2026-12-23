@@ -99,3 +99,20 @@ Run `python3 ops/capital_replay/calibration_samples.py --tapes /path/to/tapes --
 * Recompute the funded advantage of the frozen target **after** its original quantity and notional limits. A stronger competing proposal can veto the replacement. It cannot redirect the original switch. A failed check leaves the proceeds in cash.
 * Version 2 proposal identities bind the account, lot, completed interval, horizon, feed, session limits, action and sizing authorization. The same observed bar with different polling jitter keeps its identity. A sale acknowledgment from a different target, feed or changed sizing plan cannot fund a reconstructed switch. Do not carry pending identities from earlier versions forward.
 * The offline restart probe transferred only a synthetic decision identity between two JVMs. The second process reconstructed the inputs and tested a repeated full match, a partial fill and expanded sizing. Deterministic proposal replay does not record a consumed event. Persistent reservations, atomic deduplication and real order recovery remain outside this experiment. These tests add no forward observations.
+
+## Restart-safe accounting for development windows
+
+The selector previously counted a duplicate pair twice, including when the second copy named a different candidate. The Java study and Python adapter now collapse identical pairs and reject revisions at the same completed instant. A valid window generates six related outputs across three horizons and two funding fixtures. These are diagnostics for one window. They add zero independent forward trials.
+
+To retain a cumulative checkpoint, use a dedicated existing empty owner-only directory outside the checkout on a local Linux filesystem supporting directory locks, atomic replacement and directory sync. Keep aggregate archives separate. The first invocation initializes the study. Replays use the same directory without the initialization option.
+
+```sh
+python3 ops/capital_replay/calibration_samples.py --tapes /path/to/tapes --selector --replay-dir /private/study --init-replay
+python3 ops/capital_replay/calibration_samples.py --tapes /path/to/tapes --selector --replay-dir /private/study
+python3 -m unittest discover -s ops/github-runner-probe -p 'test_selector_replay.py'
+```
+
+* Always supply the complete development history. The checkpoint holds a format version, total window count and a digest of the chronological prefix. It binds implementation sources, eligible prior-day training labels, paired observations and six outcomes per window. A changed prefix, missing prior checkpoint, shorter replay or conflicting pair fails closed. Use a distinct study directory for a new implementation or revised history.
+* The selector counts are cumulative. Never add reports together. The replay section reports new windows relative to the last durable checkpoint. Concurrent writers serialize on the directory. The writer syncs the temporary file, replaces the checkpoint atomically and syncs the directory. An interrupted caller must re-read the complete replay. If the checkpoint was published before interruption, the same windows will count as already recorded.
+* Three synthetic process runs produced one new window, one additional window, then zero on retry. Tests cover conflicting inputs, corruption, missing state, concurrent writers, interruption before and after publication, and the compiled Java selector. The checkpoint detects accidental divergence. It cannot authenticate the input provider or prevent intentional rollback.
+* This is offline study accounting only. It has no owner observation mode, broker client, real order deduplication, production persistence, or effect on the strategy. The previous stateless proposal and simulated sale replay constraints still apply.

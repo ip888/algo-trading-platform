@@ -63,6 +63,16 @@ For a private cumulative report use the existing frozen B observations and later
 * The Java snapshot adapter requires the same feed, decision time, horizon and closing time for all instruments. If the incumbent or any alternative lacks a valid estimate, abstain from the whole comparison. Gross forecasts enter the cost-aware selector once. Its synthetic tests cover cash, risk veto and missing histories. This remains separate from live decisions.
 * Compare day-weighted absolute errors against a zero-return forecast on identical eligible rows. A research diagnostic also counts forecasts above 10 bp after uncertainty. No activation path is present. An empty or inferior sample cannot qualify a model.
 
+### Coverage of owner-supplied calibration inputs
+
+For each distinct frozen feed and time, enumerate every feature and horizon that can mature by the session close. Count each such label once. The aggregate satisfies `expected_pairs = rows + incomplete_pairs + unobserved_pairs`.
+
+* `unobserved_pairs` have no qualifying follow-up through maturity in the supplied files. This includes pending horizons and cannot establish that the archive is complete.
+* `incomplete_pairs` have a qualifying follow-up but lack a complete path in any single snapshot. Two partial paths cannot be combined. A later complete path resolves the gap at its actual availability time. The earliest valid complete observation wins.
+* `not_frozen` counts distinct rejected capture times by feed, including follow-up-only snapshots. It is separate from label coverage. Duplicate files no longer inflate the counters. Conflicting valid OHLCV values for a required bar on the same feed and instrument abort the study, including changes after a gap. Reject duplicate JSON keys at ingestion.
+
+These counters describe supplied calibration inputs only. They add no independent decisions. Rebuild cumulative coverage from source instead of combining earlier archives. The development checkpoint includes the adapter source digest. Use a fresh, separate study directory for this version and retain prior checkpoints.
+
 ### Development results
 
 Input digest `89482fb1cc7c1a80ee9ee628600bc2891274df0dc500a02d47059ac332d5430a`. September 30 through December 21, 2026. The 55 sessions yielded 118 usable ranking windows at offsets 45, 120 and 240 minutes. Missing data excluded 46 windows and 165 individual labels. 5,145 usable labels span 52 dates. The same underlying movement can contribute several outcomes. These labels provide zero new forward trials.

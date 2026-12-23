@@ -70,21 +70,29 @@ def index_bars(bars):
     return result
 
 
-def aligned_path(series, at, horizon):
+def aligned_path(series, at, horizon, *, prior=None):
     """No interpolation over halts or missing intervals. Endpoints are opens of completed bars."""
     rows = []
-    for i in range(1,2+horizon//5):
+    required = 1 + horizon//5
+    for i in range(1, required+1):
         t = at+i*STEP
         row = series.get(t)
         if row is None:
-            return None
-        values = [row[k] for k in "ohlcv"]
+            continue
+        values = [row.get(k) for k in "ohlcv"]
         if any(type(v) not in (float,int) or not math.isfinite(v) or v <= 0 for v in values):
-            return None
+            continue
         o,h,l,c,_ = values
         if not l <= min(o,c) <= max(o,c) <= h:
-            return None
+            continue
+        if prior is not None:
+            bar = tuple(values)
+            if prior.setdefault(t, bar) != bar:
+                raise ValueError("Conflicting calibration bar")
         rows.append(o)
+    # Inspect valid bars even after a gap for revisions, but never fill a gap from prior.
+    if len(rows) != required:
+        return None
     return 10000 * (rows[-1]/rows[0] - 1)
 
 
@@ -188,10 +196,13 @@ def observations(snapshots):
     book = Book()
     ordered = sorted(snapshots,key=lambda s: instant(s['observed_at']))
     choices = {}
+    rejected, expected, observed = set(), set(), set()
+    histories = defaultdict(dict)
     for i,first in enumerate(ordered):
         frozen = private_opportunities(first).get("frozen")
         if not frozen or first.get("opportunities",{}).get("frozen") != frozen:
-            book.coverage["not_frozen"] += 1
+            rejected.add((instant(first['observed_at']), first.get('capture_finished_at'),
+                          (first.get('shadow_universe') or {}).get('feed')))
             continue
         feed = first["shadow_universe"]["feed"]
         if feed not in ("iex","sip"):
@@ -200,7 +211,11 @@ def observations(snapshots):
         at = instant(frozen['as_of'])
         if choices.setdefault((feed,at), (close,frozen)) != (close,frozen):
             raise ValueError("Conflicting frozen choice")
-        book.coverage["frozen_snapshots"] = len(choices)
+        # Freeze the denominator before looking for follow-ups. Many snapshots
+        # can cover the same label, but no two partial paths may be spliced.
+        eligible = [(row, h, at + timedelta(minutes=h+10)) for row in frozen['features']
+                    for h in HORIZONS if at + timedelta(minutes=h+10) <= close]
+        expected.update((feed, row['symbol'], at, h) for row, h, _ in eligible)
         for later in ordered[i+1:]:
             if later["session"].get('open') != first["session"]["open"]:
                 continue
@@ -209,17 +224,26 @@ def observations(snapshots):
             end = instant(later['shadow_universe']['as_of'])
             available = instant(later['capture_finished_at'])
             bars = {s:index_bars(v) for s,v in later['shadow_universe']['bars'].items()}
-            for row in frozen['features']:
-                for horizon in HORIZONS:
-                    if at + timedelta(minutes=horizon+10) > min(close,end):
-                        continue
-                    gross = aligned_path(bars.get(row["symbol"],{}),at,horizon)
-                    if gross is None:
-                        book.coverage["incomplete_pairs"] += 1
-                        continue
-                    book.record(feed.upper(),row["symbol"],at,close,row["momentum"],
+            for row, horizon, through in eligible:
+                if through > end:
+                    continue
+                symbol = row['symbol']
+                observed.add((feed, symbol, at, horizon))
+                gross = aligned_path(bars.get(symbol, {}), at, horizon, prior=histories[feed, symbol])
+                if gross is not None:
+                    book.record(feed.upper(),symbol,at,close,row["momentum"],
                                 row["relative_return"],row["efficiency"],horizon,available,gross)
+    book.coverage.update(frozen_snapshots=len(choices), not_frozen=len(rejected),
+                         expected_pairs=len(expected), unobserved_pairs=len(expected - observed),
+                         incomplete_pairs=len(observed) - len(book.rows))
     return book
+
+
+def unique_fields(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate observation field")
+    return result
 
 
 def owner_file(path):
@@ -230,7 +254,7 @@ def owner_file(path):
         if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
                 or meta.st_mode & 0o077 or meta.st_size > 16000000):
             raise ValueError("Unsafe input")
-        return json.load(f)
+        return json.load(f, object_pairs_hook=unique_fields)
 
 
 def report(book, decision_rows=None, *, replay_dir=None, initialize=False):

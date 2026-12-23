@@ -42,6 +42,67 @@ class CalibrationTest(unittest.TestCase):
                 rows[11]['v'] = True
             self.assertEqual(6,len(c.observations([self.a,b]).rows),change)
 
+    def test_coverage_counts_unique_labels_and_recovers_after_a_gap(self):
+        gap = copy.deepcopy(self.b)
+        gap.pop('opportunities')
+        gap['shadow_universe']['bars']['AAA'].pop(11)
+        complete = self.f.snapshot(120)
+        complete.pop('opportunities')
+        partial = c.observations([self.a, gap])
+        repeated = c.observations([gap, self.a, self.a, gap])
+        self.assertEqual(partial.coverage, repeated.coverage)
+        self.assertEqual(3, partial.coverage['incomplete_pairs'])
+        self.assertEqual(6, len(partial.rows))
+        final = c.observations([gap, complete, self.a, gap])
+        self.assertEqual(9, final.coverage['expected_pairs'])
+        self.assertEqual(9, len(final.rows))
+        self.assertEqual(0, final.coverage['incomplete_pairs'])
+        self.assertEqual(0, final.coverage['unobserved_pairs'])
+        self.assertEqual(self.f.t(121), c.stamp(final.rows['IEX','AAA',c.instant(self.f.t(45)),30][1]))
+        self.assertEqual(self.f.t(116), c.stamp(final.rows['IEX','BBB',c.instant(self.f.t(45)),30][1]))
+
+    def test_coverage_excludes_outside_session_and_tracks_missing_followup(self):
+        first = self.f.snapshot(145)
+        early = self.f.snapshot(170)
+        early.pop('opportunities')
+        absent = c.observations([first])
+        self.assertEqual(6, absent.coverage['expected_pairs'])
+        self.assertEqual(6, absent.coverage['unobserved_pairs'])
+        partial = c.observations([first, early])
+        self.assertEqual(3, len(partial.rows))
+        self.assertEqual(3, partial.coverage['unobserved_pairs'])
+        self.assertEqual(0, partial.coverage['incomplete_pairs'])
+
+    def test_revised_intermediate_bar_is_a_conflict_even_with_identical_return(self):
+        later = self.f.snapshot(120)
+        later['shadow_universe']['bars']['AAA'][11]['v'] += 1
+        with self.assertRaisesRegex(ValueError, 'Conflicting calibration bar'):
+            c.observations([self.a, self.b, later])
+        later['shadow_universe']['bars']['AAA'].pop(10)
+        with self.assertRaisesRegex(ValueError, 'Conflicting calibration bar'):
+            c.observations([self.a, self.b, later])
+        later['shadow_universe']['feed'] = 'sip'
+        self.assertEqual(9, len(c.observations([self.a, self.b, later]).rows))
+
+    def test_complementary_partial_followups_do_not_form_one_path(self):
+        later = self.f.snapshot(120)
+        later.pop('opportunities')
+        self.b.pop('opportunities')
+        self.b['shadow_universe']['bars']['AAA'].pop(10)
+        later['shadow_universe']['bars']['AAA'].pop(11)
+        book = c.observations([later, self.a, self.b])
+        self.assertEqual(6, len(book.rows))
+        self.assertEqual(3, book.coverage['incomplete_pairs'])
+        self.assertFalse(any(key[1] == 'AAA' for key in book.rows))
+
+    def test_owner_file_rejects_ambiguous_nested_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/'fixture'
+            file.write_text('{"session":{"open":"a","open":"b"}}')
+            file.chmod(0o600)
+            with self.assertRaises(ValueError):
+                c.owner_file(file)
+
     def test_revised_history_is_a_conflict(self):
         second = self.f.snapshot(120)
         second['shadow_universe']['bars']['AAA'][13]['o'] += .01

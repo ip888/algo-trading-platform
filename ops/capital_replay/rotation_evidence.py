@@ -177,6 +177,32 @@ def lower_bound(daily):
     return sorted(means)[int(len(means)*.05/(len(HYPOTHESES)*len(b.HORIZONS)))]
 
 
+def weakest_third(series):
+    n = len(series)
+    return min(st.mean(series[i*n//3:(i+1)*n//3]) for i in range(3))
+
+
+def symbol_stress(sessions, scenario, hypothesis):
+    """Drop the whole pair on either side, then reweight the surviving sessions equally."""
+    symbols = {s for batch in sessions.values() for x in batch for s in (x['held'], x['target'])}
+    net, advantage = [], []
+    for symbol in symbols:
+        days, differences = [], []
+        for batch in sessions.values():
+            subset = [x[scenario] for x in batch if symbol not in (x['held'], x['target'])]
+            if subset:
+                days.append(st.mean(pair[hypothesis] for pair in subset))
+                differences.append(st.mean(pair[hypothesis] - pair['hold'] for pair in subset))
+        if not days:
+            # No surviving comparison is insufficient evidence on both axes.
+            net.append(0)
+            advantage.append(0)
+        else:
+            net.append(st.mean(days))
+            advantage.append(st.mean(differences))
+    return min(net), min(advantage)
+
+
 def screen(rows, hypothesis, horizon, *, before):
     """Screen one preregistered forward study. No connection to live authorization.
 
@@ -190,8 +216,8 @@ def screen(rows, hypothesis, horizon, *, before):
     sessions = defaultdict(list)
     seen = set()
     until = {}
-    for r in sorted(rows, key=lambda x: (x['day'],x['minute'])):
-        day = date.fromisoformat(r["day"])
+    dated = ((date.fromisoformat(row['day']), row) for row in rows)
+    for day, r in sorted(dated, key=lambda x: (x[0], x[1]['minute'])):
         t, target, held = r["minute"], r["target"], r["held"]
         if (day <= FROZEN_THROUGH or day >= before or day.weekday() >= 5 or type(t) is not int
                 or type(r['deadline']) is not int or not 0 < r['deadline'] <= 390
@@ -228,24 +254,22 @@ def screen(rows, hypothesis, horizon, *, before):
             scores = daily(hypothesis)
             baseline = daily('hold')
             delta = [a-b for a,b in zip(scores, baseline)]
-            # Exclude every symbol in turn, including when it appears on the held side.
-            symbols = {s for batch in sessions.values() for x in batch for s in (x['held'],x['target'])}
-            leave = []
-            for s in symbols:
-                means = []
-                for batch in sessions.values():
-                    subset = [x[k][hypothesis]-x[k]['hold'] for x in batch if s not in (x['held'],x['target'])]
-                    if subset:
-                        means.append(st.mean(subset))
-                leave.append(st.mean(means) if means else 0)
-            blocks = [delta[i*len(delta)//3:(i+1)*len(delta)//3] for i in range(3)]
+            worst_net, worst_advantage = symbol_stress(sessions, k, hypothesis)
+            # The best day or symbol can differ between the cash and HOLD comparisons.
             summary = dict(mean_net=st.mean(scores), mean_advantage=st.mean(delta),
                            lower_advantage=lower_bound(delta), lower_net=lower_bound(scores),
-                           minimum_period=min(map(st.mean,blocks)), without_best_day=(sum(delta)-max(delta))/(len(delta)-1),
-                           worst_symbol_removal=min(leave), drawdown=drawdown(scores),
+                           minimum_period=weakest_third(delta), minimum_net_period=weakest_third(scores),
+                           without_best_day=st.mean(sorted(delta)[:-1]),
+                           without_best_net_day=st.mean(sorted(scores)[:-1]),
+                           worst_symbol_removal=worst_advantage, worst_net_symbol_removal=worst_net,
+                           drawdown=drawdown(scores),
                            baseline_drawdown=drawdown(baseline))
-            if any(summary[field] <= 0 for field in ('lower_net','lower_advantage','minimum_period',
-                                                      'without_best_day','worst_symbol_removal')):
+            if not all(math.isfinite(value) for value in summary.values()):
+                raise ValueError("Nonfinite study statistic")
+            if any(summary[field] <= 0 for field in (
+                    'lower_net', 'lower_advantage', 'minimum_period', 'minimum_net_period',
+                    'without_best_day', 'without_best_net_day', 'worst_symbol_removal',
+                    'worst_net_symbol_removal')):
                 vetoes.add(k + "_insufficient_edge")
             if min(scores) < min(baseline) or summary['drawdown'] > summary['baseline_drawdown']:
                 vetoes.add(k + "_tail_risk")

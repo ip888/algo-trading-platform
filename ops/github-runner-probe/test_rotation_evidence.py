@@ -132,3 +132,66 @@ class ScreenTest(unittest.TestCase):
         for r in rows:
             r['target']='ONLY'
         self.assertIn('normal_insufficient_edge', screen(rows,'switch',30)['blockers'])
+
+    def test_symbol_removal_must_beat_cash_even_when_hold_is_worse(self):
+        for scenario in c.SCENARIOS:
+            with self.subTest(scenario=scenario):
+                rows = example_rows()
+                for i, row in enumerate(rows):
+                    # Only A links the winning pairs. It occurs on both sides.
+                    if i % 4 == 2:
+                        row.update(held='E', target='A')
+                    row[scenario].update(hold=-2, switch=10 if i % 2 == 0 else -1)
+                result = screen(rows, 'switch', 30)
+                self.assertEqual([scenario + '_insufficient_edge'], result['blockers'])
+                stats = result['scenarios'][scenario]
+                self.assertGreater(stats['worst_symbol_removal'], 0)
+                self.assertEqual(-1, stats['worst_net_symbol_removal'])
+
+    def test_one_losing_third_cannot_hide_behind_a_worse_hold(self):
+        rows = example_rows()
+        for i, row in enumerate(rows):
+            row['normal'].update(hold=-2, switch=-1 if 33 <= i < 66 else 10)
+        result = screen(rows, 'switch', 30)
+        self.assertEqual(['normal_insufficient_edge'], result['blockers'])
+        stats = result['scenarios']['normal']
+        self.assertGreater(stats['minimum_period'], 0)
+        self.assertEqual(-1, stats['minimum_net_period'])
+
+    def test_finite_inputs_cannot_pass_with_an_overflowed_bootstrap(self):
+        rows = example_rows()
+        for row in rows:
+            row['double_cost']['switch'] = 1e307
+        with self.assertRaisesRegex(ValueError, 'Nonfinite study statistic'):
+            screen(rows, 'switch', 30)
+
+    def test_iso_spelling_cannot_reorder_a_losing_third(self):
+        rows = example_rows()
+        for i, row in enumerate(rows):
+            row['normal'].update(hold=2 if i else 0, switch=1 if 33 <= i < 66 else 10)
+        canonical = screen(rows, 'switch', 30)
+        self.assertEqual(['normal_insufficient_edge'], canonical['blockers'])
+        for row in rows[::2]:
+            row['day'] = row['day'].replace('-', '')
+        try:
+            c.date.fromisoformat(rows[0]['day'])
+        except ValueError:  # Older interpreters reject compact dates entirely.
+            with self.assertRaises(ValueError):
+                screen(rows, 'switch', 30)
+        else:
+            self.assertEqual(canonical, screen(rows[::-1], 'switch', 30))
+
+    def test_exclusions_keep_equal_day_weights_and_separate_best_days(self):
+        rows = example_rows()
+        rows[0]['normal'].update(hold=10, switch=12)
+        rows[1]['normal'].update(hold=-10, switch=4)
+        extra = dict(rows[0], minute=105, held='E', target='F',
+                     normal=dict(rows[0]['normal'], hold=0, switch=4))
+        result = screen(rows + [extra], 'switch', 30)
+        self.assertEqual((100, 101), (result['sessions'], result['decisions']))
+        stats = result['scenarios']['normal']
+        # First day wins on net, second on advantage. Remove each independently.
+        self.assertAlmostEqual((4 + 98*2)/99, stats['without_best_net_day'])
+        self.assertAlmostEqual((3 + 98*2)/99, stats['without_best_day'])
+        # Dropping A leaves the extra pair on day one and 50 odd days.
+        self.assertAlmostEqual((4 + 4 + 49*2)/51, stats['worst_net_symbol_removal'])

@@ -39,6 +39,12 @@ Run privately with `python3 ops/capital_replay/rotation_evidence.py --forward st
 
 The study producer must verify completeness, calendar, disjoint training/label intervals, exposure limits, forecast provenance and execution evidence independently. Encrypted B snapshots alone lack this full contract. They must never be automatically relabeled as verified trials. The screen excludes development dates through December 23, 2026 and incomplete days. Require 60 distinct eligible sessions and 100 distinct decisions for that hypothesis. Reject repeated symbols or overlapping labels, compare with hold and cash, split chronologically into thirds, stress costs and delay, remove the best day and each symbol, and estimate lower bounds with five-session resampling and a nine-comparison adjustment. Daily cumulative score drawdown is a diagnostic rather than realized intraday account drawdown. Further parameter trials would require separate multiplicity controls. A favorable screen qualifies for review only. It always returns activation false.
 
+### Robustness against both benchmarks
+
+The original screen could accept an alternative that beat HOLD while losing to cash in one third or after one instrument was removed. For every scenario, require strictly positive daily means against both cash and HOLD in each chronological third, after removing the best day for each comparison, and after excluding each instrument from both sides of every pair. Recompute equal-weight daily means over surviving pairs. No surviving days fails the screen. Parse dates before sorting to keep equivalent ISO spellings in chronological order. Reject nonfinite summary statistics.
+
+The original relative fields remain available. The cash comparisons add `minimum_net_period`, `without_best_net_day` and `worst_net_symbol_removal`. The two best days may differ. Local synthetic checks used a separate exact-fraction calculation across all three horizons, hypotheses and scenarios. All 162 comparisons matched within numerical tolerance. These are arithmetic checks only. They add zero forward decisions and do not verify the producer or the completeness of any export.
+
 ## Forecast calibration v1
 
 Run from the repository root on a JDK 21+ and Python 3.11+ host. The offline adapter compiles the same Java estimator used in the proposal tests. The source tapes and the private archive stay outside this repository.

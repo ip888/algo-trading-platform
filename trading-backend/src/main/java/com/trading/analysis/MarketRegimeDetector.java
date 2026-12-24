@@ -421,14 +421,7 @@ public class MarketRegimeDetector {
             // Never substitute an older bar for malformed or future data. A proxy
             // remains a proxy and cannot supply an absolute VIX or an execution price.
             var bars = client.getBars("VIXY", "1Min", 1);
-            if (bars == null || bars.size() != 1) return null;
-            var bar = bars.getFirst();
-            if (LiveBarQuality.assess(bar, now) != LiveBarQuality.FRESH
-                    || bar.timestamp().getNano() != 0 || bar.timestamp().getEpochSecond() % 60 != 0
-                    || bar.timestamp().isAfter(now.minusSeconds(60)) || bar.volume() <= 0
-                    || !(bar.low() > 0 && bar.low() <= Math.min(bar.open(), bar.close())
-                        && Double.isFinite(bar.high()) && bar.high() >= Math.max(bar.open(), bar.close()))) return null;
-            return bar;
+            return LiveBarQuality.completedMinute(bars, now);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return null;

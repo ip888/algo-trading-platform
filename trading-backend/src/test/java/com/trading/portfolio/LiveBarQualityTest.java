@@ -95,4 +95,42 @@ class LiveBarQualityTest extends ProfileManagerTestBase {
             assertNotNull(db.getBrokerEntryIntent("alpaca", "QQQ"));
         }
     }
+
+    @Test void staleAndMissingQuotesCanRecoverOncePerSymbolWithinCycleBudget() throws Exception {
+        setUpCommon();
+        Instant minute = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MINUTES).minusSeconds(60);
+        var stale = at(minute.minusSeconds(600));
+        var recent = at(minute);
+        when(mockClient.getLatestBar("A")).thenReturn(Optional.of(stale));
+        when(mockClient.getLatestBar("B")).thenReturn(Optional.empty());
+        when(mockClient.getLatestBar("C")).thenReturn(Optional.of(stale));
+        when(mockClient.getBars("A", "1Min", 1)).thenReturn(List.of(recent));
+        when(mockClient.getBars("B", "1Min", 1)).thenReturn(List.of(recent));
+        assertSame(stale, profileManager.scanBar("A", true).orElseThrow());
+        assertSame(recent, profileManager.scanBar("A", false).orElseThrow());
+        assertSame(recent, profileManager.scanBar("B", false).orElseThrow());
+        assertSame(stale, profileManager.scanBar("C", false).orElseThrow());
+        verify(mockClient, times(2)).getBars(anyString(), eq("1Min"), eq(1));
+        assertEquals(List.of("SCAN_MINUTE_RECOVERED", "SCAN_MINUTE_RECOVERED"), getField("reasons"));
+    }
+
+    @Test void failedRecoveryAndInvalidInputsRemainRejected() throws Exception {
+        setUpCommon();
+        var now = Instant.now();
+        var future = at(now.plusSeconds(300));
+        var stale = at(now.minusSeconds(600));
+        when(mockClient.getLatestBar("A")).thenReturn(Optional.of(future)).thenReturn(Optional.of(stale));
+        when(mockClient.getBars("A", "1Min", 1)).thenThrow(new IllegalStateException("fixture"));
+        assertSame(future, profileManager.scanBar("A", false).orElseThrow());
+        assertSame(stale, profileManager.scanBar("A", false).orElseThrow());
+        verify(mockClient, times(1)).getBars("A", "1Min", 1);
+        var end = now.truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
+        assertNotNull(completedMinute(List.of(at(end.minusSeconds(300))), end));
+        assertNull(completedMinute(List.of(at(end.minusSeconds(360))), end));
+        assertNull(completedMinute(List.of(at(end.minusSeconds(61))), end));
+        assertNull(completedMinute(List.of(at(end)), end));
+        assertNull(completedMinute(List.of(at(end.minusSeconds(60)), at(end.minusSeconds(120))), end));
+        assertNull(completedMinute(List.of(new Bar(end.minusSeconds(60), 5, 6, 4, 7, 2)), end));
+        assertNull(completedMinute(List.of(new Bar(end.minusSeconds(60), 5, 6, 4, 5, 0)), end));
+    }
 }

@@ -21,6 +21,9 @@ public final class SessionDiagnostics {
     private static final Set<String> BUY_REGIME_STOPS = Set.of("BUY_REGIME_UNKNOWN",
         "BUY_REGIME_EXIT_ONLY", "BUY_RECHECK_UNKNOWN", "BUY_RECHECK_EXIT_ONLY", "BUY_RECHECK_CHANGED");
 
+    private static final Set<String> SIZE_LIMITS = Set.of("SIZE_BASE", "SIZE_BEAR_STREAK", "SIZE_ADAPTIVE",
+        "SIZE_BUYING_POWER", "SIZE_ANOMALY", "SIZE_PREDICTOR", "SIZE_ATR", "SIZE_PARITY", "SIZE_TIER", "SIZE_AFTERNOON");
+
     private static final Set<String> REASONS = Set.of("BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
         "DB_OPEN", "OFF_TARGET", "ENTRY_CAP", "POSITION_CAP", "EXISTING_POSITION", "SCALP_ONLY",
         "EOD_ENTRY_WINDOW", "PAUSED", "PENDING_BUY", "ENTRY_FILTER", "SIZING", "FRACTIONAL",
@@ -71,13 +74,19 @@ public final class SessionDiagnostics {
         var rejects = new TreeMap<String,Integer>();
         var regimeInputs = new TreeMap<String,Integer>();
         var buyRegimeStops = new TreeMap<String,Integer>();
+        var fractionalLimits = new TreeMap<String,Integer>();
+        int recoveredMinutes = 0;
         for (var row : details) {
             buys += row.buys();
             sells += row.sells();
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
-                if (REGIME_INPUTS.contains(code)) {
+                if (SIZE_LIMITS.contains(code)) {
+                    fractionalLimits.merge(code, 1, Integer::sum);
+                } else if ("SCAN_MINUTE_RECOVERED".equals(code)) {
+                    recoveredMinutes++;
+                } else if (REGIME_INPUTS.contains(code)) {
                     regimeInputs.merge(code, 1, Integer::sum);
                 } else if (BUY_REGIME_STOPS.contains(code)) {
                     buyRegimeStops.merge(code, 1, Integer::sum);
@@ -140,6 +149,8 @@ public final class SessionDiagnostics {
         result.put("rejections", rejects);
         result.put("regimeScanWarnings", regimeInputs);
         result.put("buyRegimeStops", buyRegimeStops);
+        result.put("fractionalLimits", fractionalLimits);
+        result.put("recoveredMinutes", recoveredMinutes);
         result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));
         result.put("entryObservation", entryObservation);
         // This GET endpoint is anonymous. Even ratios or coarse utilization bands are

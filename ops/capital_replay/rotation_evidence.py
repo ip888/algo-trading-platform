@@ -203,19 +203,52 @@ def symbol_stress(sessions, scenario, hypothesis):
     return min(net), min(advantage)
 
 
-def screen(rows, hypothesis, horizon, *, before):
+def decision_key(row):
+    return (date.fromisoformat(row['day']), row['minute'], row['deadline'], row['held'], row['target'])
+
+
+def expected_decisions(roster, hypothesis, horizon, rows):
+    """Check scope and index the independent, outcome-free opportunity list."""
+    version = roster.get('policy_version')
+    if (set(roster) != {'schema','policy_version','hypothesis','horizon','decisions'}
+            or roster['schema'] != 'rotation_roster_v1' or roster['hypothesis'] != hypothesis
+            or type(roster['horizon']) is not int or roster['horizon'] != horizon
+            or not isinstance(version,str) or not version.strip()
+            or any(row.get('policy_version') != version for row in rows)
+            or not isinstance(roster['decisions'],list)):
+        raise ValueError("Invalid roster scope")
+    expected = Counter()
+    for item in roster['decisions']:
+        if (set(item) != {'day','minute','deadline','held','target'}
+                or type(item['minute']) is not int or type(item['deadline']) is not int
+                or not isinstance(item['held'],str) or not isinstance(item['target'],str)):
+            raise ValueError("Invalid roster entry")
+        expected[decision_key(item)] += 1
+    return expected
+
+
+def screen(rows, hypothesis, horizon, *, before, roster=None):
     """Screen one preregistered forward study. No connection to live authorization.
 
     Each row is one non-overlapping, fully observed opportunity with all arms
     and scenarios in net basis points. Missing or invalid rows block review.
     A trusted caller must supply the complete set and verify source provenance.
     """
-    if hypothesis not in HYPOTHESES or horizon not in b.HORIZONS:
+    if hypothesis not in HYPOTHESES or type(horizon) is not int or horizon not in b.HORIZONS:
         raise ValueError("Unknown hypothesis")
     vetoes = set()
+    rows = list(rows)
+    expected = None
+    if roster is None:
+        vetoes.add("missing_roster")
+    else:
+        expected = expected_decisions(roster, hypothesis, horizon, rows)
+        if any(n != 1 for n in expected.values()) or expected != Counter(map(decision_key, rows)):
+            vetoes.add("roster_mismatch")
     sessions = defaultdict(list)
     seen = set()
     until = {}
+    deadlines = {}
     dated = ((date.fromisoformat(row['day']), row) for row in rows)
     for day, r in sorted(dated, key=lambda x: (x[0], x[1]['minute'])):
         t, target, held = r["minute"], r["target"], r["held"]
@@ -225,10 +258,14 @@ def screen(rows, hypothesis, horizon, *, before):
                 or any(type(s) is not str or not s.isascii() or not s.isalpha() or not s.isupper()
                        for s in (held,target)) or held == target
                 or r.get('forward') is not True or r.get('complete') is not True
-                or r.get('horizon') != horizon or r.get('risk_within_limits') is not True
+                or type(r.get('horizon')) is not int or r['horizon'] != horizon
+                or r.get('risk_within_limits') is not True
                 or r.get('held_out') is not True or r.get('calendar_verified') is not True
                 or r.get('execution_verified') is not True):
             vetoes.add("unverified_input")
+            continue
+        if deadlines.setdefault(day,r['deadline']) != r['deadline']:
+            vetoes.add("inconsistent_deadline")
             continue
         if (day,target) in seen or (day,held) in seen or t < until.get(day,0):
             vetoes.add("repeated_or_overlapping")
@@ -246,6 +283,7 @@ def screen(rows, hypothesis, horizon, *, before):
     if len(sessions) < 60:
         vetoes.add("under_60_sessions")
     report = dict(hypothesis=hypothesis, horizon=horizon, sessions=len(sessions), decisions=n,
+                  expected_decisions=None if expected is None else len(expected),
                   activation=False, scenarios={})
     if not vetoes:
         for k in SCENARIOS:
@@ -278,13 +316,15 @@ def screen(rows, hypothesis, horizon, *, before):
     return report
 
 
-def review_document(document, before):
+def review_document(document, before, *, roster=None):
     # This is an offline trust boundary. A user-supplied flag cannot authorize production.
     if (document.get("schema") != "rotation_forward_v1" or document.get("complete_export") is not True
-            or not isinstance(document.get("rows"),list) or not document.get("policy_version")
+            or not isinstance(document.get("rows"),list)
+            or not isinstance(document.get("policy_version"),str) or not document["policy_version"].strip()
             or any(row.get("policy_version") != document["policy_version"] for row in document["rows"])):
         raise ValueError("invalid study provenance")
-    return screen(document["rows"], document["hypothesis"], document["horizon"], before=before)
+    return screen(document["rows"], document["hypothesis"], document["horizon"], before=before,
+                  roster=roster)
 
 
 def unique_keys(items):
@@ -298,13 +338,17 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("folder", type=Path, nargs="?")
     source.add_argument("--forward", type=Path)
+    parser.add_argument("--roster", type=Path, help="Separate pre-outcome decision list for --forward")
     parser.add_argument("--step", type=int, choices=(1,5), default=5)
     parser.add_argument("--bps", type=int, default=10)
     args = parser.parse_args()
+    if args.roster and not args.forward:
+        parser.error("--roster requires --forward")
     try:
         if args.forward:
             doc = json.loads(args.forward.read_text(), object_pairs_hook=unique_keys)
-            result = review_document(doc,datetime.now(ZoneInfo("America/New_York")).date())
+            roster = json.loads(args.roster.read_text(), object_pairs_hook=unique_keys) if args.roster else None
+            result = review_document(doc,datetime.now(ZoneInfo("America/New_York")).date(),roster=roster)
         else:
             result = study(args.folder,args.step,args.bps)
         print(json.dumps(result, sort_keys=True, allow_nan=False))

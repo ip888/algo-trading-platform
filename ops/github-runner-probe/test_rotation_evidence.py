@@ -83,8 +83,71 @@ def example_rows():
     return rows
 
 
+def synthetic_roster(rows, hypothesis='switch', horizon=30):
+    # Test fixtures only. Real rosters must come from the pre-outcome record.
+    return dict(schema='rotation_roster_v1', policy_version='test', hypothesis=hypothesis,
+                horizon=horizon, decisions=[{k: r[k] for k in ('day','minute','deadline','held','target')}
+                                             for r in rows])
+
+
 def screen(rows,hypothesis,horizon):
-    return c.screen(rows,hypothesis,horizon,before=c.date(2027,12,31))
+    return c.screen(rows,hypothesis,horizon,before=c.date(2027,12,31),
+                    roster=synthetic_roster(rows,hypothesis,horizon))
+
+
+class ExportTest(unittest.TestCase):
+    def setUp(self):
+        self.before = c.date(2027,12,31)
+        self.rows = example_rows()
+        self.doc = dict(schema='rotation_forward_v1',policy_version='test',complete_export=True,
+                        rows=self.rows,hypothesis='switch',horizon=30)
+        self.roster = synthetic_roster(self.rows)
+
+    def test_complete_flag_alone_cannot_qualify(self):
+        result = c.review_document(self.doc,self.before)
+        self.assertFalse(result['eligible_for_review'])
+        self.assertIn('missing_roster',result['blockers'])
+        self.assertFalse(result['activation'])
+
+    def test_omission_insertion_substitution_and_repeat_block_review(self):
+        extra = dict(self.rows[0],minute=105,held='E',target='F')
+        full = synthetic_roster(self.rows + [extra])
+        changed = [dict(self.rows[0],target='E')] + self.rows[1:]
+        repeated = dict(self.roster,decisions=self.roster['decisions']*2)
+        for rows, roster in [(self.rows,full), (self.rows+[extra],self.roster),
+                             (changed,self.roster), (self.rows,repeated),
+                             (self.rows+[self.rows[0]],self.roster)]:
+            result = c.review_document(dict(self.doc,rows=rows),self.before,roster=roster)
+            self.assertIn('roster_mismatch',result['blockers'])
+            self.assertFalse(result['eligible_for_review'])
+            self.assertFalse(result['scenarios'])
+
+    def test_matched_export_is_order_independent_and_does_not_echo_roster(self):
+        self.rows.reverse()
+        result = c.review_document(self.doc,self.before,roster=self.roster)
+        self.assertTrue(result['eligible_for_review'])
+        self.assertEqual(100,result['expected_decisions'])
+        self.assertFalse(result['activation'])
+        self.assertNotIn("'held'",str(result))
+        self.assertNotIn("'target'",str(result))
+
+    def test_policy_version_is_a_nonempty_string(self):
+        for top,row in [(1,True), (' ', ' '), (True,1)]:
+            with self.assertRaises(ValueError):
+                c.review_document(dict(self.doc,policy_version=top,
+                                       rows=[dict(r,policy_version=row) for r in self.rows]),self.before)
+
+    def test_contradictory_deadlines_fail_even_with_matching_roster(self):
+        self.rows.append(dict(self.rows[0],minute=105,held='E',target='F',deadline=390))
+        result = c.review_document(self.doc,self.before,roster=synthetic_roster(self.rows))
+        self.assertIn('inconsistent_deadline',result['blockers'])
+        self.assertFalse(result['eligible_for_review'])
+
+    def test_invalid_scope_or_outcomes_in_roster_rejected(self):
+        for change in (dict(schema='other'),dict(hypothesis='exit_only'),dict(horizon=15),
+                       dict(horizon=30.0),dict(policy_version='changed'),dict(decisions=self.rows)):
+            with self.assertRaises(ValueError):
+                c.review_document(self.doc,self.before,roster=dict(self.roster,**change))
 
 
 class ScreenTest(unittest.TestCase):

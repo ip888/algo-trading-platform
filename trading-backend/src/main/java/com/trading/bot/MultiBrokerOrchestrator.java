@@ -279,6 +279,23 @@ public final class MultiBrokerOrchestrator {
             threads.add(t);
         }
 
+        // Read-only observer on its own thread. No client, database or trading callback.
+        Thread observation = null;
+        if (entries.size() == 1 && "alpaca".equalsIgnoreCase(entries.get(0).brokerName())) {
+            var profile = entries.get(0).manager();
+            try {
+                observation = com.trading.portfolio.RotationSession.start(
+                        profile::cachedObservationClose, profile::getLatestTargetSymbolsSnapshot,
+                        symbol -> ProfileManager.recentScanPrice(symbol).map(b ->
+                                new com.trading.portfolio.RotationSession.Minute(
+                                        b.timestamp(),b.open(),b.high(),b.low(),b.close(),b.volume())),
+                        coverage -> logger.info("Release C observation {}",coverage),
+                        () -> logger.warn("Release C observation incomplete"));
+                logger.info("Release C cache observer started, order execution disabled for C");
+            } catch (RuntimeException unavailable) {
+                logger.warn("Release C observer unavailable");
+            }
+        }
         for (Thread t : threads) {
             try {
                 t.join();
@@ -286,6 +303,7 @@ public final class MultiBrokerOrchestrator {
                 Thread.currentThread().interrupt();
             }
         }
+        if (observation != null) observation.interrupt();
         logger.info("MultiBrokerOrchestrator: all broker threads exited");
     }
 

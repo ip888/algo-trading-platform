@@ -196,7 +196,14 @@ public class ProfileManager implements Runnable {
     record EodSession(Instant open, Instant close, Instant deadline) {}
     // Profile-thread-owned calendar cache. Null = unknown; Optional.empty = confirmed closed date.
     private java.time.LocalDate eodCalendarDate;
-    private Optional<EodSession> eodCalendar;
+    private volatile Optional<EodSession> eodCalendar;
+
+    /** Read the existing calendar snapshot without starting a calendar or broker request. */
+    public Optional<Instant> cachedObservationClose(Instant now) {
+        var cached = eodCalendar;
+        if (cached == null) return Optional.empty();
+        return cached.filter(s -> !now.isBefore(s.open()) && now.isBefore(s.close())).map(EodSession::close);
+    }
     private Instant nextEodCalendarAttempt;
     private Instant eodClockValidUntil;
     private Instant eodClockClose;

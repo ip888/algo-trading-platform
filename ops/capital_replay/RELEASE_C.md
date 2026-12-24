@@ -2,7 +2,15 @@
 
 ## Delivery boundary
 
-This branch contains a pure Java proposal engine, an offline stress study of the four B actions and a forward evidence screen. There is no registration in ProfileManager, workflow change, broker adapter, credential access, new database table or order submission. No production flag can enable trading from this branch. The previous weekly drift report remains separate.
+This branch contains a pure Java proposal engine, an offline stress study of the four B actions, a forward evidence screen and a session observer. The order path does not call the proposal engine. No workflow change, broker adapter, credential access, database change or order submission is included. No production flag can enable trading from C. The weekly drift report remains separate.
+
+## Session observer
+
+The single Alpaca orchestrator starts a separate virtual thread after the profile launches. It reads the existing cached session and scan data every ten seconds. The profile exposes its immutable calendar snapshot through a read-only accessor. No additional calendar or market request runs. A missing calendar or a closed session yields no sample. The observer has no order, funding or position interface.
+
+Each five-minute boundary gets at most one aggregate starting 45 seconds later. Require 30 consecutive completed minutes for each signal and both benchmarks. Compare six five-minute closes with the start of the path. Count coverage, positive excess with positive momentum, estimates, matured and missing outcomes, conflicts and forecasts with lower absolute error than zero. Empty coverage is neither HOLD nor evidence that trading is unavailable. Unobserved symbols and sparse scans may prevent calibration altogether.
+
+Keep the cache feed separate from IEX, SIP and development tapes. Freeze 15, 30 and 60 minute estimates before outcomes arrive. Require complete future bars through maturity. Retain in-process daily group means for up to 90 calendar days and exclude sessions with conflicting bars from future fits. Restart discards this state. Require at least 20 prior dates per group before scoring. These are proxy labels, with no execution evidence or independent trials. Only counts reach the logger. Review actual in-session coverage separately from deployment health.
 
 ## Decision contract
 

@@ -17,7 +17,7 @@ public final class RotationCalibration {
     private static final int MIN_DAYS = 20;
     private static final int PRIOR_DAYS = 20;
 
-    public enum Feed { DEVELOPMENT, IEX, SIP }
+    public enum Feed { DEVELOPMENT, IEX, SIP, SCAN_CACHE }
     public record Signal(Feed feed, String symbol, Instant at, Instant close,
                          double momentum, double excess, double efficiency) {
         public Signal {

@@ -5,7 +5,7 @@ import java.util.*;
 import static com.trading.portfolio.CapitalRotation.*;
 import static com.trading.portfolio.RotationMarket.*;
 
-/** Profile-thread confined. Lost state can only abandon a proposed replacement. */
+/** Models handoff in offline replay. A restarted simulation has no replacement ticket. */
 final class RotationDesk {
     private Map<String,Snapshot> previous = Map.of();
     private Instant last;
@@ -32,7 +32,12 @@ final class RotationDesk {
             return;
         }
         var p=waiting.exit();
-        receipt=new Sale(owner,p.decisionId(),lot,p.symbol(),Phase.FILLED,shares,0,fill,true);
+        var confirmed=new Sale(owner,p.decisionId(),lot,p.symbol(),Phase.FILLED,shares,0,fill,true);
+        if (receipt!=null && !receipt.equals(confirmed)) {
+            abandon();
+            return;
+        }
+        receipt=confirmed;
     }
     private String owner;
     record Decision(Proposal proposal,Pending ticket) {}

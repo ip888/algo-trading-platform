@@ -816,222 +816,7 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private final RotationDesk rotation = new RotationDesk();
-    private volatile Set<String> rotationUniverse = Set.of();
-    private volatile RotationFeed rotationFeed;
-    private Map<String,Bar> rotationBuys;
-    private boolean rotationCommitted;
-    private Instant evaluatedWindow;
-
-    public Thread startRotationFeed(com.trading.api.AlpacaClient data) {
-        if (testSimulator!=null || !profile.isMainProfile() || !"alpaca".equals(brokerName)
-                || !client.hasDurableSellSafety() || !config.isEodExitEnabled()) return null;
-        var feed=new RotationFeed(data,()->rotationUniverse,this::cachedObservationClose,
-                status->logger.info("ABC market {}",status));
-        rotationFeed=feed;
-        return feed.start();
-    }
-
-    private RotationMarket.Book rotationBook(List<String> targets,Collection<String> active) {
-        var feed=rotationFeed;
-        if (feed==null) return null;
-        var all=new TreeSet<>(targets);
-        all.addAll(active);
-        rotationUniverse=Set.copyOf(all);
-        var now=Instant.now();
-        return cachedObservationClose(now).map(close -> feed.read(now,close,rotationUniverse)).orElse(null);
-    }
-
-    private boolean canRotate(MarketRegime regime) {
-        return !entryRegimeUnknown && regime!=null && regime!=MarketRegime.HIGH_VOLATILITY
-                && !coverUnknown && !riskScanIncomplete && !unverifiedSubmission && symbolErrors==0
-                && !com.trading.bot.TradingBot.isEmergencyTriggered()
-                && !com.trading.bot.TradingBot.isTradingPaused() && !com.trading.bot.TradingBot.isHeartbeatPaused()
-                && riskGate.urgentExitQueue().isEmpty() && riskGate.pendingExitOrders().isEmpty()
-                && riskGate.pendingBuySymbols().isEmpty() && !isAnyCircuitBreakerTripped()
-                && riskGate.staticPdtBlockedUntil()<=System.currentTimeMillis()
-                && config.isCircuitBreakerEnabled() && riskGate.circuitBreakers().get(brokerName)!=null
-                && database.rotationJournalsClear() && isGoodEntryTime() && guardedRegularMarketOpen();
-    }
-
-    private double rotationQuote(String symbol, boolean buy) {
-        var q=client.latestExitQuote(symbol);
-        if (!symbol.equals(q.path("symbol").textValue())) throw new IllegalStateException();
-        var row=q.path("quote");
-        var age=Duration.between(Instant.parse(row.path("t").asText()),Instant.now());
-        double bid=accountAmount(row,"bp"),ask=accountAmount(row,"ap");
-        if (age.isNegative() || age.compareTo(Duration.ofSeconds(2))>0 || !(bid>0 && ask>=bid)
-                || !Double.isFinite(ask) || !(accountAmount(row,"as")>0 && accountAmount(row,"bs")>0)
-                || (ask/bid-1)*10000>RotationMarket.COST) throw new IllegalStateException();
-        return buy?ask:bid;
-    }
-
-    List<CapitalRotation.Holding> rotationHoldings(RotationMarket.Book book,double equity) {
-        var positions=client.getPositions();
-        var orders=client.getOpenOrders(null);
-        var lots=database.openReconciliationLots(brokerName);
-        if (positions==null || orders==null || !orders.isArray() || orders.size()>=500
-                || orders.size()!=2*lots.size() || positions.size()!=lots.size()
-                || portfolio.getActivePositionCount()!=lots.size()
-                || (!positions.isEmpty() && inspectStops(positions,()->orders)!=StopCheck.OBSERVED))
-            throw new IllegalStateException();
-        var ids=new HashSet<String>();
-        for (var order:orders) {
-            String id=order.path("id").textValue();
-            if (id==null || id.isBlank() || !ids.add(id) || !"sell".equals(order.path("side").textValue())
-                    || !Set.of("new","accepted").contains(order.path("status").asText())
-                    || accountAmount(order,"filled_qty")!=0) throw new IllegalStateException();
-        }
-        var held=new ArrayList<CapitalRotation.Holding>();
-        for (var lot:lots) {
-            String s=lot.symbol();
-            var local=portfolio.getPosition(s).orElseThrow();
-            var pos=positions.stream().filter(v->s.equals(v.symbol())).findFirst().orElseThrow();
-            double qty=lot.quantity();
-            if (!(qty>0 && qty<=Integer.MAX_VALUE && qty==Math.rint(qty)) || qty!=pos.quantity()
-                    || qty!=local.quantity() || lot.price()!=pos.avgEntryPrice() || lot.price()!=local.entryPrice()
-                    || !local.entryTime().equals(lot.entryTime()) || lot.alreadySold()!=0
-                    || lot.observedTargetId()!=null || lot.exitClientId()!=null || !isCanonicalBuyIdentity(lot.entryClientId())
-                    || !com.trading.monitoring.PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(
-                            orders,s,qty,local.stopLoss())) throw new IllegalStateException();
-            var legs=new HashSet<String>();
-            for (var order:orders) if (s.equals(order.path("symbol").asText())) {
-                if (accountAmount(order,"qty")!=qty || !legs.add(order.path("type").asText())) throw new IllegalStateException();
-            }
-            if (!legs.equals(Set.of("limit","stop"))) throw new IllegalStateException();
-            double mark=rotationQuote(s,false);
-            if (ExitEvaluator.breached(local,mark,config.getMaxLossPercent())) throw new IllegalStateException();
-            boolean allowed=local.getHoursHeld()>=Math.max(1,config.getMinHoldTimeHours())
-                    && pdtProtection.canTrade(s,true,equity)
-                    && !(local.getLossPercent(mark)>0 && local.getLossPercent(mark)<config.getBreakevenTriggerPercent());
-            held.add(new CapitalRotation.Holding(s,Long.toString(lot.id()),lot.entryTime(),(int)qty,
-                    mark,book.forecast(s).orElseThrow(),allowed));
-        }
-        return held;
-    }
-    static Instant rotationCutoff(EodSession session,int leadMinutes) {
-        return session.deadline().minusSeconds(Math.max(1,leadMinutes*60L));
-    }
-
-    private record RotationBuy(String symbol,int shares,double limit,Instant until) {}
-    private RotationBuy rotationBuy;
-
-    private void evaluateRotation(RotationMarket.Book book, Map<String,Bar> buys,
-                                  MarketRegime regime,double vix,String prefix) throws Exception {
-        if (!canRotate(regime) || !book.current(Instant.now(),book.close())) return;
-        var session=calendarForEod(Instant.now()).orElseThrow();
-        var cutoff=rotationCutoff(session,config.getMainEodEntryCutoffMinutes());
-        if (!session.close().equals(book.close()) || !Instant.now().isBefore(cutoff)
-                || !book.at().plusSeconds(2400).isBefore(session.deadline())) return;
-        var account=client.getAccount();
-        if (!accountCanEnter(account) || !sessionRiskAccountId.equals(account.path("id").textValue())
-                || reconciledInventory==null || reconciledInventory.size()!=portfolio.getActivePositionCount()) return;
-        double eq=accountAmount(account,"equity"), power=accountAmount(account,"buying_power");
-        if (portfolioRiskManager.shouldHaltTrading(eq) || riskManager.shouldHaltTrading(eq)) return;
-        var held=rotationHoldings(book,eq);
-        int slots=config.getEffectiveMaxPositions(vix)-held.size();
-        if (slots<0 || (held.isEmpty() && !rotation.reserved(Instant.now()))) return;
-        for (var h:held) {
-            if (reconciledInventory.stream().noneMatch(p -> p.isConfirmedLong() && h.symbol().equals(p.symbol())
-                    && p.quantity()==h.shares())) return;
-        }
-        var funds=new CapitalRotation.Funds(eq,accountAmount(account,"cash"),power,
-                accountAmount(account,"non_marginable_buying_power"),config.getSmartCapitalReservePercent(),slots);
-        var choices=new ArrayList<CapitalRotation.Candidate>();
-        for (var symbol:buys.keySet()) {
-            var signal=book.signals().get(symbol);
-            if (signal==null || !RotationMarket.positive(signal)) continue;
-            if (portfolio.getPosition(symbol).isPresent() || database.hasOpenTrade(symbol,brokerName)) return;
-            var forecast=book.forecast(symbol).orElseThrow();
-            var bar=buys.get(symbol);
-            if (!LiveBarQuality.usable(bar)) return;
-            double ask=rotationQuote(symbol,true);
-            if (Math.abs(ask/bar.close()-1)*10000>RotationMarket.COST) return;
-            double price=BigDecimal.valueOf(ask).setScale(2,java.math.RoundingMode.CEILING).doubleValue();
-            if (price<1 || !entryEvaluator.eligibleAfterOneSale(symbol,price,eq,vix,regime,prefix)) continue;
-            // Risk preview only. Sale proceeds never enter Funds, the actual sizing path or the BUY intent.
-            var sizing=positionSizer.evaluate(symbol,price,eq,eq,vix,regime,null,prefix);
-            if (!(sizing instanceof PositionSizer.Sized sized)) continue;
-            int maximum=(int)Math.floor(sized.quantity()),minimum=(int)Math.ceil(10/price);
-            if (maximum<minimum) continue;
-            double correlation=getMaxCorrelation(symbol);
-            if (!(correlation>=0 && correlation<=1)) return;
-            choices.add(new CapitalRotation.Candidate(symbol,price,maximum,minimum,forecast,RotationMarket.COST,
-                    correlation*RotationMarket.COST,true));
-        }
-        var now=Instant.now();
-        if (!book.current(now,session.close()) || !canRotate(regime)) return;
-        // The holdings builder requires complete, linked, protected inventory and fresh
-        // narrow quotes. Re-check the external vetoes after the potentially slow previews.
-        boolean journals=database.rotationJournalsClear();
-        var safety=new CapitalRotation.Safety(!entryRegimeUnknown && regime!=MarketRegime.HIGH_VOLATILITY,
-                accountCanEnter(account) && isGoodEntryTime(),!coverUnknown,
-                reconciledInventory!=null && reconciledInventory.size()==held.size(),journals,
-                riskGate.urgentExitQueue().isEmpty() && now.isBefore(cutoff),
-                journals && riskGate.pendingExitOrders().isEmpty(),
-                !unverifiedSubmission && riskGate.pendingBuySymbols().isEmpty() && !riskScanIncomplete,
-                held.stream().allMatch(h->h.outlook().exitCostBps()==RotationMarket.COST)
-                    && choices.stream().allMatch(c->c.entryCostBps()==RotationMarket.COST));
-        var frame=new CapitalRotation.Frame(sessionRiskAccountId,now,book.at(),cutoff,session.deadline(),
-                Duration.ofMinutes(RotationMarket.HORIZON),
-                safety,funds);
-        boolean replacing=rotation.reserved(now);
-        var decision=rotation.decide(frame,held,choices);
-        if (decision.isEmpty()) return;
-        var d=decision.get();
-        var p=d.proposal();
-        logger.info("ABC decision {} reason={}",p.action(),p.reason());
-        if (replacing) rotationCommitted=true;
-        if (p.action()==CapitalRotation.Action.HOLD || p.action()==CapitalRotation.Action.STAY_IN_CASH
-                || p.action()==CapitalRotation.Action.WAIT_FOR_RECONCILIATION) return;
-        var until=book.at().plusSeconds(60);
-        if (cutoff.isBefore(until)) until=cutoff;
-        if (!canRotate(regime) || !entryRegimeStillValid(regime,vix) || !Instant.now().isBefore(until)) return;
-        rotationCommitted=true;
-        if (!database.claimRotationWindow(book.at())) return;
-        switch (p.action()) {
-            case ADD_FROM_CASH, REPLACEMENT_FROM_REFRESHED_CASH -> {
-                var selected=choices.stream().filter(c->c.symbol().equals(p.symbol())).findFirst().orElseThrow();
-                var bar=buys.get(p.symbol());
-                if (bar==null || !LiveBarQuality.usable(bar) || p.shares()>selected.approvedShares()
-                        || !canRotate(regime) || portfolio.getPosition(p.symbol()).isPresent()) return;
-                rotationBuy=new RotationBuy(p.symbol(),p.shares(),selected.limit(),until);
-                try { handleBuy(p.symbol(),bar,eq,power,vix,regime,prefix); }
-                finally { rotationBuy=null; }
-            }
-            case EXIT_ONLY, EXIT_FOR_SWITCH -> {
-                var lot=held.stream().filter(h->h.symbol().equals(p.symbol())).findFirst().orElseThrow();
-                if (!lot.discretionaryExitPermitted() || lot.shares()!=p.shares()) return;
-                synchronized (ProtectedExitAmendment.mutationLock(brokerName,p.symbol())) {
-                    var local=portfolio.getPosition(p.symbol()).orElseThrow();
-                    var original=database.openReconciliationLots(brokerName).stream()
-                            .filter(l -> Long.toString(l.id()).equals(lot.lot()) && p.symbol().equals(l.symbol()))
-                            .findFirst().orElseThrow();
-                    if (original.quantity()!=lot.shares() || !original.entryTime().equals(lot.opened())
-                            || !canRotate(regime) || !Instant.now().isBefore(until)) return;
-                    var orders=client.getOpenOrders(p.symbol());
-                    if (!com.trading.monitoring.PositionProtectionAuditor.hasCoveringBrokerStopAtPrice(
-                            orders,p.symbol(),p.shares(),local.stopLoss())) return;
-                    // Amend only the verified target of this lot. Never cancel the stop or issue a second SELL.
-                    var floor=BigDecimal.valueOf(lot.mark()*(1-RotationMarket.COST/10000));
-                    var outcome=ProtectedExitAmendment.requestProfitTarget(client,database,brokerName,p.symbol(),
-                            p.shares(),orders,until,floor);
-                    logger.info("ABC protected exit {}",outcome);
-                    if (d.ticket()!=null && outcome==ProtectedExitAmendment.ProfitTargetOutcome.AMENDMENT_ACKNOWLEDGED) {
-                        var amendment=database.getExitAmendment(original.id());
-                        if (amendment!=null && amendment.replacementId()!=null)
-                            rotation.submitted(d,frame,held,amendment.clientId());
-                    }
-                }
-            }
-            default -> throw new IllegalStateException();
-        }
-    }
-
     private void runTradingCycle() throws Exception {
-        rotationBuys=null;
-        rotationBuy=null;
-        rotationCommitted=false;
         String profilePrefix = "[" + profile.name() + "]";
 
         // Clean up expired stop-loss cooldowns to prevent memory leak
@@ -1352,16 +1137,6 @@ public class ProfileManager implements Runnable {
         // Run held-symbol strategy exits before consuming funds or rejecting other
         // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
-        var book=rotationBook(targetSymbols,activeSymbols);
-        if (book!=null) {
-            var universe=Set.copyOf(targetSymbols);
-            targetSymbols=book.ranked().stream().filter(universe::contains).toList();
-            if (!book.at().equals(evaluatedWindow) && (!activeSymbols.isEmpty() || rotation.reserved(Instant.now()))
-                    && book.current(Instant.now(),book.close())) {
-                rotationBuys=new LinkedHashMap<>();
-                evaluatedWindow=book.at();
-            }
-        }
         Set<String> symbolsToProcess = exitFirstOrder(targetSymbols, activeSymbols);
 
         logger.debug("{} Processing {} symbols", profilePrefix, symbolsToProcess.size());
@@ -1405,31 +1180,6 @@ public class ProfileManager implements Runnable {
         
         // Scalp-priority scan: always evaluate high-liquidity symbols for scalp every cycle,
         // even when not in the current main batch rotation.
-        if (rotationBuys!=null) {
-            var queued=rotationBuys;
-            rotationBuys=null;
-            try {
-                if (attempts==0 && !unverifiedSubmission && symbolErrors==0 && !riskScanIncomplete)
-                    evaluateRotation(book,queued,regime,currentVix,profilePrefix);
-            } catch (Exception unknown) {
-                logger.warn("ABC decision incomplete, no rotation retry in this window");
-                if (rotationCommitted) riskScanIncomplete=true;
-            }
-            // Preserve independent strategy admissions when no rotation owns this interval.
-            if (!rotationCommitted && !rotation.reserved(Instant.now())) {
-                for (var candidate:queued.entrySet()) {
-                    if (riskScanIncomplete || unverifiedSubmission || !isGoodEntryTime()) break;
-                    String s=candidate.getKey();
-                    if (portfolio.getPosition(s).isPresent() || database.hasOpenTrade(s,brokerName)) continue;
-                    try (var trace=openDecisionTrace()) {
-                        handleBuy(s,candidate.getValue(),equity,buyingPower,currentVix,regime,profilePrefix);
-                    } catch (PDTRejectedException rejected) {
-                        riskGate.setStaticPdtBlockedUntil(System.currentTimeMillis()+exitEvaluator.millisUntilMarketClose());
-                        break;
-                    } catch (Exception failure) { symbolErrors++; break; }
-                }
-            }
-        }
         if (config.isScalpStrategyEnabled()) {
             runScalpPriorityScan(symbolsToProcess, equity, buyingPower, regime, currentVix, profilePrefix);
         }
@@ -2080,8 +1830,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                if (rotationBuys!=null) rotationBuys.put(symbol,bar.get());
-                else handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
+                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
             } else if (isTarget && buyingPower > 1.0) {
                 // Guard: don't add to position if it already exceeds tier max
                 double currentPositionValue = qty * currentPrice;
@@ -2466,13 +2215,6 @@ public class ProfileManager implements Runnable {
             observed(entryRegimeUnknown || regime == null ? "ENTRY_REGIME_UNKNOWN" : "ENTRY_REGIME_EXIT_ONLY");
             return;
         }
-        var selection=rotationBuy;
-        if (selection!=null) {
-            if (!symbol.equals(selection.symbol()) || !Instant.now().isBefore(selection.until())) return;
-        } else if (rotationCommitted || (rotationFeed!=null && rotation.reserved(Instant.now()))) {
-            observed("ROTATION_RESERVED");
-            return;
-        }
         if (riskScanIncomplete || unverifiedSubmission) {
             observed(unverifiedSubmission ? "ENTRY_INTENT_UNKNOWN" : "ENTRY_HELD_DATA");
             return;
@@ -2562,7 +2304,7 @@ public class ProfileManager implements Runnable {
         }
         var sized = (PositionSizer.Sized) sizing;
         double riskSizedShares = sized.quantity();
-        double positionSize = selection==null ? riskSizedShares : Math.min(riskSizedShares,selection.shares());
+        double positionSize = riskSizedShares;
         double stopLoss = sized.stopLoss();
         double takeProfit = sized.takeProfit();
 
@@ -2642,10 +2384,6 @@ public class ProfileManager implements Runnable {
             );
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
-            if (selection!=null) {
-                if (!Instant.now().isBefore(selection.until()) || rotationQuote(symbol,true)>selection.limit()) return;
-                entryLimitPrice=entryLimitPrice==null ? selection.limit() : Math.min(entryLimitPrice,selection.limit());
-            }
 
             // Refresh actual affordability after sizing and after choosing the entry price.
             // Never raise the proposed quantity or rely on the possibly stale cycle BUYING_POWER.
@@ -2691,12 +2429,6 @@ public class ProfileManager implements Runnable {
             if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
                 database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
                 observed("EOD_ENTRY_WINDOW");
-                return;
-            }
-            if (selection!=null && (!Instant.now().isBefore(selection.until())
-                    || com.trading.bot.TradingBot.isTradingPaused() || com.trading.bot.TradingBot.isHeartbeatPaused()
-                    || com.trading.bot.TradingBot.isEmergencyTriggered())) {
-                database.releaseBrokerEntryIntent(brokerName,symbol,clientOrderId);
                 return;
             }
             submittedClientOrderId = clientOrderId;
@@ -3022,10 +2754,8 @@ public class ProfileManager implements Runnable {
                             && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
                         legacyHistoryCandidates.add(lot.id());
                     }
-                    var settlement = amendment==null ? Optional.<FlatExitReconciliation.Settlement>empty()
-                            : FlatExitReconciliation.amendedSettlement(client,lot,Instant.now(),amendment);
                     var fill = amendment != null
-                            ? settlement.map(FlatExitReconciliation.Settlement::fill)
+                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment)
                             : legacyIntent != null
                                 ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
                                 : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
@@ -3038,11 +2768,6 @@ public class ProfileManager implements Runnable {
                             : database.closeReconciledLot(brokerName, lot, execution.time(), execution.price(),
                                     legacyIntent.clientOrderId());
                     if (!closed) continue;
-                    if (amendment!=null && rotationFeed!=null && rotation.reserved(Instant.now())) {
-                        rotation.record(Long.toString(lot.id()),amendment.clientId(),
-                                settlement.orElseThrow().entireAmendedTarget()?amendment.clientId():null,
-                                execution.time(),(int)lot.quantity());
-                    }
                     unresolved.remove(lot.symbol());
                     double pnl = (execution.price() - lot.price()) * lot.quantity();
                     exitEvaluator.applyPostExitCooldown(lot.symbol(), execution.price(), pnl, profilePrefix, "reconciliation");

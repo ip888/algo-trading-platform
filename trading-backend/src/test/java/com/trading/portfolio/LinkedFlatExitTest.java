@@ -30,21 +30,6 @@ class LinkedFlatExitTest {
                 .put("filled_at",sold.toString()).put("filled_avg_price","99");
     }
 
-    @Test void settlementSeparatesAccountingFromReplacementEligibility() {
-        var lot=lot("entry",null);
-        var next=sale().put("type","limit");
-        var stop=sale().put("type","stop").put("id","other").put("status","canceled").put("filled_qty","0");
-        var match=FlatExitReconciliation.settlement(next,stop,lot,observed,"exit").orElseThrow();
-        assertEquals(new FlatExitReconciliation.Fill(sold,99),match.fill());
-        assertTrue(match.entireAmendedTarget());
-        assertFalse(FlatExitReconciliation.settlement(next,stop,lot,observed,"other").orElseThrow().entireAmendedTarget());
-        next.put("status","canceled").put("filled_qty","0");
-        stop.put("status","filled").put("filled_qty","2");
-        assertFalse(FlatExitReconciliation.settlement(next,stop,lot,observed,"exit").orElseThrow().entireAmendedTarget());
-        stop.put("status","partially_filled").put("filled_qty","1");
-        assertTrue(FlatExitReconciliation.settlement(next,stop,lot,observed,"exit").isEmpty());
-    }
-
     @Test void rejectsUnlinkedHistoricalSalesWithoutReadingSymbolHistory() {
         assertTrue(FlatExitReconciliation.linkedFill(broker, lot(null,null), observed).isEmpty());
         verifyNoInteractions(broker);

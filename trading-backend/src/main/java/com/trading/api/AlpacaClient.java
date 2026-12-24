@@ -116,12 +116,6 @@ public final class AlpacaClient implements BrokerClient {
         return objectMapper.readTree(response);
     }
 
-    /** Historical calibration only. Today's trading deadline comes from the regular session guard. */
-    public JsonNode priorSessions(LocalDate day) throws Exception {
-        return objectMapper.readTree(sendRequest(config.baseUrl() + "/v2/calendar?start="
-                + day.minusDays(90) + "&end=" + day.minusDays(1), "GET"));
-    }
-
     @Override
     public JsonNode getMarketCalendar(LocalDate date) throws Exception {
         var response = sendRequest(config.baseUrl() + "/v2/calendar?start=" + date + "&end=" + date, "GET");

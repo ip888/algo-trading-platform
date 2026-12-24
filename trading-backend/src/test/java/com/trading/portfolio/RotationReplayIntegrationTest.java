@@ -8,7 +8,7 @@ import static com.trading.portfolio.CapitalRotation.Action.*;
 import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
-class RotationLiveTest {
+class RotationReplayIntegrationTest {
     static final LocalDate DAY=LocalDate.of(2026,12,24);
     static final Instant OPEN=DAY.atTime(9,30).atZone(ET).toInstant();
     static final Instant CLOSE=OPEN.plusSeconds(210*60);
@@ -104,6 +104,21 @@ class RotationLiveTest {
             assertTrue(result.isEmpty() || result.get().proposal().action()==STAY_IN_CASH);
         }
     }
+    @Test void conflictingCompletionTimeAbandonsReplacementButIdenticalReplayIsHarmless() {
+        var b=book(1);
+        var conflicted=start();
+        conflicted.record("lot","amend","amend",T.plusSeconds(30),10);
+        conflicted.record("lot","amend","amend",T.plusSeconds(31),10);
+        var unknown=conflicted.decide(frame(b,CASH),List.of(),choices(b));
+        assertTrue(unknown.isEmpty() || unknown.get().proposal().action()==STAY_IN_CASH);
+
+        var repeated=start();
+        repeated.record("lot","amend","amend",T.plusSeconds(30),10);
+        repeated.record("lot","amend","amend",T.plusSeconds(30),10);
+        assertEquals(REPLACEMENT_FROM_REFRESHED_CASH,
+                repeated.decide(frame(b,CASH),List.of(),choices(b)).orElseThrow().proposal().action());
+    }
+
     @Test void addAndExitOnlyDoNotCreateReplacementTickets() {
         for (boolean add:List.of(true,false)) {
             var d=new RotationDesk();

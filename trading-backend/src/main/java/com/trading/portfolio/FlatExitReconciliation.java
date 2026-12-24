@@ -311,30 +311,11 @@ final class FlatExitReconciliation {
     static Optional<Fill> amendedFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
                                       com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
         try {
-            return amendedSettlement(broker,lot,now,amendment).map(Settlement::fill);
+            var verified = ProtectedExitAmendment.verifyAmendment(broker, lot, amendment);
+            return reconcileTerminalPair(verified.target(), verified.stop(), lot, now);
         } catch (RuntimeException unknown) {
             return Optional.empty();
         }
-    }
-
-    record Settlement(Fill fill, boolean entireAmendedTarget) {}
-
-    static Optional<Settlement> amendedSettlement(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
-                                          com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
-        try {
-            var verified=ProtectedExitAmendment.verifyAmendment(broker,lot,amendment);
-            return settlement(verified.target(),verified.stop(),lot,now,amendment.clientId());
-        } catch (RuntimeException unknown) {
-            return Optional.empty();
-        }
-    }
-
-    static Optional<Settlement> settlement(JsonNode target,JsonNode stop,ReconciliationLot lot,
-                                            Instant now,String clientId) {
-        return reconcileTerminalPair(target,stop,lot,now).map(fill -> new Settlement(fill,
-                lot.alreadySold()==0 && noObservedTarget(lot) && terminalZero(stop)
-                && identified(target,clientId) && "filled".equals(target.path("status").textValue())
-                && quantityMatches(target,"qty",lot.quantity()) && quantityMatches(target,"filled_qty",lot.quantity())));
     }
 
     /** Legacy single-hop API: retained for older callers/tests; use the durable record overload. */

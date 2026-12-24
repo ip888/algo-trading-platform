@@ -136,10 +136,14 @@ class WalkForwardBacktestHarnessGatesTest {
     @Test
     @DisplayName("scalp signals are exempt from the time-of-day gates but not from cooldowns")
     void scalpExemptFromTimeOfDayGates(@TempDir Path dir) {
+        config = new Config() {
+            @Override public boolean isLunchBlackoutEnabled() { return true; }
+            @Override public String getLunchBlackoutStart() { return "12:00"; }
+            @Override public String getLunchBlackoutEnd() { return "13:30"; }
+        };
         var h = harness(dir, MID_SESSION);
         h.seedLastEntryEpochMsForTest(0L);
-        // Lunchtime instant: 2026-09-30 17:45 UTC = 13:45 ET, inside the default 12:00-13:30 window? use a clear lunch instant instead.
-        Instant lunch = Instant.parse("2026-09-30T17:00:00Z"); // 13:00 ET — inside default lunch blackout
+        Instant lunch = Instant.parse("2026-09-30T17:00:00Z"); // 13:00 ET
         assertEquals("lunch blackout 12:00-13:30 ET",
             h.checkEntryGates("SPY", 500, regime(MarketRegime.WEAK_BULL, 15, 0.6), false, lunch));
         assertNull(h.checkEntryGates("SPY", 500, regime(MarketRegime.WEAK_BULL, 15, 0.6), true, lunch),
@@ -149,5 +153,26 @@ class WalkForwardBacktestHarnessGatesTest {
         assertEquals("stop loss cooldown",
             h.checkEntryGates("SPY", 500, regime(MarketRegime.WEAK_BULL, 15, 0.6), true, lunch),
             "cooldown applies to scalp too — not exempt live either");
+    }
+
+    @Test
+    @DisplayName("Shipped schedule permits regular midday signals but keeps the early close and holiday")
+    void middayWithRealCalendar(@TempDir Path dir) {
+        assertFalse(config.isLunchBlackoutEnabled());
+        assertTrue(config.isEodExitEnabled());
+        var noon = Instant.parse("2026-12-24T17:00:00Z");
+        var h = harness(dir, noon);
+        h.seedLastEntryEpochMsForTest(0L);
+        var reading = regime(MarketRegime.WEAK_BULL, 15, 0.6);
+        assertNull(h.checkEntryGates("SPY", 500, reading, false, noon.minusSeconds(1)));
+        assertEquals("within 45min of EOD", h.checkEntryGates("SPY", 500, reading, false, noon));
+        assertEquals("within 45min of EOD", h.checkEntryGates("SPY", 500, reading, true, noon));
+        assertEquals("market closed", h.checkEntryGates("SPY", 500, reading, false, noon.plusSeconds(3600)));
+        assertEquals("market closed", h.checkEntryGates("SPY", 500, reading, false,
+                Instant.parse("2026-12-25T16:00:00Z")));
+        assertNull(h.checkEntryGates("SPY", 500, reading, false, Instant.parse("2026-12-28T17:00:00Z")));
+        assertNull(h.checkEntryGates("SPY", 500, reading, false, Instant.parse("2026-12-28T18:15:00Z")));
+        assertEquals("within 45min of EOD", h.checkEntryGates("SPY", 500, reading, false,
+                Instant.parse("2026-12-28T20:00:00Z")));
     }
 }

@@ -221,4 +221,65 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
         verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
             anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
     }
+
+    @Test void stableRankingKeepsHeldFirstAndRetainsUnknownAndDeferredCandidates() {
+        var now = java.time.Instant.now();
+        var held = java.util.List.of("HELD", "OFF_LIST");
+        var targets = java.util.List.of("HIGH", "HELD", "STALE", "RISK", "OK1", "UNKNOWN", "OK2", "OK1");
+        var input = ProfileManager.exitFirstOrder(targets, held);
+        var prices = java.util.Map.of("HIGH", freshBar(101), "HELD", freshBar(500),
+            "STALE", new com.trading.api.model.Bar(now.minusSeconds(301), 1, 1, 1, 1, 1),
+            "RISK", freshBar(60), "OK1", freshBar(100), "OK2", freshBar(50));
+        now = java.time.Instant.now();
+        var blocked = java.util.Map.of("RISK", now.minusSeconds(20), "OK1", now.minusSeconds(61));
+        var result = ProfileManager.wholeShareOrder(input, held, prices, blocked, 100, now);
+        assertEquals(java.util.List.of("HELD", "OFF_LIST", "OK1", "OK2", "STALE", "UNKNOWN", "HIGH", "RISK"),
+            java.util.List.copyOf(result));
+        assertEquals(input, result);
+        assertSame(input, ProfileManager.wholeShareOrder(input, held, prices, blocked, Double.NaN, now));
+        assertEquals("RISK", java.util.List.copyOf(ProfileManager.wholeShareOrder(
+            input, held, prices, blocked, 100, now.plusSeconds(41))).get(2));
+    }
+
+    @Test void rankingChecksConfiguredReserveAndNonMarginCashWithoutBrokerRequests() throws Exception {
+        setUpCommon();
+        when(mockConfig.getSmartCapitalReservePercent()).thenReturn(.01);
+        when(mockConfig.getPositionSizingMethod()).thenReturn("FIXED");
+        when(mockConfig.getPositionSizingFixedPercent()).thenReturn(.05);
+        when(mockConfig.getPositionSizingMaxPercent()).thenReturn(.10);
+        clearInvocations(mockClient);
+        assertEquals(495, profileManager.scanCeiling(account(10000, 10000, 10000, 10000), 10000, 10000), 1e-8);
+        assertEquals(50, profileManager.scanCeiling(account(10000, 10000, 10000, 150), 10000, 10000), 1e-8);
+        assertEquals(0, profileManager.scanCeiling(account(10000, 80, 10000, 500), 10000, 10000));
+        verifyNoInteractions(mockClient);
+    }
+
+    @Test void firstFractionalLimitNeverRoundsUpAndIsReportedOnce() throws Exception {
+        var sizer = sizer();
+        var result = assertInstanceOf(PositionSizer.Sized.class, sizer.evaluate("SPY", 100, 10000, 100,
+            15, MarketRegime.WEAK_BULL, null, "[TEST]"));
+        assertEquals(.95, result.quantity(), 1e-9);
+        assertEquals(PositionSizer.Limit.BUYING_POWER, result.limit());
+        assertEquals(0.0, ProfileManager.wholeShareQuantity(result.quantity()));
+        when(mockConfig.isAdaptiveSizingEnabled()).thenReturn(true);
+        var reduced = assertInstanceOf(PositionSizer.Sized.class, sizer.evaluate("SPY", 250, 10000, 100,
+            15, MarketRegime.WEAK_BULL, null, "[TEST]"));
+        assertEquals(.38, reduced.quantity(), 1e-9);
+        assertEquals(PositionSizer.Limit.ADAPTIVE, reduced.limit());
+    }
+
+    @Test void subShareBuyHasNoIntentAndNoOrder() throws Exception {
+        prepareBuyCandidate(account(10000, 10000, 100, 100));
+        var buy = ProfileManager.class.getDeclaredMethod("handleBuy", String.class,
+            com.trading.api.model.Bar.class, double.class, double.class, double.class,
+            MarketRegime.class, String.class);
+        buy.setAccessible(true);
+        buy.invoke(profileManager, "SPY", freshBar(100), 10000.0, 100.0, 15.0,
+            MarketRegime.WEAK_BULL, "[TEST]");
+        assertEquals(java.util.List.of("FRACTIONAL", "SIZE_BUYING_POWER"), getField("reasons"));
+        verify(mockDatabase, never()).claimBrokerEntryIntent(anyString(), anyString(), anyString(),
+            anyDouble(), anyDouble(), anyDouble());
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
 }

@@ -202,4 +202,40 @@ class SessionDiagnosticsTest {
             assertNull(historical.get("outcome"));
         }
     }
+
+    @Test void staleScanSkipsAreNotBuyRejectionReasons() {
+        try (var db = new TradeDatabase(dir.resolve("regime.db").toString())) {
+            db.recordEvaluationCycle("alpaca", "ALPACA", open, true, 1, 0, 0, 2, 0,
+                new ScanDetail(open, 1, 0, 0, "SCANNED",
+                    "ANALYSIS_STALE,ANALYSIS_STALE,ENTRY_REGIME_UNKNOWN"));
+            var legacy = SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(5));
+            assertEquals(Map.of(), legacy.get("buyRegimeStops"));
+            assertFalse(legacy.get("explanation").toString().contains("ANALYSIS_STALE"));
+            var at = open.plusSeconds(20);
+            db.recordEvaluationCycle("alpaca", "ALPACA", at, true, 2, 0, 0, 0, 0,
+                new ScanDetail(at, 2, 0, 0, "SCANNED",
+                    "REGIME_NO_VOLATILITY,BUY_REGIME_UNKNOWN,BUY_REGIME_UNKNOWN,BUY_REGIME_PRIVATE"));
+            var data = SessionDiagnostics.read(db, "alpaca", open, close, at.plusSeconds(1));
+            assertEquals("OBSERVED", data.get("status"));
+            assertEquals(Map.of("REGIME_NO_VOLATILITY", 1), data.get("regimeScanWarnings"));
+            assertEquals(Map.of("BUY_REGIME_UNKNOWN", 2), data.get("buyRegimeStops"));
+            assertEquals(Map.of("ANALYSIS_STALE", 2, "ENTRY_REGIME_UNKNOWN", 1,
+                    "UNCLASSIFIED", 1), data.get("rejections"));
+            assertFalse(data.toString().contains("BUY_REGIME_PRIVATE"));
+            assertTrue(data.get("explanation").toString().contains("regime checks: 2"));
+        }
+    }
+
+    @Test void fractionalCauseAndRecoveredBarsAreNotAdditionalRejections() {
+        try (var db = new TradeDatabase(dir.resolve("sizing.db").toString())) {
+            db.recordEvaluationCycle("alpaca", "ALPACA", open, true, 1, 0, 0, 0, 0,
+                new ScanDetail(open, 1, 0, 0, "SCANNED",
+                    "FRACTIONAL,SIZE_PARITY,SCAN_MINUTE_RECOVERED,SIZE_PRIVATE"));
+            var data = SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(5));
+            assertEquals(Map.of("SIZE_PARITY", 1), data.get("fractionalLimits"));
+            assertEquals(1, data.get("recoveredMinutes"));
+            assertEquals(Map.of("FRACTIONAL", 1, "UNCLASSIFIED", 1), data.get("rejections"));
+            assertFalse(data.toString().contains("SIZE_PRIVATE"));
+        }
+    }
 }

@@ -50,7 +50,22 @@ final class PositionSizer {
     sealed interface Result permits Sized, Halt {}
 
     /** Proceed with a BUY of {@code quantity} shares at the given stop-loss/take-profit. */
-    record Sized(double quantity, double stopLoss, double takeProfit) implements Result {}
+    // First stage that pushed a valid BUY below one share. Never modify the size
+    // for attribution. A restored whole share clears any previous classification.
+    enum Limit {
+        NONE, BASE, BEAR_STREAK, ADAPTIVE, BUYING_POWER, ANOMALY, PREDICTOR, ATR, PARITY, TIER, AFTERNOON;
+
+        Limit after(double shares, Limit stage) {
+            if (shares >= 1.0) return NONE;
+            return this == NONE ? stage : this;
+        }
+    }
+
+    record Sized(double quantity, double stopLoss, double takeProfit, Limit limit) implements Result {
+        Sized(double quantity, double stopLoss, double takeProfit) {
+            this(quantity, stopLoss, takeProfit, Limit.NONE.after(quantity, Limit.BASE));
+        }
+    }
 
     /** Skip this entry. {@code reason} is for diagnostics only — already logged by the sizer. */
     record Halt(String reason) implements Result {}
@@ -138,6 +153,8 @@ final class PositionSizer {
             regime != null ? regime.name() : null
         );
 
+        Limit limit = Limit.NONE.after(positionSize, Limit.BASE);
+
         // ========== REGIME STREAK PENALTY ==========
         // After 3+ consecutive bearish days, reduce position size to limit drawdown
         // during sustained adverse conditions (e.g. a multi-day WEAK_BEAR regime).
@@ -159,6 +176,8 @@ final class PositionSizer {
             }
         }
 
+        limit = limit.after(positionSize, Limit.BEAR_STREAK);
+
         // ========== PHASE 3: ADAPTIVE POSITION SIZING ==========
         if (config.isAdaptiveSizingEnabled()) {
             try {
@@ -175,6 +194,7 @@ final class PositionSizer {
 
                 // Adaptive sizing returns dollars; the risk manager returns shares.
                 positionSize = capQuantityToNotional(positionSize, adaptiveSize, currentPrice);
+                limit = limit.after(positionSize, Limit.ADAPTIVE);
 
                 logger.info("{} {}: 📊 PHASE 3 - Adaptive sizing: ${} (ML:{} VIX:{} Corr:{})",
                     profilePrefix, symbol, String.format("%.2f", positionSize), String.format("%.1f", mlScore), String.format("%.1f", currentVix), String.format("%.2f", maxCorrelation));
@@ -199,6 +219,7 @@ final class PositionSizer {
                 profilePrefix, symbol, positionSize, cappedByBuyingPower);
         }
         positionSize = cappedByBuyingPower;
+        limit = limit.after(positionSize, Limit.BUYING_POWER);
 
         logger.info("{} {}: 💰 Position sizing: Equity=${}, Calculated={} shares",
             profilePrefix, symbol,
@@ -225,6 +246,7 @@ final class PositionSizer {
                         return new Halt("anomaly HALT_TRADING severity=" + severity);
                     case REDUCE_SIZE:
                         positionSize *= 0.5;
+                        limit = limit.after(positionSize, Limit.ANOMALY);
                         logger.info("{} {}: ⚠️ ANOMALY - Reducing position size 50% (severity: {})",
                             profilePrefix, symbol, severity);
                         break;
@@ -302,6 +324,7 @@ final class PositionSizer {
                 // Adjust position size based on risk
                 double originalSize = positionSize;
                 positionSize = riskPredictor.getRecommendedSize(positionSize, riskScore);
+                limit = limit.after(positionSize, Limit.PREDICTOR);
 
                 if (positionSize < originalSize) {
                     logger.info("{} {}: ⚡ Risk-adjusted position: {} → {} shares (risk: {}/100)",
@@ -410,6 +433,7 @@ final class PositionSizer {
                 if (Double.isFinite(volTargetedSize) && volTargetedSize > 0) {
                     double prev = positionSize;
                     positionSize = Math.min(positionSize, volTargetedSize);
+                    limit = limit.after(positionSize, Limit.ATR);
                     logger.info("{} {}: ATR vol-targeted sizing: {} → {} shares (risk={}%)",
                         profilePrefix, symbol,
                         String.format("%.3f", prev),
@@ -436,6 +460,7 @@ final class PositionSizer {
                 if (Double.isFinite(riskParitySize) && riskParitySize > 0) {
                     double prev = positionSize;
                     positionSize = Math.min(positionSize, riskParitySize);
+                    limit = limit.after(positionSize, Limit.PARITY);
                     logger.info("{} {}: risk-parity sizing: {} -> {} shares (risk={}%, stop={}%)",
                         profilePrefix, symbol,
                         String.format("%.3f", prev), String.format("%.3f", positionSize),
@@ -463,6 +488,7 @@ final class PositionSizer {
                 String.format("%.3f", positionSize), String.format("%.3f", capped),
                 String.format("%.2f", orderNotional), String.format("%.2f", tierMaxNotional));
             positionSize = capped;
+            limit = limit.after(positionSize, Limit.TIER);
         }
 
         // ========== AFTERNOON POSITION SIZING (Fix 6) ==========
@@ -478,6 +504,7 @@ final class PositionSizer {
                 double afternoonFactor = afternoonPct / normalPct;
                 double prevSize = positionSize;
                 positionSize = positionSize * afternoonFactor;
+                limit = limit.after(positionSize, Limit.AFTERNOON);
                 logger.info("{} {}: ⏰ Afternoon sizing (13:30+ ET): {} → {} shares ({}% → {}% sizing)",
                     profilePrefix, symbol,
                     String.format("%.3f", prevSize),
@@ -489,10 +516,11 @@ final class PositionSizer {
 
         // The final cap is authoritative after every sizing adjustment.
         positionSize = capQuantityToNotional(positionSize, buyingPower * 0.95, currentPrice);
+        limit = limit.after(positionSize, Limit.BUYING_POWER);
         if (positionSize <= 0 || !Double.isFinite(stopLoss) || stopLoss <= 0 || stopLoss >= currentPrice
                 || !Double.isFinite(takeProfit) || takeProfit <= currentPrice) {
             return new Halt("invalid final quantity or bracket levels");
         }
-        return new Sized(positionSize, stopLoss, takeProfit);
+        return new Sized(positionSize, stopLoss, takeProfit, limit);
     }
 }

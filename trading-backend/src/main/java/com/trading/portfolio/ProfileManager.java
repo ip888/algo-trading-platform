@@ -173,10 +173,39 @@ public class ProfileManager implements Runnable {
         return Optional.ofNullable(scanPrices.get(symbol)).filter(LiveBarQuality::usable);
     }
 
+    // Per profile, for scan ordering only. Never reuse a price to evaluate a
+    // signal or submit an entry. Tests may bypass field initializers.
+    private Map<String, Bar> rankingBars = new HashMap<>();
+    private Map<String, Instant> fractionalAt = new HashMap<>();
+    private int historyReads;
+
+    Optional<Bar> scanBar(String symbol, boolean held) {
+        var latest = client.getLatestBar(symbol);
+        var quality = LiveBarQuality.assess(latest.orElse(null), Instant.now());
+        // No extra history reads for held positions or malformed observations.
+        if (held || (quality != LiveBarQuality.STALE && quality != LiveBarQuality.MISSING)
+                || historyReads >= 2 || Thread.currentThread().isInterrupted()) return latest;
+        historyReads++;
+        try {
+            var bars = client.getBars(symbol, "1Min", 1);
+            var recovered = LiveBarQuality.completedMinute(bars, Instant.now());
+            if (recovered != null && !Thread.currentThread().isInterrupted()) {
+                observed("SCAN_MINUTE_RECOVERED");
+                return Optional.of(recovered);
+            }
+        } catch (RuntimeException unavailable) {
+            // Retain the original rejection and let the remaining scan proceed.
+        }
+        return latest;
+    }
+
     private boolean acceptLiveBar(String symbol, Bar bar, String stage) {
         Instant now = Instant.now();
         var quality = LiveBarQuality.assess(bar, now);
         if ("analysis".equals(stage) || "scalp".equals(stage)) {
+            if (rankingBars == null) rankingBars = new HashMap<>();
+            if (quality == LiveBarQuality.FRESH) rankingBars.put(symbol, bar);
+            else rankingBars.remove(symbol);
             if (quality == LiveBarQuality.FRESH) scanPrices.put(symbol, bar);
             else scanPrices.remove(symbol);
         }
@@ -720,6 +749,7 @@ public class ProfileManager implements Runnable {
      */
     void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
         try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
+            historyReads = 0;
             buys = sells = attempts = 0;
             reasons.clear();
             cycleOutcome = "SCANNED";
@@ -914,8 +944,10 @@ public class ProfileManager implements Runnable {
                     : symbolSelector.selectSymbols(regime);
         }
         
-        if (entryRegimeUnknown) observed("ENTRY_REGIME_UNKNOWN");
-        else if (regime == MarketRegime.HIGH_VOLATILITY) observed("ENTRY_REGIME_EXIT_ONLY");
+        // This check precedes symbol analysis. It is not a rejected BUY.
+        if (entryRegimeUnknown) observed(lastRegimeAnalysis == null
+                ? "REGIME_NO_VOLATILITY" : lastRegimeAnalysis.missingInputCode());
+        else if (regime == MarketRegime.HIGH_VOLATILITY) observed("REGIME_SCAN_EXIT_ONLY");
 
         // Get account equity (cash + position values) for accurate P&L calculation
         var funds = readCycleFunds(client::getAccount, () -> {
@@ -1138,6 +1170,18 @@ public class ProfileManager implements Runnable {
         // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
         Set<String> symbolsToProcess = exitFirstOrder(targetSymbols, activeSymbols);
+        if (testSimulator == null && rankingBars != null && !rankingBars.isEmpty()) {
+            var now = Instant.now();
+            rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
+            if (fractionalAt != null) fractionalAt.values().removeIf(t -> t.isBefore(now.minusSeconds(60)));
+            try {
+                double ceiling = scanCeiling(account, equity, buyingPower);
+                symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, rankingBars,
+                        fractionalAt == null ? Map.of() : fractionalAt, ceiling, now);
+            } catch (RuntimeException unavailable) {
+                logger.debug("Scan priority unavailable, using original exit-first order");
+            }
+        }
 
         logger.debug("{} Processing {} symbols", profilePrefix, symbolsToProcess.size());
         
@@ -1464,6 +1508,46 @@ public class ProfileManager implements Runnable {
         return order;
     }
 
+    // Optimistic upper bound only. No extra account calls, no model runs and no
+    // approval to buy. Per-signal sizing and the final fresh-funds gate remain authoritative.
+    double scanCeiling(JsonNode account, double equity, double buyingPower) {
+        double reserve = config.getSmartCapitalReservePercent();
+        double cashLimit = com.trading.risk.CapitalAllocation.maxCashFundedShares(
+                1.0, equity, accountAmount(account, "cash"),
+                Math.min(buyingPower, accountAmount(account, "non_marginable_buying_power")), reserve);
+        double tierLimit = equity * com.trading.risk.CapitalTierManager.getParameters(equity).maxPositionPercent();
+        double fraction = config.getPositionSizingMaxPercent();
+        if ("FIXED".equals(config.getPositionSizingMethod()))
+            fraction = Math.min(fraction, config.getPositionSizingFixedPercent());
+        double configured = com.trading.risk.CapitalAllocation.deployableEquity(equity, reserve) * fraction;
+        return Math.min(cashLimit, Math.min(tierLimit, configured));
+    }
+
+    // Stable buckets preserve exit priority and strategy order within each bucket.
+    // Keep every candidate: funds, risk or price can change before its turn.
+    static Set<String> wholeShareOrder(Set<String> exitFirst, Collection<String> held,
+            Map<String, Bar> prices, Map<String, Instant> fractional, double ceiling, Instant now) {
+        if (!(ceiling > 0) || !Double.isFinite(ceiling)) return exitFirst;
+        Set<String> ordered = new LinkedHashSet<>();
+        List<String> possible = new ArrayList<>(), unknown = new ArrayList<>(), deferred = new ArrayList<>();
+        for (String symbol : exitFirst) {
+            if (held.contains(symbol)) {
+                ordered.add(symbol);
+                continue;
+            }
+            var bar = prices.get(symbol);
+            var rejected = fractional.get(symbol);
+            if (LiveBarQuality.assess(bar, now) != LiveBarQuality.FRESH) unknown.add(symbol);
+            else if (bar.close() > ceiling || (rejected != null && !rejected.isAfter(now)
+                    && !rejected.isBefore(now.minusSeconds(60)))) deferred.add(symbol);
+            else possible.add(symbol);
+        }
+        ordered.addAll(possible);
+        ordered.addAll(unknown);
+        ordered.addAll(deferred);
+        return ordered;
+    }
+
     record CycleFunds(JsonNode account, double equity, double buyingPower) {}
 
     // Never infer available cash from a signal, an order acknowledgement or a mark.
@@ -1674,7 +1758,7 @@ public class ProfileManager implements Runnable {
         var currentPosition = portfolio.getPosition(symbol);
         
         // Get current price
-        var bar = client.getLatestBar(symbol);
+        var bar = scanBar(symbol, currentPosition.isPresent());
         if (!acceptLiveBar(symbol, bar.orElse(null), "analysis")) return;
         var currentPrice = bar.get().close();
         
@@ -1959,11 +2043,11 @@ public class ProfileManager implements Runnable {
             if (alreadyProcessed.contains(symbol)) continue; // already scanned this cycle
             if (portfolio.getActivePositionCount() >= maxPositions) break; // at capacity
             try (var trace = openDecisionTrace()) {
-                var bar = client.getLatestBar(symbol);
-                if (!acceptLiveBar(symbol, bar.orElse(null), "scalp")) continue;
-                double price = bar.get().close();
                 double qty = portfolio.getPosition(symbol).map(com.trading.risk.TradePosition::quantity).orElse(0.0);
                 if (qty > 0) continue; // already have position in this symbol
+                var bar = scanBar(symbol, false);
+                if (!acceptLiveBar(symbol, bar.orElse(null), "scalp")) continue;
+                double price = bar.get().close();
 
                 var signal = strategyManager.evaluateScalpOnly(symbol, price, qty, regime);
                 evaluatedSymbols++;
@@ -2200,10 +2284,10 @@ public class ProfileManager implements Runnable {
             // The same enum may span multiple sizing buckets and VIX veto thresholds.
             if (!entryRegimeUnknown && decision.admits(scanned)
                     && source == scanSource && refreshed == sizingVix) return true;
-            observed(!decision.known() || entryRegimeUnknown ? "ENTRY_REGIME_UNKNOWN" :
-                    decision.regime() == MarketRegime.HIGH_VOLATILITY ? "ENTRY_REGIME_EXIT_ONLY" : "ENTRY_REGIME_CHANGED");
+            observed(!decision.known() || entryRegimeUnknown ? "BUY_RECHECK_UNKNOWN" :
+                    decision.regime() == MarketRegime.HIGH_VOLATILITY ? "BUY_RECHECK_EXIT_ONLY" : "BUY_RECHECK_CHANGED");
         } catch (RuntimeException unavailable) {
-            observed("ENTRY_REGIME_UNKNOWN");
+            observed("BUY_RECHECK_UNKNOWN");
         }
         return false;
     }
@@ -2212,7 +2296,7 @@ public class ProfileManager implements Runnable {
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
         if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
-            observed(entryRegimeUnknown || regime == null ? "ENTRY_REGIME_UNKNOWN" : "ENTRY_REGIME_EXIT_ONLY");
+            observed(entryRegimeUnknown || regime == null ? "BUY_REGIME_UNKNOWN" : "BUY_REGIME_EXIT_ONLY");
             return;
         }
         if (riskScanIncomplete || unverifiedSubmission) {
@@ -2327,10 +2411,15 @@ public class ProfileManager implements Runnable {
             TradingWebSocketHandler.broadcastActivity(
                 String.format("[%s] FRACTIONAL BUY BLOCKED: %s. Safety requires confirmed fill and broker stop.",
                     profile.name(), symbol), "WARN");
+            if (fractionalAt == null) fractionalAt = new HashMap<>();
+            fractionalAt.put(symbol, Instant.now());
             observed("FRACTIONAL");
+            if (sized.limit() != null && sized.limit() != PositionSizer.Limit.NONE)
+                observed("SIZE_" + sized.limit().name());
             return;
         }
 
+        if (fractionalAt != null) fractionalAt.remove(symbol);
         TradePosition newPosition = new TradePosition(
             symbol,
             currentPrice,

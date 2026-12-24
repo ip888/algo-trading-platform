@@ -134,11 +134,21 @@ public final class CapitalRotation {
         }
     }
 
-    /** A decision ID is stable across polling of the same input. Never an exchange order id. */
+    /** One decision can have revised replacement terms. A new plan never permits a second buy. */
     public record Proposal(Action action, String symbol, int shares, String alternative,
-                           String reason, String decisionId) {}
+                           String reason, String decisionId, String planId) {
+        private Proposal(Action action, String symbol, int shares, String alternative,
+                         String reason, String decisionId) {
+            this(action, symbol, shares, alternative, reason, decisionId, decisionId);
+        }
+    }
 
-    private record Pick(Candidate candidate, int shares, double advantage) {}
+    private record Pick(Candidate candidate, int shares, double advantage) {
+        String terms() {
+            return "/" + shares + "/" + candidate.minimumShares + "/" + candidate.approvedShares
+                    + "/" + Double.toHexString(candidate.limit) + "/" + Double.toHexString(candidate.entryCostBps);
+        }
+    }
 
     private record SwitchLimit(String symbol, int shares, double notional) {
         static SwitchLimit from(Pick pick) {
@@ -196,14 +206,14 @@ public final class CapitalRotation {
                 s.frame.horizon.toString(), s.frame.entryCutoff.toString(), s.frame.exitDeadline.toString(),
                 origin == null ? "synthetic" : origin.signal.feed().name() + "/" + origin.signal.close(),
                 action.name(), symbol, Integer.toString(shares), alternative);
-        if (pick != null) {
-            var c = pick.candidate;
-            scope += "/" + pick.shares + "/" + c.minimumShares + "/" + c.approvedShares
-                    + "/" + Double.toHexString(c.limit) + "/" + Double.toHexString(c.entryCostBps);
-        }
+        if (pick != null) scope += pick.terms();
+        return new Proposal(action, symbol, shares, alternative, "net_advantage", fingerprint(scope));
+    }
+
+    private static String fingerprint(String scope) {
         try {
             var digest = MessageDigest.getInstance("SHA-256").digest(scope.getBytes(StandardCharsets.UTF_8));
-            return new Proposal(action, symbol, shares, alternative, "net_advantage", HexFormat.of().formatHex(digest));
+            return HexFormat.of().formatHex(digest);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
@@ -313,6 +323,13 @@ public final class CapitalRotation {
                 advantage = delta;
             }
         }
+        if (winner.action == Action.EXIT_FOR_SWITCH) {
+            // Bind the exclusion set used by afterSale. Apply only after the original tie break.
+            String id = fingerprint("switch-v3/" + winner.decisionId + "/"
+                    + String.join("/", held.stream().sorted().toList()));
+            winner = new Proposal(winner.action, winner.symbol, winner.shares, winner.alternative,
+                    winner.reason, id);
+        }
         return new Resolution(winner, selected, Set.copyOf(held));
     }
 
@@ -368,8 +385,10 @@ public final class CapitalRotation {
             var candidate = best(refreshed, true, limit);
             if (candidate == null || !candidate.candidate.symbol.equals(exit.alternative))
                 return idle(Action.STAY_IN_CASH, "candidate_or_funding_changed");
+            String decision = exit.decisionId + "/replacement";
             return new Proposal(Action.REPLACEMENT_FROM_REFRESHED_CASH, exit.alternative,
-                    candidate.shares, "", "confirmed_and_revalidated", exit.decisionId + "/replacement");
+                    candidate.shares, "", "confirmed_and_revalidated", decision,
+                    fingerprint(decision + candidate.terms()));
         }
     }
 

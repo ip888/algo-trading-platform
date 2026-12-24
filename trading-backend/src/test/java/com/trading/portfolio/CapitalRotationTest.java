@@ -202,6 +202,57 @@ class CapitalRotationTest {
         }
     }
 
+    @Test void reconstructedSwitchCannotChangeWhichCompetitorsAreIgnored() {
+        var a = pair("OLD",0,true,FULL,NEXT);
+        var b = pair("HELD",0,true,FULL);
+        var original = pending(List.of(a),STEP).orElseThrow();
+        var expanded = pending(List.of(a,b),STEP).orElseThrow();
+        var reordered = pending(List.of(b,a),STEP).orElseThrow();
+        var refresh = after(CASH,NEXT,candidate("HELD",150));
+        var sold = sale(original,Phase.FILLED,10,0);
+        var otherSale = sale(expanded,Phase.FILLED,10,0);
+        assertEquals(STAY_IN_CASH,original.afterSale(sold,refresh).action());
+        assertEquals(WAIT_FOR_RECONCILIATION,expanded.afterSale(sold,refresh).action());
+        assertEquals(WAIT_FOR_RECONCILIATION,original.afterSale(otherSale,refresh).action());
+        assertNotEquals(original.exit().decisionId(),expanded.exit().decisionId());
+        assertEquals(expanded.exit(),reordered.exit());
+        assertEquals(REPLACEMENT_FROM_REFRESHED_CASH,reordered.afterSale(otherSale,refresh).action());
+    }
+
+    @Test void changedReplacementTermsKeepOneDecisionButDistinguishThePlan() {
+        var p = pendingSwitch();
+        var sold = sale(p,Phase.FILLED,10,0);
+        var first = p.afterSale(sold,after(CASH,NEXT));
+        var replay = pendingSwitch();
+        assertEquals(first,replay.afterSale(sold,after(CASH,NEXT)));
+        for (var revised : List.of(new Candidate("NEXT",99,15,1,NEXT.outlook(),5,5,true),
+                new Candidate("NEXT",100,15,1,NEXT.outlook(),6,5,true),
+                new Candidate("NEXT",100,14,1,NEXT.outlook(),5,5,true),
+                new Candidate("NEXT",100,15,2,NEXT.outlook(),5,5,true),
+                new Candidate("NEXT",100,1,1,NEXT.outlook(),5,5,true))) {
+            var changed = replay.afterSale(sold,after(CASH,revised));
+            assertEquals(REPLACEMENT_FROM_REFRESHED_CASH,changed.action());
+            assertEquals(first.decisionId(),changed.decisionId());
+            assertNotEquals(first.planId(),changed.planId());
+        }
+    }
+
+    @Test void lateOrPartialConfirmationNeverFundsTheNextObservationOnReplay() {
+        var p = pendingSwitch();
+        var refresh = after(CASH,NEXT);
+        for (var offset : List.of(-1L,0L,1L)) {
+            var at = refresh.frame().observedAt().plusNanos(offset);
+            for (var phase : List.of(Phase.PARTIAL,Phase.FILLED)) {
+                var partial = phase == Phase.PARTIAL;
+                var sold = new Sale("test",p.exit().decisionId(),"lot-OLD","OLD",phase,
+                        partial ? 9 : 10,partial ? 1 : 0,at,true);
+                var expected = partial ? WAIT_FOR_RECONCILIATION
+                        : offset < 0 ? REPLACEMENT_FROM_REFRESHED_CASH : STAY_IN_CASH;
+                assertEquals(expected,pendingSwitch().afterSale(sold,refresh).action());
+            }
+        }
+    }
+
     @Test void frozenQuantityAppliesBeforeComparingTheRefreshedWinner() {
         var capped = new Candidate("NEXT",100,2,1,NEXT.outlook(),5,5,true);
         var p = pending(List.of(pair("OLD",0,true,FULL,capped)),STEP).orElseThrow();

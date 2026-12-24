@@ -239,7 +239,7 @@ final class EntryEvaluator {
 
     Result evaluate(String symbol, double currentPrice, double equity, double currentVix,
                      MarketRegime regime, Double[] scalpOverrides, String profilePrefix) {
-        Result result = evaluateGates(symbol, currentPrice, equity, currentVix, regime, scalpOverrides, profilePrefix);
+        Result result = evaluateGates(symbol, currentPrice, equity, currentVix, regime, scalpOverrides, profilePrefix, 0);
         // Only ~8 of the ~19 gates below call blockBuy() themselves; the rest just returned
         // Blocked, so the blocked-entries table and dashboard panel silently missed most
         // rejections (roadmap gap tracked since 2026-08-31). Record any Blocked that a gate did
@@ -250,8 +250,13 @@ final class EntryEvaluator {
         return result;
     }
 
+    // Hypothetical only. This result cannot authorize a BUY. Regular evaluate runs again on refreshed holdings.
+    boolean eligibleAfterOneSale(String symbol,double price,double equity,double vix,MarketRegime regime,String prefix) {
+        return evaluateGates(symbol,price,equity,vix,regime,null,prefix,1) instanceof Pass;
+    }
+
     private Result evaluateGates(String symbol, double currentPrice, double equity, double currentVix,
-                     MarketRegime regime, Double[] scalpOverrides, String profilePrefix) {
+                     MarketRegime regime, Double[] scalpOverrides, String profilePrefix, int projectedSale) {
 
         // ========== CROSS-PROFILE POSITION EXCLUSION ==========
         // If another profile (MAIN vs EXPERIMENTAL) already holds this symbol, skip.
@@ -674,7 +679,7 @@ final class EntryEvaluator {
         // effectiveMaxPositions is getMaxPositionsAtOnce() unless VIX_POSITION_SCALING_ENABLED
         // and VIX is high, in which case it's reduced (never raised) -- see Config.getEffectiveMaxPositions.
         int effectiveMaxPositions = config.getEffectiveMaxPositions(currentVix);
-        if (portfolio.getActivePositionCount() >= effectiveMaxPositions) {
+        if (portfolio.getActivePositionCount() - projectedSale >= effectiveMaxPositions) {
             logger.warn("{} ⚠️ Max positions reached ({}/{}{}), skipping new entry for {}",
                 profilePrefix,
                 portfolio.getActivePositionCount(),

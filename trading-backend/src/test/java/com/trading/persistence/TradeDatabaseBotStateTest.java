@@ -18,6 +18,20 @@ class TradeDatabaseBotStateTest {
 
     private TradeDatabase db;
 
+    @Test void rotationClaimIsMonotoneEvenAcrossRepeatedOrRevisedPlans() {
+        var at=java.time.Instant.parse("2026-12-24T16:00:00Z");
+        assertTrue(db.rotationJournalsClear());
+        assertFalse(db.claimRotationWindow(at.plusNanos(1)));
+        assertTrue(db.claimRotationWindow(at));
+        assertFalse(db.claimRotationWindow(at));
+        assertFalse(db.claimRotationWindow(at.minusSeconds(300)));
+        assertTrue(db.claimRotationWindow(at.plusSeconds(300)));
+        db.saveBotState("rotation:alpaca:last","damaged");
+        assertFalse(db.claimRotationWindow(at.plusSeconds(600)));
+        db.rememberUrgentExit("alpaca","TEST",1L,"synthetic");
+        assertFalse(db.rotationJournalsClear());
+    }
+
     @BeforeEach
     void setUp() {
         db = new TradeDatabase(":memory:");

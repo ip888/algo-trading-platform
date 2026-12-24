@@ -1936,6 +1936,51 @@ public class TradeDatabase implements AutoCloseable {
     }
 
     /** EOD verification: an acknowledgement alone is not a reconciled fill. */
+    /** A single monotonically increasing discretionary action per five-minute account window.
+     * A crash after claim burns the window. The normal order journals remain authoritative.
+     */
+    public boolean claimRotationWindow(Instant observed) {
+        if (observed==null || observed.getNano()!=0 || observed.getEpochSecond()<=0
+                || observed.getEpochSecond()%300!=0) return false;
+        long stamp=lock.writeLock();
+        try (var q=connection.prepareStatement("""
+                INSERT INTO bot_state(key,value,updated_at)
+                VALUES ('rotation:alpaca:last',?,datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+                WHERE bot_state.value=CAST(CAST(bot_state.value AS INTEGER) AS TEXT)
+                  AND CAST(bot_state.value AS INTEGER)>0
+                  AND CAST(bot_state.value AS INTEGER)%300=0
+                  AND CAST(bot_state.value AS INTEGER)<CAST(excluded.value AS INTEGER)
+                """)) {
+            q.setString(1,Long.toString(observed.getEpochSecond()));
+            return q.executeUpdate()==1;
+        } catch (SQLException unknown) {
+            throw new IllegalStateException("Rotation claim unavailable",unknown);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
+    /** Unlike the EOD flat check, permit a fully linked open holding. */
+    public boolean rotationJournalsClear() {
+        long stamp=lock.readLock();
+        try (var q=connection.prepareStatement("""
+                SELECT NOT EXISTS (SELECT 1 FROM urgent_exit_incidents)
+                  AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a
+                       LEFT JOIN trades t ON t.id=a.lot_id WHERE t.status IS NOT 'CLOSED')
+                  AND NOT EXISTS (SELECT 1 FROM broker_exit_intents x LEFT JOIN trades t ON t.id=x.trade_id
+                       WHERE x.broker='alpaca' COLLATE NOCASE AND (x.state IS NOT 'CONSUMED'
+                       OR t.status IS NOT 'CLOSED' OR t.symbol IS NOT x.symbol OR t.broker IS NOT x.broker))
+                  AND NOT EXISTS (SELECT 1 FROM broker_entry_intents e WHERE e.broker='alpaca' COLLATE NOCASE
+                       AND (e.state IS NOT 'ACKNOWLEDGED' OR e.intended_qty IS NULL OR e.intended_qty<=0
+                       OR (SELECT COUNT(*) FROM trades t WHERE t.broker=e.broker AND t.symbol=e.symbol
+                           AND t.entry_client_order_id=e.client_order_id AND t.quantity=e.intended_qty
+                           AND t.status IN ('OPEN','CLOSED'))<>1))
+                """);var result=q.executeQuery()) {
+            return result.next() && result.getInt(1)==1;
+        } catch (SQLException unknown) {
+            throw new IllegalStateException("Rotation journals unavailable",unknown);
+        } finally { lock.unlockRead(stamp); }
+    }
+
     public boolean hasUnresolvedBrokerIntents(String broker) {
         long stamp = lock.readLock();
         try (var q = connection.prepareStatement("""

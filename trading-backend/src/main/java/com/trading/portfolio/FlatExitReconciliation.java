@@ -9,7 +9,9 @@ import java.time.Instant;
 import java.util.Optional;
 
 final class FlatExitReconciliation {
-    record Fill(Instant time, double price) {}
+    record Fill(Instant time, double price, String fullTargetClient) {
+        Fill(Instant time, double price) { this(time,price,null); }
+    }
 
     private FlatExitReconciliation() {}
 
@@ -244,7 +246,10 @@ final class FlatExitReconciliation {
         }
         double price = left.proceeds().add(right.proceeds())
                 .divide(total, java.math.MathContext.DECIMAL128).doubleValue();
-        return Double.isFinite(price) && price > 0 ? Optional.of(new Fill(time, price)) : Optional.empty();
+        String targetClient = right.quantity().signum()==0 && lot.alreadySold()==0 && noObservedTarget(lot)
+                && "filled".equals(limit.path("status").textValue())
+                ? limit.path("client_order_id").textValue() : null;
+        return Double.isFinite(price) && price > 0 ? Optional.of(new Fill(time, price, targetClient)) : Optional.empty();
     }
 
     private record TerminalLeg(BigDecimal quantity, BigDecimal proceeds, Instant completedAt) {}

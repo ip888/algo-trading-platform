@@ -9,9 +9,7 @@ import java.time.Instant;
 import java.util.Optional;
 
 final class FlatExitReconciliation {
-    record Fill(Instant time, double price, String fullTargetClient) {
-        Fill(Instant time, double price) { this(time,price,null); }
-    }
+    record Fill(Instant time, double price) {}
 
     private FlatExitReconciliation() {}
 
@@ -246,10 +244,7 @@ final class FlatExitReconciliation {
         }
         double price = left.proceeds().add(right.proceeds())
                 .divide(total, java.math.MathContext.DECIMAL128).doubleValue();
-        String targetClient = right.quantity().signum()==0 && lot.alreadySold()==0 && noObservedTarget(lot)
-                && "filled".equals(limit.path("status").textValue())
-                ? limit.path("client_order_id").textValue() : null;
-        return Double.isFinite(price) && price > 0 ? Optional.of(new Fill(time, price, targetClient)) : Optional.empty();
+        return Double.isFinite(price) && price > 0 ? Optional.of(new Fill(time, price)) : Optional.empty();
     }
 
     private record TerminalLeg(BigDecimal quantity, BigDecimal proceeds, Instant completedAt) {}
@@ -316,11 +311,30 @@ final class FlatExitReconciliation {
     static Optional<Fill> amendedFill(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
                                       com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
         try {
-            var verified = ProtectedExitAmendment.verifyAmendment(broker, lot, amendment);
-            return reconcileTerminalPair(verified.target(), verified.stop(), lot, now);
+            return amendedSettlement(broker,lot,now,amendment).map(Settlement::fill);
         } catch (RuntimeException unknown) {
             return Optional.empty();
         }
+    }
+
+    record Settlement(Fill fill, boolean entireAmendedTarget) {}
+
+    static Optional<Settlement> amendedSettlement(ResilientBrokerClient broker, ReconciliationLot lot, Instant now,
+                                          com.trading.persistence.TradeDatabase.ExitAmendment amendment) {
+        try {
+            var verified=ProtectedExitAmendment.verifyAmendment(broker,lot,amendment);
+            return settlement(verified.target(),verified.stop(),lot,now,amendment.clientId());
+        } catch (RuntimeException unknown) {
+            return Optional.empty();
+        }
+    }
+
+    static Optional<Settlement> settlement(JsonNode target,JsonNode stop,ReconciliationLot lot,
+                                            Instant now,String clientId) {
+        return reconcileTerminalPair(target,stop,lot,now).map(fill -> new Settlement(fill,
+                lot.alreadySold()==0 && noObservedTarget(lot) && terminalZero(stop)
+                && identified(target,clientId) && "filled".equals(target.path("status").textValue())
+                && quantityMatches(target,"qty",lot.quantity()) && quantityMatches(target,"filled_qty",lot.quantity())));
     }
 
     /** Legacy single-hop API: retained for older callers/tests; use the durable record overload. */

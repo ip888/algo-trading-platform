@@ -1,8 +1,18 @@
-# Release C · Capital rotation research
+# Release ABC · Capital allocation
 
-## Delivery boundary
+## Trading path
 
-This branch contains a pure Java proposal engine, an offline stress study of the four B actions, a forward evidence screen and a session observer. The order path does not call the proposal engine. No workflow change, broker adapter, credential access, database change or order submission is included. No production flag can enable trading from C. The weekly drift report remains separate.
+The single live Alpaca main profile starts an independent IEX pricing reader with the verified session calendar. The B rank uses the same six completed five-minute bars for every target and both benchmarks. Existing holdings retain exit priority. Missing rank data preserves normal profile processing. The separate scan-cache observer below reports coverage only.
+
+C trains the existing daily-weighted 30-minute estimator on prior IEX sessions with verified calendar endpoints. It reads at most 5,000 bars per instrument and uses at most 90 calendar days. The 20-date minimum applies independently to each forecast group. The model is rebuilt after restart. It does not import development tapes or private account snapshots. Ranking needs complete windows, including the benchmarks. A missing forecast prevents discretionary rotation. Only regular strategy BUY signals enter the alternative set. Scalp and protective decisions retain their own paths.
+
+The profile checks the book during the first minute after a completed interval, uses two consecutive observations, and applies the configured entry cutoff, liquidation deadline, minimum hold and existing risk controls. Live comparisons use the doubled development cost assumption of 10 basis points per side and a correlation deduction of at most one such cost. The projected sizing pass estimates capacity after one sale. Only the regular entry evaluator and fresh cash sizing can authorize an actual bracket order. A selected purchase has a hard share ceiling and a limit price. No margin expansion or risk cap increase.
+
+The profile atomically claims a monotonic observation window in the existing SQLite bot_state table before a discretionary action. A protected exit requests an amendment of the original target with its stop retained. Replacement requires the full matching amended target execution, zero execution of the stop, successful ledger close and the next refreshed frame. An acknowledgment alone never funds a purchase. Losing an in-memory ticket on restart abandons that substitution. Existing order journals still require reconciliation. A claim can be consumed without a fill. Logs distinguish a decision and amendment status from a confirmed execution.
+
+## Evidence boundary
+
+The earlier studies below concern the offline policy. The live adapter, timing, market depth, fills and combined portfolio performance have no prospective validation yet. The 60-session and 100 independent decisions per hypothesis research requirements remain outstanding. CI is a software check. Operational release checks remain separate.
 
 ## Session observer
 
@@ -18,7 +28,7 @@ Keep the cache feed separate from IEX, SIP and development tapes. Freeze 15, 30 
 2. Each forecast is gross forward return from today's mark in basis points, with a nonnegative uncertainty allowance and positive execution costs. The caller must calibrate these on the same horizon and data source. Past losses, uncalibrated ORB strength and a measured forward outcome are invalid inputs. Apply portfolio caps, existing entry, stop and correlation checks upstream. Approved quantities exclude cash and slot limits only. All unreserved cash, non-margin capacity and contemporaneous funds must already reflect outstanding commitments.
 3. Prefer a persistent funded addition over a discretionary sale. The allocator uses CapitalAllocation's cash reserve, non-margin and buying-power constraints, whole shares and the upstream approved quantity. With no affordable addition, compare the upper estimate of holding to selling now and buying a stronger alternative, or selling to cash. Mark existing capital at the current price. A sale must actually be allowed, the holding must be at least an hour old and the advantage must persist for two windows. One portfolio call produces at most one proposal. Stable IDs support replay comparison only.
 4. A pending switch requires a matching account, decision, lot, symbol, full quantity, zero residual, confirmed fill and matched journal. Unknown, partial and contradictory reports cannot create spendable proceeds. The next frame must have later observations than the fill and freshly reconciled available cash. Revalidate the winner and all gates. Cap the replacement by both original shares and original notional. Missed deadlines, a changed target or inadequate funds leave cash unallocated.
-5. This is a stateless calculation. Before any eventual live adapter, require durable atomic reservation, idempotent replay across restarts, terminal rejection/cancel reconciliation, broker identity checks, residual protection, refreshed portfolio limits and the existing confirmed-exit path. No cancellation of protective orders is authorized by a proposal.
+5. The selector itself is stateless. The profile and durable order journals enforce the execution rules described above. No cancellation of protective orders is authorized by a proposal.
 
 ## Reproduction
 

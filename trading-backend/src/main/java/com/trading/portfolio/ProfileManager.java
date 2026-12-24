@@ -866,7 +866,7 @@ public class ProfileManager implements Runnable {
         return buy?ask:bid;
     }
 
-    private List<CapitalRotation.Holding> rotationHoldings(RotationMarket.Book book,double equity) {
+    List<CapitalRotation.Holding> rotationHoldings(RotationMarket.Book book,double equity) {
         var positions=client.getPositions();
         var orders=client.getOpenOrders(null);
         var lots=database.openReconciliationLots(brokerName);
@@ -909,6 +909,10 @@ public class ProfileManager implements Runnable {
         }
         return held;
     }
+    static Instant rotationCutoff(EodSession session,int leadMinutes) {
+        return session.deadline().minusSeconds(Math.max(1,leadMinutes*60L));
+    }
+
     private record RotationBuy(String symbol,int shares,double limit,Instant until) {}
     private RotationBuy rotationBuy;
 
@@ -916,7 +920,7 @@ public class ProfileManager implements Runnable {
                                   MarketRegime regime,double vix,String prefix) throws Exception {
         if (!canRotate(regime) || !book.current(Instant.now(),book.close())) return;
         var session=calendarForEod(Instant.now()).orElseThrow();
-        var cutoff=session.deadline().minusSeconds(Math.max(1,config.getMainEodEntryCutoffMinutes()*60L));
+        var cutoff=rotationCutoff(session,config.getMainEodEntryCutoffMinutes());
         if (!session.close().equals(book.close()) || !Instant.now().isBefore(cutoff)
                 || !book.at().plusSeconds(2400).isBefore(session.deadline())) return;
         var account=client.getAccount();
@@ -3018,8 +3022,10 @@ public class ProfileManager implements Runnable {
                             && database.getBrokerExitIntent(brokerName, lot.symbol()) == null) {
                         legacyHistoryCandidates.add(lot.id());
                     }
+                    var settlement = amendment==null ? Optional.<FlatExitReconciliation.Settlement>empty()
+                            : FlatExitReconciliation.amendedSettlement(client,lot,Instant.now(),amendment);
                     var fill = amendment != null
-                            ? FlatExitReconciliation.amendedFill(client, lot, Instant.now(), amendment)
+                            ? settlement.map(FlatExitReconciliation.Settlement::fill)
                             : legacyIntent != null
                                 ? FlatExitReconciliation.legacyBracketFill(client, lot, Instant.now(), legacyIntent)
                                 : FlatExitReconciliation.linkedFill(client, lot, Instant.now());
@@ -3033,7 +3039,8 @@ public class ProfileManager implements Runnable {
                                     legacyIntent.clientOrderId());
                     if (!closed) continue;
                     if (amendment!=null && rotationFeed!=null && rotation.reserved(Instant.now())) {
-                        rotation.record(Long.toString(lot.id()),amendment.clientId(),execution.fullTargetClient(),
+                        rotation.record(Long.toString(lot.id()),amendment.clientId(),
+                                settlement.orElseThrow().entireAmendedTarget()?amendment.clientId():null,
                                 execution.time(),(int)lot.quantity());
                     }
                     unresolved.remove(lot.symbol());

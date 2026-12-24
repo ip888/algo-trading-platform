@@ -33,6 +33,14 @@ class ProfileManagerEodScheduleTest {
         assertEquals(AFTER_CLOSE, ProfileManager.eodPhase(session, session.close()));
     }
 
+    @Test void christmasEveRotationUsesShiftedDeadlineAndCutoff() {
+        var session=ProfileManager.parseEodSession(LocalDate.parse("2026-12-24"),
+                calendar("2026-12-24","09:30","13:00"),"15:45").orElseThrow();
+        assertEquals(Instant.parse("2026-12-24T18:00:00Z"),session.close());
+        assertEquals(Instant.parse("2026-12-24T17:45:00Z"),session.deadline());
+        assertEquals(Instant.parse("2026-12-24T17:00:00Z"),ProfileManager.rotationCutoff(session,45));
+    }
+
     @Test void earlyClosePreservesConfiguredLeadTime() {
         var date = LocalDate.parse("2026-11-27");
         var session = ProfileManager.parseEodSession(date,

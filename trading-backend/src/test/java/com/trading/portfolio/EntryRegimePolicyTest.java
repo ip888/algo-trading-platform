@@ -80,4 +80,17 @@ class EntryRegimePolicyTest extends ProfileManagerTestBase {
         assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL,17));
         assertFalse(profileManager.entryRegimeStillValid(STRONG_BULL,17));
     }
+
+    @Test void unknownScanDoesNotTurnIntoAnOrderOrReuseAnOldBuy() throws Exception {
+        setUpCommon();
+        setField("entryRegimeUnknown", true);
+        var method = ProfileManager.class.getDeclaredMethod("handleBuy", String.class, Bar.class,
+            double.class, double.class, double.class, MarketRegime.class, String.class);
+        method.setAccessible(true);
+        clearInvocations(mockClient);
+        method.invoke(profileManager, "ABC", new Bar(Instant.now(), 10, 10, 10, 10, 100),
+            1000.0, 1000.0, 20.0, RANGE_BOUND, "[TEST]");
+        assertEquals(java.util.List.of("BUY_REGIME_UNKNOWN"), getField("reasons"));
+        verifyNoInteractions(mockClient);
+    }
 }

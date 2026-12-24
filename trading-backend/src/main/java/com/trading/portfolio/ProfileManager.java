@@ -914,8 +914,10 @@ public class ProfileManager implements Runnable {
                     : symbolSelector.selectSymbols(regime);
         }
         
-        if (entryRegimeUnknown) observed("ENTRY_REGIME_UNKNOWN");
-        else if (regime == MarketRegime.HIGH_VOLATILITY) observed("ENTRY_REGIME_EXIT_ONLY");
+        // This check precedes symbol analysis. It is not a rejected BUY.
+        if (entryRegimeUnknown) observed(lastRegimeAnalysis == null
+                ? "REGIME_NO_VOLATILITY" : lastRegimeAnalysis.missingInputCode());
+        else if (regime == MarketRegime.HIGH_VOLATILITY) observed("REGIME_SCAN_EXIT_ONLY");
 
         // Get account equity (cash + position values) for accurate P&L calculation
         var funds = readCycleFunds(client::getAccount, () -> {
@@ -2200,10 +2202,10 @@ public class ProfileManager implements Runnable {
             // The same enum may span multiple sizing buckets and VIX veto thresholds.
             if (!entryRegimeUnknown && decision.admits(scanned)
                     && source == scanSource && refreshed == sizingVix) return true;
-            observed(!decision.known() || entryRegimeUnknown ? "ENTRY_REGIME_UNKNOWN" :
-                    decision.regime() == MarketRegime.HIGH_VOLATILITY ? "ENTRY_REGIME_EXIT_ONLY" : "ENTRY_REGIME_CHANGED");
+            observed(!decision.known() || entryRegimeUnknown ? "BUY_RECHECK_UNKNOWN" :
+                    decision.regime() == MarketRegime.HIGH_VOLATILITY ? "BUY_RECHECK_EXIT_ONLY" : "BUY_RECHECK_CHANGED");
         } catch (RuntimeException unavailable) {
-            observed("ENTRY_REGIME_UNKNOWN");
+            observed("BUY_RECHECK_UNKNOWN");
         }
         return false;
     }
@@ -2212,7 +2214,7 @@ public class ProfileManager implements Runnable {
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
         if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
-            observed(entryRegimeUnknown || regime == null ? "ENTRY_REGIME_UNKNOWN" : "ENTRY_REGIME_EXIT_ONLY");
+            observed(entryRegimeUnknown || regime == null ? "BUY_REGIME_UNKNOWN" : "BUY_REGIME_EXIT_ONLY");
             return;
         }
         if (riskScanIncomplete || unverifiedSubmission) {

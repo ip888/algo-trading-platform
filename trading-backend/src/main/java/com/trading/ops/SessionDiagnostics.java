@@ -14,6 +14,13 @@ public final class SessionDiagnostics {
         "MARKET_CLOCK_UNKNOWN_OR_CLOSED", "EOD_CLOCK_UNKNOWN_OR_CLOSED", "EOD_UNKNOWN",
         "EOD_UNRESOLVED", "EOD_COMPLETE", "EOD_MISSED_CLOSE", "EOD_BROKER_FLAT",
         "EOD_FLAT_RECONCILIATION_UNKNOWN", "EOD_CLOSE_UNKNOWN");
+    // Only signals that reached a BUY gate have these markers. Old ENTRY_REGIME_*
+    // records mix scan and signal observations, so never infer BUY counts from them.
+    private static final Set<String> REGIME_INPUTS = Set.of("REGIME_NO_VOLATILITY",
+        "REGIME_NO_DAILY_FACTORS", "REGIME_NO_INPUTS", "REGIME_INVALID_INPUT", "REGIME_SCAN_EXIT_ONLY");
+    private static final Set<String> BUY_REGIME_STOPS = Set.of("BUY_REGIME_UNKNOWN",
+        "BUY_REGIME_EXIT_ONLY", "BUY_RECHECK_UNKNOWN", "BUY_RECHECK_EXIT_ONLY", "BUY_RECHECK_CHANGED");
+
     private static final Set<String> REASONS = Set.of("BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
         "DB_OPEN", "OFF_TARGET", "ENTRY_CAP", "POSITION_CAP", "EXISTING_POSITION", "SCALP_ONLY",
         "EOD_ENTRY_WINDOW", "PAUSED", "PENDING_BUY", "ENTRY_FILTER", "SIZING", "FRACTIONAL",
@@ -62,13 +69,19 @@ public final class SessionDiagnostics {
         var stops = new TreeMap<String,Integer>();
         var stopAlerts = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();
+        var regimeInputs = new TreeMap<String,Integer>();
+        var buyRegimeStops = new TreeMap<String,Integer>();
         for (var row : details) {
             buys += row.buys();
             sells += row.sells();
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
-                if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)
+                if (REGIME_INPUTS.contains(code)) {
+                    regimeInputs.merge(code, 1, Integer::sum);
+                } else if (BUY_REGIME_STOPS.contains(code)) {
+                    buyRegimeStops.merge(code, 1, Integer::sum);
+                } else if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)
                         || "STOP_AUDIT_HELD_LINKED".equals(code) || "RISK_SCAN_INCOMPLETE".equals(code)) {
                     stopAlerts.merge(code, 1, Integer::sum);
                 } else if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
@@ -90,7 +103,14 @@ public final class SessionDiagnostics {
         else if (holds == evaluated) { explanation = "All recorded evaluations returned HOLD."; entryObservation = "ALL_HOLD"; }
         else if (buys == 0) { explanation = "No BUY signal in the detailed cycles."; entryObservation = "NO_BUY_SIGNAL_RECORDED"; }
         else { explanation = "BUY signals recorded without a submission attempt in the detailed cycles."; entryObservation = "BUY_WITHOUT_ATTEMPT_RECORDED"; }
-        if (attempts == 0 && (evaluated == 0 || buys > 0)) {
+        if ("BUY_WITHOUT_ATTEMPT_RECORDED".equals(entryObservation)) {
+            if (!buyRegimeStops.isEmpty()) {
+                explanation += " Recorded BUY blocks at regime checks: "
+                    + buyRegimeStops.values().stream().mapToInt(Integer::intValue).sum() + ".";
+            } else {
+                explanation += " Scan skips alone cannot identify the cause for a BUY.";
+            }
+        } else if ("NO_EVALUATIONS".equals(entryObservation)) {
             var counts = evaluated == 0 && !stops.isEmpty() ? stops : rejects;
             if (!counts.isEmpty()) {
                 var top = Collections.max(counts.entrySet(), Map.Entry.comparingByValue());
@@ -118,6 +138,8 @@ public final class SessionDiagnostics {
         result.put("cycleStops", stops);
         result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
+        result.put("regimeScanWarnings", regimeInputs);
+        result.put("buyRegimeStops", buyRegimeStops);
         result.put("lastOutcome", details.isEmpty() ? null : publicOutcome(details.getLast().outcome()));
         result.put("entryObservation", entryObservation);
         // This GET endpoint is anonymous. Even ratios or coarse utilization bands are

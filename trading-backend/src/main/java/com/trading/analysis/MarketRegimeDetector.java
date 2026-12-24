@@ -35,6 +35,8 @@ public class MarketRegimeDetector {
     // Numeric fallback for existing sizing consumers. Never compare it to index thresholds.
     private static final double FALLBACK_VIX = 20.0;
     private static final Duration QUOTE_TTL = Duration.ofMinutes(1);
+    // Coalesce an outage within a scan, but let the next scan see a recovered feed.
+    private static final Duration RETRY_AFTER = Duration.ofSeconds(10);
     private final Duration cacheExpiry;
 
     // Overridable clock — replaced by the backtest harness so cache staleness is judged
@@ -105,6 +107,14 @@ public class MarketRegimeDetector {
                 && hasDailyFactors();
         }
 
+        /** Fixed, anonymous reason for an unknown scan, independent of any BUY signal. */
+        public String missingInputCode() {
+            if (volatilitySource == null || volatilitySource == VolatilitySource.UNAVAILABLE) {
+                return hasDailyFactors() ? "REGIME_NO_VOLATILITY" : "REGIME_NO_INPUTS";
+            }
+            return hasDailyFactors() ? "REGIME_INVALID_INPUT" : "REGIME_NO_DAILY_FACTORS";
+        }
+
         private boolean hasDailyFactors() {
             return trend != null && volume != null && breadth != null
                 && trend.currentPrice > 0 && Double.isFinite(trend.currentPrice)
@@ -171,7 +181,8 @@ public class MarketRegimeDetector {
         Instant now = nowSupplier.get();
         boolean cached = cachedRegime != null && !now.isBefore(cachedRegime.timestamp)
             && lastUpdate != null && now.isBefore(lastUpdate.plus(cacheExpiry));
-        if (cached && now.isBefore(cachedRegime.timestamp.plus(QUOTE_TTL))
+        if (cached && now.isBefore(cachedRegime.timestamp.plus(
+                cachedRegime.dataAvailable() ? QUOTE_TTL : RETRY_AFTER))
                 && (volatilityBar == null || LiveBarQuality.assess(volatilityBar, now) == LiveBarQuality.FRESH)) {
             return cachedRegime;
         }
@@ -395,8 +406,36 @@ public class MarketRegimeDetector {
     private VolatilitySource refreshVolatility(Instant now) {
         volatilityBar = latestFreshBar("VIX", now);
         if (volatilityBar != null) return VolatilitySource.VIX;
-        volatilityBar = latestFreshBar("VIXY", now);
+        volatilityBar = freshProxy(now);
         return volatilityBar != null ? VolatilitySource.VIXY_PROXY : VolatilitySource.UNAVAILABLE;
+    }
+
+    private Bar freshProxy(Instant now) {
+        try {
+            var latest = client.getLatestBar("VIXY").orElse(null);
+            var quality = LiveBarQuality.assess(latest, now);
+            if (quality == LiveBarQuality.FRESH) return latest;
+            if (quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE) return null;
+
+            // One bounded second read via the existing minute history endpoint.
+            // Never substitute an older bar for malformed or future data. A proxy
+            // remains a proxy and cannot supply an absolute VIX or an execution price.
+            var bars = client.getBars("VIXY", "1Min", 1);
+            if (bars == null || bars.size() != 1) return null;
+            var bar = bars.getFirst();
+            if (LiveBarQuality.assess(bar, now) != LiveBarQuality.FRESH
+                    || bar.timestamp().getNano() != 0 || bar.timestamp().getEpochSecond() % 60 != 0
+                    || bar.timestamp().isAfter(now.minusSeconds(60)) || bar.volume() <= 0
+                    || !(bar.low() > 0 && bar.low() <= Math.min(bar.open(), bar.close())
+                        && Double.isFinite(bar.high()) && bar.high() >= Math.max(bar.open(), bar.close()))) return null;
+            return bar;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (Exception unavailable) {
+            logger.debug("Volatility proxy unavailable");
+            return null;
+        }
     }
 
     private Bar latestFreshBar(String symbol, Instant now) {

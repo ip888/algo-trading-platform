@@ -41,3 +41,15 @@ it('does not infer utilization when only public cycle evidence is available', as
   expect(await screen.findByText(/Capital utilization requires an owner-only account snapshot/)).toBeTruthy();
   expect(screen.getByText(/FINAL AFFORDABILITY × 1/)).toBeTruthy();
 });
+
+it('separates regime scan warnings from blocked BUY signals', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true, json:async()=>({
+    status:'OBSERVED', evaluated:2, completed:1, failed:0, partial:false,
+    detailedCycles:1, cycleStops:{}, rejections:{ANALYSIS_STALE:3}, buy:2, sell:0, buyAttempts:0,
+    regimeScanWarnings:{REGIME_NO_VOLATILITY:1}, buyRegimeStops:{BUY_REGIME_UNKNOWN:2}
+  })}));
+  render(<SessionDiagnostics />);
+  expect(await screen.findByText(/Regime checks by cycle.*REGIME NO VOLATILITY × 1/)).toBeTruthy();
+  expect(screen.getByText(/BUY signals blocked by regime.*BUY REGIME UNKNOWN × 2/)).toBeTruthy();
+  expect(screen.getByText(/Skipped checks.*ANALYSIS STALE × 3/)).toBeTruthy();
+});

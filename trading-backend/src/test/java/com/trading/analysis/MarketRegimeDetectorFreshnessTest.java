@@ -95,4 +95,63 @@ class MarketRegimeDetectorFreshnessTest {
             List.of(bar(10, 500), bar(11, 400), bar(12, 300), bar(13, 200), bar(14, 100)));
         assertTrue(detector.getCurrentRegime().dataAvailable());
     }
+
+    @Test void unavailableInputDoesNotMaskRecoveryOnNextScan() throws Exception {
+        var first = detector.getCurrentRegime();
+        assertFalse(first.dataAvailable());
+        assertEquals("REGIME_NO_VOLATILITY", first.missingInputCode());
+        now = now.plusSeconds(5);
+        assertSame(first, detector.getCurrentRegime());
+        now = now.plusSeconds(15);
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(31, 80)));
+        var recovered = detector.getCurrentRegime();
+        assertTrue(recovered.dataAvailable());
+        assertEquals(VIXY_PROXY, recovered.volatilitySource());
+        assertEquals(20.0, recovered.vix());
+        verify(client, times(1)).getMarketHistory("SPY", 14);
+        verify(client, times(1)).getBars("VIXY", "1Min", 1);
+    }
+
+    @Test void staleProxyCanRecoverOnlyFromACompletedMinuteOfTheSameProxy() throws Exception {
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(22, 301)));
+        when(client.getBars("VIXY", "1Min", 1)).thenReturn(List.of(bar(99, 120)));
+        var reading = detector.getCurrentRegime();
+        assertTrue(reading.dataAvailable());
+        assertEquals(VIXY_PROXY, reading.volatilitySource());
+        assertEquals(20.0, reading.vix());
+        assertNotEquals(HIGH_VOLATILITY, reading.regime());
+        verifyNoInteractions(sidecar);
+        verify(client, times(1)).getBars("VIXY", "1Min", 1);
+    }
+
+    @Test void badHistoryNeverAuthorizesAnEntry() throws Exception {
+        for (var bad : List.of(List.<Bar>of(), List.of(bar(21, 0)), List.of(bar(21, 59)),
+                List.of(bar(21, 61)), List.of(bar(21, 360)), List.of(bar(21, -60)),
+                List.of(bar(21, 60), bar(22, 120)), List.of(bar(Double.NaN, 60)),
+                List.of(new Bar(now.minusSeconds(120), 10, 11, 9, 12, 10)),
+                List.of(new Bar(now.minusSeconds(60), 10, 11, 9, 10, 0)))) {
+            detector.setNowSupplier(() -> now);
+            when(client.getBars("VIXY", "1Min", 1)).thenReturn(bad);
+            assertFalse(EntryRegimePolicy.resolve(detector.getCurrentRegime(), .6).known());
+        }
+        detector.setNowSupplier(() -> now);
+        when(client.getBars("VIXY", "1Min", 1)).thenThrow(new IllegalStateException());
+        assertFalse(detector.getCurrentRegime().dataAvailable());
+    }
+
+    @Test void doNotHideFutureDataOrMissingFactors() throws Exception {
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(20, -1)));
+        assertFalse(detector.getCurrentRegime().dataAvailable());
+        verify(client, never()).getBars(anyString(), anyString(), anyInt());
+        now = now.plusSeconds(20);
+        when(client.getLatestBar("VIX")).thenReturn(Optional.of(bar(33, 0)));
+        assertEquals(HIGH_VOLATILITY, detector.getCurrentRegime().regime());
+        detector.setNowSupplier(() -> now);
+        when(client.getLatestBar("VIX")).thenReturn(Optional.empty());
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(20, 10)));
+        when(client.getMarketHistory("SPY", 14)).thenReturn(List.of());
+        var absent = detector.getCurrentRegime();
+        assertEquals("REGIME_NO_DAILY_FACTORS", absent.missingInputCode());
+        assertFalse(EntryRegimePolicy.resolve(absent, .6).known());
+    }
 }

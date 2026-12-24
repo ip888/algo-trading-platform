@@ -21,6 +21,8 @@ interface Session {
   partial: boolean;
   cycleStops: Counts;
   rejections: Counts;
+  regimeScanWarnings?: Counts;
+  buyRegimeStops?: Counts;
   explanation: string;
   capitalUtilizationAvailable?: boolean;
   postClose?: {status: string; outcome: string | null; observedAt: string | null};
@@ -67,6 +69,8 @@ export function SessionDiagnostics() {
       <div>BUY <b>{data.buy ?? '—'}</b> · SELL <b>{data.sell ?? '—'}</b> · Buy attempts <b>{data.buyAttempts ?? '—'}</b></div>
       <div>{data.explanation}</div>
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
+      {data.regimeScanWarnings && reasons(data.regimeScanWarnings) && <div>Regime checks by cycle · {reasons(data.regimeScanWarnings)}</div>}
+      {data.buyRegimeStops && reasons(data.buyRegimeStops) && <div>BUY signals blocked by regime · {reasons(data.buyRegimeStops)}</div>}
       {reasons(data.rejections) && <div>Skipped checks · {reasons(data.rejections)}</div>}
       {data.capitalUtilizationAvailable === false && <div>Capital utilization requires an owner-only account snapshot.</div>}
     </>}

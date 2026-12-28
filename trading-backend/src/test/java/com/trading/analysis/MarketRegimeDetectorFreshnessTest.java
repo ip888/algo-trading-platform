@@ -154,4 +154,80 @@ class MarketRegimeDetectorFreshnessTest {
         assertEquals("REGIME_NO_DAILY_FACTORS", absent.missingInputCode());
         assertFalse(EntryRegimePolicy.resolve(absent, .6).known());
     }
+
+    private List<Bar> spyWindow() throws Exception {
+        now = Instant.parse("2026-12-28T16:30:10Z");
+        var days = new java.util.ArrayList<Bar>();
+        for (int day : new int[]{4,7,8,9,10,11,14,15,16,17,18,21,22,23,24}) {
+            double p = 100 + .03 * days.size();
+            days.add(new Bar(java.time.LocalDate.of(2026, 12, day)
+                .atStartOfDay(java.time.ZoneId.of("America/New_York")).toInstant(),
+                p, p + .55, p - .55, p, 100));
+        }
+        var config = mock(Config.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(config.getRegimeMAShort()).thenReturn(2);
+        when(config.getRegimeMALong()).thenReturn(14);
+        when(config.getRegimeVolumePeriod()).thenReturn(3);
+        when(config.getRegimeUpdateIntervalMinutes()).thenReturn(15);
+        when(client.getMarketHistory("SPY", 24)).thenReturn(days);
+        detector = new MarketRegimeDetector(client, config, null, sidecar);
+        detector.setNowSupplier(() -> now);
+        var minutes = new java.util.ArrayList<Bar>();
+        for (int i = 0; i < 11; i++) {
+            double p = 100.4 + i * .01;
+            minutes.add(new Bar(now.minusSeconds(10 + (11 - i) * 60L), p, p + .02, p - .02, p, 100));
+        }
+        when(client.getBars("SPY", "1Min", 12)).thenReturn(minutes);
+        return minutes;
+    }
+
+    @Test void realizedUsesCompletedBarsAcrossHolidayAndExpiresAtMinuteBoundary() throws Exception {
+        var minutes = spyWindow();
+        minutes.add(bar(120, 10)); // forming minute
+        var result = detector.getCurrentRegime();
+        assertEquals(SPY_REALIZED, result.volatilitySource());
+        assertTrue(EntryRegimePolicy.resolve(result, .6).known());
+        assertNotEquals(HIGH_VOLATILITY, result.regime());
+        verifyNoInteractions(sidecar);
+        now = now.plusSeconds(50);
+        minutes.removeLast();
+        assertFalse(detector.getCurrentRegime().dataAvailable());
+        verify(client, times(2)).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void realizedNeverReplacesFreshIndexOrProxy() throws Exception {
+        spyWindow();
+        when(client.getLatestBar("VIX")).thenReturn(Optional.of(bar(35, 60)), Optional.empty());
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(12, 60)));
+        assertEquals(HIGH_VOLATILITY, detector.getCurrentRegime().regime());
+        now = now.plusSeconds(60);
+        assertEquals(VIXY_PROXY, detector.getCurrentRegime().volatilitySource());
+        verify(client, never()).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void realizedRejectsGapsMissingVolumeAndFutureBars() throws Exception {
+        var minutes = spyWindow();
+        var days = client.getMarketHistory("SPY", 24);
+        days.add(bar(120, 20));
+        assertNotNull(SpyVolatility.assess(SpyVolatility.completedHistory(days, now), minutes, now));
+        days.removeLast();
+        var saved = days.set(5, days.get(4));
+        assertNull(SpyVolatility.assess(days, minutes, now));
+        days.set(5, saved);
+        var m = minutes.set(5, minutes.get(4));
+        assertNull(SpyVolatility.assess(days, minutes, now));
+        minutes.set(5, new Bar(m.timestamp(), 100, 100, 100, 100, 0));
+        assertNull(SpyVolatility.assess(days, minutes, now));
+        minutes.set(5, m);
+        minutes.add(bar(100, -50));
+        assertFalse(detector.getCurrentRegime().dataAvailable());
+    }
+
+    @Test void realizedStressAlwaysVetoesBuys() throws Exception {
+        var minutes = spyWindow();
+        minutes.set(10, bar(103, 70));
+        var result = detector.getCurrentRegime();
+        assertEquals(SPY_REALIZED, result.volatilitySource());
+        assertEquals(HIGH_VOLATILITY, EntryRegimePolicy.resolve(result, .99).regime());
+    }
 }

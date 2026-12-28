@@ -16,9 +16,11 @@ public final class SessionDiagnostics {
         "EOD_FLAT_RECONCILIATION_UNKNOWN", "EOD_CLOSE_UNKNOWN");
     // Only signals that reached a BUY gate have these markers. Old ENTRY_REGIME_*
     // records mix scan and signal observations, so never infer BUY counts from them.
+    private static final Set<String> SOURCES = Set.of("SOURCE_VIX", "SOURCE_VIXY_PROXY",
+            "SOURCE_SPY_REALIZED", "SOURCE_UNAVAILABLE");
     private static final Set<String> REGIME_INPUTS = Set.of("REGIME_NO_VOLATILITY",
         "REGIME_NO_DAILY_FACTORS", "REGIME_NO_INPUTS", "REGIME_INVALID_INPUT", "REGIME_SCAN_EXIT_ONLY");
-    private static final Set<String> BUY_REGIME_STOPS = Set.of("BUY_REGIME_UNKNOWN",
+    private static final Set<String> BUY_REGIME_STOPS = Set.of("BUY_REGIME_UNKNOWN", "BUY_REALIZED_RESTRICTED",
         "BUY_REGIME_EXIT_ONLY", "BUY_RECHECK_UNKNOWN", "BUY_RECHECK_EXIT_ONLY", "BUY_RECHECK_CHANGED");
 
     private static final Set<String> SIZE_LIMITS = Set.of("SIZE_BASE", "SIZE_BEAR_STREAK", "SIZE_ADAPTIVE",
@@ -73,6 +75,7 @@ public final class SessionDiagnostics {
         var stopAlerts = new TreeMap<String,Integer>();
         var rejects = new TreeMap<String,Integer>();
         var regimeInputs = new TreeMap<String,Integer>();
+        var sources = new TreeMap<String,Integer>();
         var buyRegimeStops = new TreeMap<String,Integer>();
         var fractionalLimits = new TreeMap<String,Integer>();
         int recoveredMinutes = 0;
@@ -82,7 +85,9 @@ public final class SessionDiagnostics {
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
-                if (SIZE_LIMITS.contains(code)) {
+                if (SOURCES.contains(code)) {
+                    sources.merge(code.substring("SOURCE_".length()), 1, Integer::sum);
+                } else if (SIZE_LIMITS.contains(code)) {
                     fractionalLimits.merge(code, 1, Integer::sum);
                 } else if ("SCAN_MINUTE_RECOVERED".equals(code)) {
                     recoveredMinutes++;
@@ -147,6 +152,7 @@ public final class SessionDiagnostics {
         result.put("cycleStops", stops);
         result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
+        result.put("volatilitySources", sources);
         result.put("regimeScanWarnings", regimeInputs);
         result.put("buyRegimeStops", buyRegimeStops);
         result.put("fractionalLimits", fractionalLimits);

@@ -1,6 +1,7 @@
 package com.trading.portfolio;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MarketRegimeDetector;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import static com.trading.portfolio.EntryRegimePolicyTest.reading;
@@ -190,11 +191,15 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
     }
 
     private void invokeRealBuyCandidate() throws Exception {
+        invokeRealBuyCandidate(15);
+    }
+
+    private void invokeRealBuyCandidate(double vix) throws Exception {
         var buy = ProfileManager.class.getDeclaredMethod("handleBuy", String.class,
             com.trading.api.model.Bar.class, double.class, double.class, double.class,
             MarketRegime.class, String.class);
         buy.setAccessible(true);
-        buy.invoke(profileManager, "SPY", freshBar(100), 10_000.0, 5_000.0, 15.0,
+        buy.invoke(profileManager, "SPY", freshBar(100), 10_000.0, 5_000.0, vix,
             MarketRegime.WEAK_BULL, "[TEST]");
     }
 
@@ -281,5 +286,48 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
             anyDouble(), anyDouble(), anyDouble());
         verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
             anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    private MarketRegimeDetector.MarketRegimeAnalysis spyReading() throws Exception {
+        var a = reading(MarketRegime.WEAK_BULL, .8, 20);
+        var source = MarketRegimeDetector.VolatilitySource.SPY_REALIZED;
+        setField("scanSource", source);
+        return new MarketRegimeDetector.MarketRegimeAnalysis(a.regime(), a.confidence(), a.trend(),
+            a.volume(), a.breadth(), a.vix(), a.timestamp(), source);
+    }
+
+    @Test void realizedCapsProtectedEntryWithoutChangingStops() throws Exception {
+        var detector = prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        var spy = spyReading();
+        when(detector.getCurrentRegime()).thenReturn(spy);
+        invokeRealBuyCandidate(20);
+        verify(mockDatabase).claimBrokerEntryIntent(eq("alpaca"), eq("SPY"), anyString(),
+            eq(1.0), eq(99.0), eq(102.0));
+        verify(mockClient).placeBracketOrderTracked(eq("SPY"), eq(1.0), eq("buy"),
+            eq(102.0), eq(99.0), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    @Test void sourceChangeAfterClaimReleasesUnsubmittedRealizedEntry() throws Exception {
+        var detector = prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        var spy = spyReading();
+        when(detector.getCurrentRegime()).thenReturn(spy, reading(MarketRegime.WEAK_BULL, .8, 20));
+        invokeRealBuyCandidate(20);
+        var id = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mockDatabase).claimBrokerEntryIntent(eq("alpaca"), eq("SPY"), id.capture(),
+            eq(1.0), anyDouble(), anyDouble());
+        verify(mockDatabase).releaseBrokerEntryIntent("alpaca", "SPY", id.getValue());
+        verify(mockClient, never()).placeBracketOrderTracked(anyString(), anyDouble(), anyString(),
+            anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
+    }
+
+    @Test void realizedCannotScaleUpAverageDownScalpOrBuyInverse() {
+        var longs = java.util.List.of("SPY", "SH");
+        var inverse = java.util.List.of("SH");
+        assertFalse(EntryRegimePolicy.conservativeLong("SH", longs, inverse, false, false, MarketRegime.WEAK_BULL));
+        assertFalse(EntryRegimePolicy.conservativeLong("SPY", longs, inverse, true, false, MarketRegime.WEAK_BULL));
+        assertFalse(EntryRegimePolicy.conservativeLong("SPY", longs, inverse, false, true, MarketRegime.WEAK_BULL));
+        assertFalse(EntryRegimePolicy.conservativeLong("SPY", longs, inverse, false, false, MarketRegime.STRONG_BEAR));
+        assertEquals(0.0, EntryRegimePolicy.conservativeShares(.999));
+        assertEquals(0.0, EntryRegimePolicy.conservativeShares(Double.POSITIVE_INFINITY));
     }
 }

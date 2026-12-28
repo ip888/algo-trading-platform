@@ -32,6 +32,9 @@ public class MarketRegimeDetector {
     private MarketRegimeAnalysis cachedRegime;
     private Instant lastUpdate;
     private Bar volatilityBar;
+    private List<Bar> spyDaily = List.of();
+    private boolean spyStress;
+    private boolean invalidVolatilityInput;
     // Numeric fallback for existing sizing consumers. Never compare it to index thresholds.
     private static final double FALLBACK_VIX = 20.0;
     private static final Duration QUOTE_TTL = Duration.ofMinutes(1);
@@ -50,6 +53,7 @@ public class MarketRegimeDetector {
         this.nowSupplier = Objects.requireNonNull(supplier);
         cachedRegime = null;
         lastUpdate = null;
+        spyDaily = List.of();
         volatilityBar = null;
     }
 
@@ -81,7 +85,7 @@ public class MarketRegimeDetector {
         HIGH_VOLATILITY   // Choppy + high VIX
     }
     
-    public enum VolatilitySource { VIX, VIXY_PROXY, UNAVAILABLE }
+    public enum VolatilitySource { VIX, VIXY_PROXY, SPY_REALIZED, UNAVAILABLE }
 
     /**
      * Complete regime analysis with confidence
@@ -183,11 +187,15 @@ public class MarketRegimeDetector {
             && lastUpdate != null && now.isBefore(lastUpdate.plus(cacheExpiry));
         if (cached && now.isBefore(cachedRegime.timestamp.plus(
                 cachedRegime.dataAvailable() ? QUOTE_TTL : RETRY_AFTER))
+                && (cachedRegime.volatilitySource != VolatilitySource.SPY_REALIZED
+                        || SpyVolatility.current(volatilityBar, now))
                 && (volatilityBar == null || LiveBarQuality.assess(volatilityBar, now) == LiveBarQuality.FRESH)) {
             return cachedRegime;
         }
 
-        boolean refreshDaily = !cached || !cachedRegime.hasDailyFactors();
+        boolean refreshDaily = !cached || !cachedRegime.hasDailyFactors()
+                || !lastUpdate.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate()
+                    .equals(now.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate());
         cachedRegime = detectRegime(now, refreshDaily);
         if (refreshDaily) {
             lastUpdate = now;
@@ -206,7 +214,8 @@ public class MarketRegimeDetector {
             // Only the index can satisfy absolute VIX thresholds. The ETF price
             // depends on futures rolls and splits and cannot stand in for it.
             double vix = source == VolatilitySource.VIX ? volatilityBar.close() : Double.NaN;
-            MarketRegime regime = classifyRegime(trend, volume, breadth, vix);
+            MarketRegime regime = source == VolatilitySource.SPY_REALIZED && spyStress
+                    ? MarketRegime.HIGH_VOLATILITY : classifyRegime(trend, volume, breadth, vix);
             double confidence = calculateConfidence(trend, volume, breadth, vix, regime);
             // ── ML sidecar overlay ────────────────────────────────────────────
             // Consult the Python RandomForest sidecar trained on trade history.
@@ -270,6 +279,8 @@ public class MarketRegimeDetector {
         
         // Get historical bars (need enough for 200-day MA)
         var bars = client.getMarketHistory(symbol, longPeriod + 10);
+        // Reuse the same as-of daily sample as the trend. No extra history fetch.
+        spyDaily = SpyVolatility.completedHistory(bars, nowSupplier.get());
         
         if (bars.size() < longPeriod) {
             logger.warn("Insufficient bars for MA calculation: {} (need {})", bars.size(), longPeriod);
@@ -404,10 +415,28 @@ public class MarketRegimeDetector {
     }
     
     private VolatilitySource refreshVolatility(Instant now) {
+        spyStress = invalidVolatilityInput = false;
         volatilityBar = latestFreshBar("VIX", now);
         if (volatilityBar != null) return VolatilitySource.VIX;
         volatilityBar = freshProxy(now);
-        return volatilityBar != null ? VolatilitySource.VIXY_PROXY : VolatilitySource.UNAVAILABLE;
+        if (volatilityBar != null) return VolatilitySource.VIXY_PROXY;
+        if (invalidVolatilityInput || Thread.currentThread().isInterrupted()
+                || !SpyVolatility.validHistory(spyDaily, now)) return VolatilitySource.UNAVAILABLE;
+        try {
+            var minutes = client.getBars("SPY", "1Min", SpyVolatility.REQUEST);
+            var reading = SpyVolatility.assess(spyDaily, minutes, now);
+            if (reading != null && !Thread.currentThread().isInterrupted()
+                    && SpyVolatility.current(reading.last(), nowSupplier.get())) {
+                volatilityBar = reading.last();
+                spyStress = reading.stressed();
+                return VolatilitySource.SPY_REALIZED;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (Exception unavailable) {
+            logger.debug("Realized volatility unavailable");
+        }
+        return VolatilitySource.UNAVAILABLE;
     }
 
     private Bar freshProxy(Instant now) {
@@ -415,13 +444,21 @@ public class MarketRegimeDetector {
             var latest = client.getLatestBar("VIXY").orElse(null);
             var quality = LiveBarQuality.assess(latest, now);
             if (quality == LiveBarQuality.FRESH) return latest;
-            if (quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE) return null;
+            if (quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE) {
+                invalidVolatilityInput = true;
+                return null;
+            }
 
             // One bounded second read via the existing minute history endpoint.
             // Never substitute an older bar for malformed or future data. A proxy
             // remains a proxy and cannot supply an absolute VIX or an execution price.
             var bars = client.getBars("VIXY", "1Min", 1);
-            return LiveBarQuality.completedMinute(bars, now);
+            var completed = LiveBarQuality.completedMinute(bars, now);
+            if (completed == null && bars != null && !bars.isEmpty()) {
+                invalidVolatilityInput = bars.size() != 1
+                        || LiveBarQuality.assess(bars.getFirst(), now) != LiveBarQuality.STALE;
+            }
+            return completed;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return null;
@@ -433,9 +470,11 @@ public class MarketRegimeDetector {
 
     private Bar latestFreshBar(String symbol, Instant now) {
         try {
-            return client.getLatestBar(symbol)
-                .filter(bar -> LiveBarQuality.assess(bar, now) == LiveBarQuality.FRESH)
-                .orElse(null);
+            var bar = client.getLatestBar(symbol).orElse(null);
+            var quality = LiveBarQuality.assess(bar, now);
+            if (quality == LiveBarQuality.FRESH) return bar;
+            invalidVolatilityInput = quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE;
+            return null;
         } catch (Exception e) {
             logger.debug("Volatility bar unavailable for {}", symbol);
             return null;

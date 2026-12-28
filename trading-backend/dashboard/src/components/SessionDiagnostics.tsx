@@ -21,6 +21,7 @@ interface Session {
   partial: boolean;
   cycleStops: Counts;
   rejections: Counts;
+  volatilitySources?: Counts;
   regimeScanWarnings?: Counts;
   buyRegimeStops?: Counts;
   fractionalLimits?: Counts;
@@ -71,6 +72,7 @@ export function SessionDiagnostics() {
       <div>BUY <b>{data.buy ?? '—'}</b> · SELL <b>{data.sell ?? '—'}</b> · Buy attempts <b>{data.buyAttempts ?? '—'}</b></div>
       <div>{data.explanation}</div>
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
+      {data.volatilitySources && reasons(data.volatilitySources) && <div>Volatility source by cycle · {reasons(data.volatilitySources)}</div>}
       {data.regimeScanWarnings && reasons(data.regimeScanWarnings) && <div>Regime checks by cycle · {reasons(data.regimeScanWarnings)}</div>}
       {data.buyRegimeStops && reasons(data.buyRegimeStops) && <div>BUY signals blocked by regime · {reasons(data.buyRegimeStops)}</div>}
       {data.fractionalLimits && reasons(data.fractionalLimits) && <div>First limit below one share (included in FRACTIONAL) · {reasons(data.fractionalLimits)}</div>}

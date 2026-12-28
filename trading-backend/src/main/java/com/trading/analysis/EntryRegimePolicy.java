@@ -25,6 +25,11 @@ public final class EntryRegimePolicy {
                 || !Double.isFinite(a.vix()) || a.vix() <= 0) {
             return new Decision(MarketRegime.RANGE_BOUND, false);
         }
+        // Low confidence cannot turn a bearish realized-mode scan into an eligible range entry.
+        if (a.volatilitySource() == VolatilitySource.SPY_REALIZED
+                && (a.regime() == MarketRegime.WEAK_BEAR || a.regime() == MarketRegime.STRONG_BEAR)) {
+            return new Decision(a.regime(), true);
+        }
         return new Decision(a.confidence() < minConfidence ? MarketRegime.RANGE_BOUND : a.regime(), true);
     }
 

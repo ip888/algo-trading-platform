@@ -320,6 +320,16 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
             anyDouble(), anyDouble(), nullable(Double.class), nullable(Double.class), anyString());
     }
 
+    @Test void lowConfidenceCannotNormalizeBearishRealizedScanIntoLongAdmission() throws Exception {
+        var a = reading(MarketRegime.WEAK_BEAR, .4, 20);
+        var spy = new MarketRegimeDetector.MarketRegimeAnalysis(a.regime(), a.confidence(), a.trend(),
+            a.volume(), a.breadth(), a.vix(), a.timestamp(), MarketRegimeDetector.VolatilitySource.SPY_REALIZED);
+        var decision = EntryRegimePolicy.resolve(spy, .6);
+        assertEquals(MarketRegime.WEAK_BEAR, decision.regime());
+        assertFalse(decision.admits(MarketRegime.RANGE_BOUND));
+        assertEquals(MarketRegime.RANGE_BOUND, EntryRegimePolicy.resolve(a, .6).regime());
+    }
+
     @Test void realizedCannotScaleUpAverageDownScalpOrBuyInverse() {
         var longs = java.util.List.of("SPY", "SH");
         var inverse = java.util.List.of("SH");

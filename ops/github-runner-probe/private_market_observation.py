@@ -18,7 +18,7 @@ def _instant(raw):
     return parsed.astimezone(dt.timezone.utc)
 
 
-def post_close_checks(result, now):
+def post_close_checks(result, now, *, scheduled=False):
     """Use the private payload, never the public status, to evaluate a single snapshot."""
     def read(name, kind):
         item=result[name]
@@ -59,13 +59,20 @@ def post_close_checks(result, now):
     if (reconciliation['status'] not in ('matched','difference_observed')
             or journals['status']!='observed' or not isinstance(journals['orders'],list)):
         raise ValueError('Incomplete reconciliation')
+    # ProfileManager resets the release probe every cycle and only arms it
+    # under deploy maintenance. Routine closed-session reconciliation runs
+    # outside that hold. A dispatch still requires positive readiness evidence.
+    entry=health['releaseEntryState']
+    unpaused=not (pause['paused'] or pause['maintenance'] or heartbeat['newEntriesSoftPaused'])
+    routine_idle=(scheduled is True and entry=='NOT_TESTED' and unpaused
+                  and clock['is_open'] is False and start<=close+dt.timedelta(minutes=30))
     return {
         'market_closed':clock['is_open'] is False,
         'account_active':account['status']=='ACTIVE',
         'positions_clear':positions==[], 'orders_clear':orders==[],
         'healthy':health['status']=='healthy' and heartbeat['status']=='ok',
-        'entry_state_clear':health['releaseEntryState'] in ('NEXT_SESSION_PENDING','PREOPEN_ARMED'),
-        'pause_clear':not (pause['paused'] or pause['maintenance'] or heartbeat['newEntriesSoftPaused']),
+        'entry_state_clear':entry in ('NEXT_SESSION_PENDING','PREOPEN_ARMED') or routine_idle,
+        'pause_clear':unpaused,
         'integrity_ok':db['status']=='ok' and db['integrity_ok'] is True,
         'matched':reconciliation['status']=='matched' and reconciliation['differences']==[],
         'trades_clear':flags['trades_clear'] and db['open_trades']==[],
@@ -76,7 +83,7 @@ def post_close_checks(result, now):
     }
 
 
-def assess(result, now):
+def assess(result, now, *, scheduled=False):
     status=result.setdefault('status',{})
     # Neither injected verdicts nor a skipped run can produce a passing check.
     status.pop('post_close_check_complete',None)
@@ -85,7 +92,7 @@ def assess(result, now):
         return
     status['post_close_check_complete']=False
     try:
-        checks=post_close_checks(result,now)
+        checks=post_close_checks(result,now,scheduled=scheduled)
     except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
         return
     result['post_close_checks']=checks
@@ -122,7 +129,8 @@ def main():
     if not any(m.get('path')=='/data' and m.get('volume') for m in machine.get('config',{}).get('mounts',[])):
         raise RuntimeError('Persistent data volume unavailable')
     source=Path(__file__).with_name('market_observation.py').read_text()
-    if os.environ.get('MONITOR_ONLY_SESSION','false').lower()=='true':
+    only_session=os.environ.get('MONITOR_ONLY_SESSION','false').lower()=='true'
+    if only_session:
         source=source.replace('ONLY_SESSION=False','ONLY_SESSION=True')
     code,execution=probe.http(probe.MACHINES+'/'+machine['id']+'/exec',token,
         {'cmd':'python3 -','stdin':source,'timeout':60})
@@ -132,7 +140,8 @@ def main():
     if not isinstance(result,dict) or result.get('completed') is not True:raise RuntimeError('No observation completion')
     result['machine']={'id':machine['id'],'state':machine['state'],'image_ref':machine.get('image_ref'),
                        'mounts':machine.get('config',{}).get('mounts')}
-    assess(result,dt.datetime.now(dt.timezone.utc))
+    assess(result,dt.datetime.now(dt.timezone.utc),
+           scheduled=only_session and os.environ.get('GITHUB_EVENT_NAME')=='schedule')
     # Enrich only the private envelope. Never change public status or request additional data.
     if 'shadow_universe' in result:
         try:

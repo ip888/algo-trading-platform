@@ -222,6 +222,13 @@ public final class WalkForwardBacktestHarness {
             replayClient.loadBars(symbol, "15Min", cache.getOrFetch(liveClient, symbol, "15Min", fifteenMinLimit));
             replayClient.loadBars(symbol, "1Hour", cache.getOrFetch(liveClient, symbol, "1Hour", oneHourLimit));
         }
+        if (!tradedSymbols.contains(MARKET_PROXY)) {
+            try {
+                replayClient.loadBars(MARKET_PROXY, "1Min", cache.getOrFetch(liveClient, MARKET_PROXY, "1Min", oneMinLimit));
+            } catch (Exception unavailable) {
+                logger.warn("SPY minute history unavailable for realized volatility");
+            }
+        }
         // A daily close cannot establish a fresh intraday proxy. Completed 5Min bars
         // are visible at the 300-second freshness boundary on the replay clock.
         try {
@@ -406,6 +413,12 @@ public final class WalkForwardBacktestHarness {
             return;
         }
         boolean isScalpSignal = signal instanceof TradingSignal.ScalpBuy;
+        boolean realized = regime.volatilitySource() == MarketRegimeDetector.VolatilitySource.SPY_REALIZED;
+        if (realized && !EntryRegimePolicy.conservativeLong(symbol, config.getMainBullishSymbols(),
+                config.getMainBearishSymbols(), openPositions.containsKey(symbol), isScalpSignal, regime.regime())) {
+            gateBlockCounts.merge("realized risk restriction", 1, Integer::sum);
+            return;
+        }
         if (gatesEnabled) {
             String blockReason = checkEntryGates(symbol, price, regime, isScalpSignal, t);
             if (blockReason != null) {
@@ -441,6 +454,7 @@ public final class WalkForwardBacktestHarness {
         // same constant-$-risk formula, same config flag, independent of ATR_STOPS/ATR_SIZING.
         if (config.isRiskParitySizingEnabled() && stopLoss > 0.0 && stopLoss < price) {
             double riskParitySize = positionSizer.calculateAtrPositionSize(symbol, equity, price, stopLoss);
+            if (realized && (!Double.isFinite(riskParitySize) || riskParitySize <= 0)) return;
             if (riskParitySize > 0) {
                 shares = Math.min(shares, riskParitySize);
             }
@@ -451,6 +465,10 @@ public final class WalkForwardBacktestHarness {
         double tierMaxNotional = equity * tierParams.maxPositionPercent();
         if (shares * price > tierMaxNotional && tierMaxNotional > 0) {
             shares = tierMaxNotional / price;
+        }
+        if (realized) {
+            shares = EntryRegimePolicy.conservativeShares(shares);
+            if (shares * price < 10.0) return;
         }
         if (shares <= 0 || shares * price < 1.0) {
             return;

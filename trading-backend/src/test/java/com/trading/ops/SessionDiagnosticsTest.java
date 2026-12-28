@@ -238,4 +238,17 @@ class SessionDiagnosticsTest {
             assertFalse(data.toString().contains("SIZE_PRIVATE"));
         }
     }
+
+    @Test void volatilityInputsAreNotRejectionsOrPrivateLabels() {
+        try (var db = new TradeDatabase(dir.resolve("volatility.db").toString())) {
+            db.recordEvaluationCycle("alpaca", "ALPACA", open, true, 1, 0, 0, 0, 0,
+                new ScanDetail(open, 1, 0, 0, "SCANNED",
+                    "SOURCE_SPY_REALIZED,BUY_REALIZED_RESTRICTED,SOURCE_PRIVATE"));
+            var data = SessionDiagnostics.read(db, "alpaca", open, close, open.plusSeconds(5));
+            assertEquals(Map.of("SPY_REALIZED", 1), data.get("volatilitySources"));
+            assertEquals(Map.of("BUY_REALIZED_RESTRICTED", 1), data.get("buyRegimeStops"));
+            assertEquals(Map.of("UNCLASSIFIED", 1), data.get("rejections"));
+            assertFalse(data.toString().contains("SOURCE_PRIVATE"));
+        }
+    }
 }

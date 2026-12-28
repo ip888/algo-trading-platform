@@ -945,6 +945,7 @@ public class ProfileManager implements Runnable {
         }
         
         // This check precedes symbol analysis. It is not a rejected BUY.
+        if (scanSource != null) observed("SOURCE_" + scanSource.name());
         if (entryRegimeUnknown) observed(lastRegimeAnalysis == null
                 ? "REGIME_NO_VOLATILITY" : lastRegimeAnalysis.missingInputCode());
         else if (regime == MarketRegime.HIGH_VOLATILITY) observed("REGIME_SCAN_EXIT_ONLY");
@@ -2307,6 +2308,13 @@ public class ProfileManager implements Runnable {
             observed(com.trading.ops.EntryBlockCode.STOP_UNVERIFIED.code());
             return;
         }
+        boolean realized = scanSource == MarketRegimeDetector.VolatilitySource.SPY_REALIZED;
+        if (realized && !EntryRegimePolicy.conservativeLong(symbol, profile.bullishSymbols(),
+                profile.bearishSymbols(), portfolio.getPosition(symbol).isPresent()
+                        || database.hasOpenTrade(symbol, brokerName), scalpOverrides != null, regime)) {
+            observed("BUY_REALIZED_RESTRICTED");
+            return;
+        }
         // Reject stale/invalid data before even checking broker-dependent timing.
         if (!acceptLiveBar(symbol, referenceBar, "entry")) return;
         if (client.hasDurableSellSafety() && config.isEodExitEnabled() && !isGoodEntryTime()) {
@@ -2419,6 +2427,15 @@ public class ProfileManager implements Runnable {
             return;
         }
 
+        if (realized) {
+            // Retain the original approved stop-risk budget for final wire-price rounding.
+            // Only shrink the requested quantity. Never promote a fraction to a share.
+            positionSize = EntryRegimePolicy.conservativeShares(positionSize);
+            if (positionSize == 0) {
+                observed("FRACTIONAL");
+                return;
+            }
+        }
         if (fractionalAt != null) fractionalAt.remove(symbol);
         TradePosition newPosition = new TradePosition(
             symbol,

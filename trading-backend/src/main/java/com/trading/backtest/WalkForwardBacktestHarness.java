@@ -1,5 +1,6 @@
 package com.trading.backtest;
 
+import com.trading.analysis.DecisionCycle;
 import com.trading.backtest.BacktestReportGenerator.BacktestReport;
 import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MarketAnalyzer;
@@ -318,7 +319,8 @@ public final class WalkForwardBacktestHarness {
 
             // Cycle-level halts (apply to every symbol, matching live's pre-loop circuit-breaker
             // and daily-loss/profit checks in ProfileManager.handleBuy/EntryEvaluator).
-            boolean haltAllEntries = !session.isOpen(t) || !policy.admits(regimeAnalysis.regime());
+            var cycle = DecisionCycle.at(t, policy);
+            boolean haltAllEntries = !session.isOpen(t) || !cycle.ready();
             if (haltAllEntries) {
                 String reason = !session.isOpen(t) ? "market closed"
                     : !policy.known() ? "regime inputs unavailable" : "high volatility";
@@ -346,7 +348,7 @@ public final class WalkForwardBacktestHarness {
                     if (openPositions.size() >= effectiveMaxPositions) break;
                     double price = executionPrice(symbol, session, t);
                     if (Double.isNaN(price)) continue;
-                    tryEnter(symbol, price, regimeAnalysis, t);
+                    tryEnter(symbol, price, regimeAnalysis, t, cycle);
                 }
             }
 
@@ -401,10 +403,10 @@ public final class WalkForwardBacktestHarness {
         equityCurve.add(new double[]{end.getEpochSecond(), equity + openPositionsValue(finalObservation)});
     }
 
-    private void tryEnter(String symbol, double price, MarketRegimeDetector.MarketRegimeAnalysis regime, Instant t) {
+    private void tryEnter(String symbol, double price, MarketRegimeDetector.MarketRegimeAnalysis regime, Instant t, DecisionCycle cycle) {
         TradingSignal signal;
         try {
-            signal = strategyManager.evaluate(symbol, price, 0, regime.regime());
+            signal = cycle.signal(() -> strategyManager.evaluate(symbol, price, 0, regime.regime()));
         } catch (Exception e) {
             logger.debug("{}: signal evaluation failed at {}: {}", symbol, t, e.getMessage());
             return;

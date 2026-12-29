@@ -2,6 +2,15 @@ package com.trading.portfolio;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.trading.analysis.EntryRegimePolicy;
+import com.trading.analysis.DecisionCycle;
+import com.trading.api.model.Bar;
+import com.trading.backtest.HistoricalReplayBrokerClient;
+import com.trading.strategy.StrategyManager;
+import com.trading.strategy.TradingSignal;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 import com.trading.analysis.MarketRegimeDetector;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import static com.trading.portfolio.EntryRegimePolicyTest.reading;
@@ -339,5 +348,59 @@ class EntryAffordabilityTest extends ProfileManagerTestBase {
         assertFalse(EntryRegimePolicy.conservativeLong("SPY", longs, inverse, false, false, MarketRegime.STRONG_BEAR));
         assertEquals(0.0, EntryRegimePolicy.conservativeShares(.999));
         assertEquals(0.0, EntryRegimePolicy.conservativeShares(Double.POSITIVE_INFINITY));
+    }
+
+    @Test void syntheticOpeningThroughRealSignalSizingAndMockBracket() throws Exception {
+        prepareBuyCandidate(account(10_000, 500, 1_000, 300));
+        when(mockConfig.getRegimeMAShort()).thenReturn(2);
+        when(mockConfig.getRegimeMALong()).thenReturn(14);
+        when(mockConfig.getRegimeVolumePeriod()).thenReturn(3);
+        when(mockConfig.getRegimeUpdateIntervalMinutes()).thenReturn(15);
+        var et = ZoneId.of("America/New_York");
+        var open = Instant.parse("2026-12-29T14:30:00Z");
+        var clock = open.plusSeconds(41*60 + 10);
+        var replay = new HistoricalReplayBrokerClient(clock);
+        var daily = new ArrayList<Bar>();
+        for (var date = open.atZone(et).toLocalDate().minusDays(1); daily.size()<100; date=date.minusDays(1)) {
+            if (date.getDayOfWeek().getValue() > 5 || com.trading.filters.MarketHoursFilter.isNyseHoliday(date)) continue;
+            double p = 99.7 - daily.size() * .03;
+            daily.addFirst(new Bar(date.atStartOfDay(et).toInstant(), p, p+.55, p-.55, p, 100));
+        }
+        for (String symbol : List.of("SPY","XLK","XLF","XLE","XLV","XLI","XLC","XLU","XLB"))
+            replay.loadBars(symbol, "1Day", daily);
+        var bars = new ArrayList<Bar>();
+        for (int i=0; i<30; i++) bars.add(new Bar(open.plusSeconds(60L*i),99.5,99.7,99.3,99.5,100));
+        for (int i=0; i<=10; i++) {
+            double p = 99.7 + .03*i;
+            bars.add(new Bar(open.plusSeconds(60L*(30+i)),p,p+.02,p-.02,p,100));
+        }
+        replay.loadBars("SPY","1Min",bars);
+        var detector = new MarketRegimeDetector(replay, mockConfig, null);
+        detector.setNowSupplier(replay::getSimulatedNow);
+        var observation = detector.getCurrentRegime();
+        var policy = EntryRegimePolicy.resolve(observation, mockConfig.getMinRegimeConfidence());
+        assertEquals(MarketRegimeDetector.VolatilitySource.SPY_REALIZED, observation.volatilitySource());
+        assertEquals(MarketRegime.WEAK_BULL, policy.regime());
+        var cycle = DecisionCycle.at(clock, policy);
+        var cursor = new DecisionCycle.Cursor(open);
+        var event = cycle.next("SPY", replay.getBars("SPY","1Min",6), clock,cursor);
+        assertEquals(DecisionCycle.Outcome.NEW_BAR, event.outcome());
+        var manager = new StrategyManager(replay);
+        manager.setNowSupplier(() -> clock.atZone(et));
+        var signal = cycle.signal(() -> manager.evaluate("SPY",event.bar().close(),0,policy.regime()));
+        assertInstanceOf(TradingSignal.Buy.class, signal);
+        assertEquals(100.0, event.bar().close(), .00001);
+        setField("regimeDetector",detector);
+        setField("scanSource",observation.volatilitySource());
+        // The execution fixture uses a fresh local timestamp at the same synthetic price.
+        // No live clock substitution, broker connection or actual acknowledgement.
+        invokeRealBuyCandidate(observation.vix());
+        assertEquals(DecisionCycle.Outcome.REPEATED, cycle.next("SPY",bars,clock,cursor).outcome());
+        verify(mockDatabase).claimBrokerEntryIntent(eq("alpaca"),eq("SPY"),anyString(),eq(1.0),eq(99.0),eq(102.0));
+        verify(mockClient).placeBracketOrderTracked(eq("SPY"),eq(1.0),eq("buy"),eq(102.0),eq(99.0),
+                nullable(Double.class), nullable(Double.class),anyString());
+        // Risk signals remain callable when entry data is unavailable.
+        assertFalse(DecisionCycle.at(clock,new EntryRegimePolicy.Decision(MarketRegime.RANGE_BOUND,false)).ready());
+        assertInstanceOf(TradingSignal.Sell.class, manager.evaluate("SPY",98,1,MarketRegime.RANGE_BOUND));
     }
 }

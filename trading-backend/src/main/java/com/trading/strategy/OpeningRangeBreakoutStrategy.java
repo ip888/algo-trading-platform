@@ -1,5 +1,6 @@
 package com.trading.strategy;
 
+import com.trading.analysis.DecisionCycle;
 import com.trading.api.BrokerClient;
 import com.trading.api.model.Bar;
 import org.slf4j.Logger;
@@ -152,7 +153,7 @@ public class OpeningRangeBreakoutStrategy {
 
     private OrbLevel computeOrb(String symbol, LocalDate date, BrokerClient client, int depth) {
         try {
-            List<Bar> bars = client.getBars(symbol, "1Min", depth);
+            List<Bar> bars = DecisionCycle.history(client.getBars(symbol, "1Min", depth), "1Min");
             if (bars == null || bars.isEmpty()) return null;
 
             Instant openInstant = date.atTime(9, 30).atZone(ET).toInstant();

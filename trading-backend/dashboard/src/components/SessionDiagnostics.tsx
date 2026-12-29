@@ -22,6 +22,16 @@ interface Session {
   cycleStops: Counts;
   rejections: Counts;
   volatilitySources?: Counts;
+  entryPhases?: Counts;
+  entryBarEvents?: Counts;
+  lastEntryPhase?: string | null;
+  buySignalsBySource?: Counts;
+  lastScanSource?: string | null;
+  volatilityDetails?: Counts;
+  recordedRegimes?: Counts;
+  unknownBuyCycles?: number;
+  unknownBuyBlocksFirst11Minutes?: number;
+  lastUnknownBuyCycle?: string | null;
   regimeScanWarnings?: Counts;
   buyRegimeStops?: Counts;
   fractionalLimits?: Counts;
@@ -73,6 +83,17 @@ export function SessionDiagnostics() {
       <div>{data.explanation}</div>
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
       {data.volatilitySources && reasons(data.volatilitySources) && <div>Volatility source by cycle · {reasons(data.volatilitySources)}</div>}
+      {data.lastEntryPhase && <div>Last entry scan · {data.lastEntryPhase.replaceAll('_',' ')}</div>}
+      {data.entryPhases && reasons(data.entryPhases) && <div>Entry scan phases · {reasons(data.entryPhases)}</div>}
+      {data.entryBarEvents && reasons(data.entryBarEvents) && <div>Entry bar events · {reasons(data.entryBarEvents)}</div>}
+      {data.lastScanSource && <div>Last cycle source · {data.lastScanSource.replaceAll('_',' ')}</div>}
+      {data.buySignalsBySource && reasons(data.buySignalsBySource) && <div>BUY signals by cycle source · {reasons(data.buySignalsBySource)}</div>}
+      {data.volatilityDetails && reasons(data.volatilityDetails) && <div>Volatility checks · {reasons(data.volatilityDetails)}</div>}
+      {data.recordedRegimes && reasons(data.recordedRegimes) && <div>Recorded regimes · {reasons(data.recordedRegimes)}</div>}
+      {!!data.unknownBuyCycles && data.lastUnknownBuyCycle && <div>
+        Unknown regime blocked BUY in {data.unknownBuyCycles} cycle(s) · Last {time(data.lastUnknownBuyCycle)}
+        {data.unknownBuyBlocksFirst11Minutes != null && <> · Blocks in first 11 minutes {data.unknownBuyBlocksFirst11Minutes}</>}
+      </div>}
       {data.regimeScanWarnings && reasons(data.regimeScanWarnings) && <div>Regime checks by cycle · {reasons(data.regimeScanWarnings)}</div>}
       {data.buyRegimeStops && reasons(data.buyRegimeStops) && <div>BUY signals blocked by regime · {reasons(data.buyRegimeStops)}</div>}
       {data.fractionalLimits && reasons(data.fractionalLimits) && <div>First limit below one share (included in FRACTIONAL) · {reasons(data.fractionalLimits)}</div>}

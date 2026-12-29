@@ -1,5 +1,6 @@
 package com.trading.strategy;
 
+import com.trading.analysis.DecisionCycle;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.MultiTimeframeAnalyzer;
@@ -138,7 +139,7 @@ public final class StrategyManager {
                 }
             }
 
-            var bars = client.getMarketHistory(symbol, 100);
+            var bars = DecisionCycle.history(client.getMarketHistory(symbol, 100), "1Day");
             var closes = bars.stream().map(Bar::close).toList();
             var volumes = bars.stream().mapToLong(Bar::volume).boxed().toList();
 
@@ -701,7 +702,7 @@ public final class StrategyManager {
 
     private TradingSignal.Hold breakoutVeto(String symbol, double price) throws Exception {
         // Use settled daily history, not the still-forming volume of the breakout minute.
-        var history = client.getMarketHistory(symbol, 100);
+        var history = DecisionCycle.history(client.getMarketHistory(symbol, 100), "1Day");
         if (history == null || history.size() < 52) return new TradingSignal.Hold("ORB: missing trend evidence");
         var window = history.subList(history.size() - 52, history.size());
         java.time.Instant last = null;

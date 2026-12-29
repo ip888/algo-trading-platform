@@ -25,6 +25,7 @@ import com.trading.risk.PortfolioRiskManager;
 import com.trading.risk.TradePosition;
 import com.trading.analysis.MarketRegimeDetector;
 import com.trading.analysis.EntryRegimePolicy;
+import com.trading.analysis.DecisionCycle;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.strategy.StrategyManager;
 import com.trading.strategy.SymbolSelector;
@@ -178,6 +179,33 @@ public class ProfileManager implements Runnable {
     private Map<String, Bar> rankingBars = new HashMap<>();
     private Map<String, Instant> fractionalAt = new HashMap<>();
     private int historyReads;
+    private final DecisionCycle.Cursor entryEvents = new DecisionCycle.Cursor(Instant.now());
+    private DecisionCycle entryCycle;
+
+    private Optional<Bar> entryBar(String symbol, String stage) {
+        if (entryCycle == null) {
+            var legacy = scanBar(symbol, false);
+            return acceptLiveBar(symbol, legacy.orElse(null), stage) ? legacy : Optional.empty();
+        }
+        if (!entryCycle.ready()) return Optional.empty();
+        // Read a bounded tail once. Keep the whole cycle on its original time frontier.
+        var bars = client.getBars(symbol, "1Min", 6);
+        var event = entryCycle.next(symbol, bars, Instant.now(), entryEvents);
+        observed("EVENT_" + event.outcome().name());
+        switch (event.outcome()) {
+            case WAIT_BAR -> missingBars++;
+            case STALE_BAR, INVALID_BAR -> staleBars++;
+            case NEW_BAR -> {
+                if (acceptLiveBar(symbol, event.bar(), stage)) return Optional.of(event.bar());
+            }
+            case REPEATED -> { }
+        }
+        if (event.outcome() != DecisionCycle.Outcome.REPEATED) {
+            if (rankingBars != null) rankingBars.remove(symbol);
+            scanPrices.remove(symbol);
+        }
+        return Optional.empty();
+    }
 
     Optional<Bar> scanBar(String symbol, boolean held) {
         var latest = client.getLatestBar(symbol);
@@ -749,6 +777,7 @@ public class ProfileManager implements Runnable {
      */
     void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
         try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
+            entryCycle = null;
             historyReads = 0;
             buys = sells = attempts = 0;
             reasons.clear();
@@ -765,6 +794,7 @@ public class ProfileManager implements Runnable {
                 describeHeldStop();
                 completed = true;
             } finally {
+                entryCycle = null;
                 recordCycle(completed);
                 String result = coverUnknown || riskScanIncomplete || unverifiedSubmission ? "BLOCKED"
                         : evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
@@ -891,9 +921,25 @@ public class ProfileManager implements Runnable {
         double currentVix;
         boolean measuredVix;
         
+        boolean detectRegime = config.isRegimeDetectionEnabled();
+        var initial = detectRegime ? regimeDetector.getCurrentRegime() : null;
+        // Get account equity (cash + position values) for accurate P&L calculation
+        var funds = readCycleFunds(client::getAccount, () -> {
+            this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
+            checkExistingPositionExits(profilePrefix);
+        });
+
         com.trading.analysis.MarketRegimeDetector.MarketRegimeAnalysis lastRegimeAnalysis = null;
-        if (config.isRegimeDetectionEnabled()) {
-            var regimeAnalysis = regimeDetector.getCurrentRegime();
+        if (detectRegime) {
+            // Do not spend additional recovery time ahead of held-position exits.
+            var regimeAnalysis = initial;
+            if (initial != null && initial.volatilitySource() == MarketRegimeDetector.VolatilitySource.UNAVAILABLE
+                    && portfolio.getActivePositionCount() == 0 && reconciliationReady) {
+                var refreshed = regimeDetector.beforeSelection(initial);
+                if (refreshed != null) regimeAnalysis = refreshed;
+            }
+            var detail = regimeDetector.volatilityDetail(regimeAnalysis);
+            if (detail != null) observed(detail);
             lastRegimeAnalysis = regimeAnalysis;
             var decision = EntryRegimePolicy.resolve(regimeAnalysis, config.getMinRegimeConfidence());
             entryRegimeUnknown = !decision.known();
@@ -946,15 +992,11 @@ public class ProfileManager implements Runnable {
         
         // This check precedes symbol analysis. It is not a rejected BUY.
         if (scanSource != null) observed("SOURCE_" + scanSource.name());
+        if (!entryRegimeUnknown && regime != null) observed("MODE_" + regime.name());
         if (entryRegimeUnknown) observed(lastRegimeAnalysis == null
                 ? "REGIME_NO_VOLATILITY" : lastRegimeAnalysis.missingInputCode());
         else if (regime == MarketRegime.HIGH_VOLATILITY) observed("REGIME_SCAN_EXIT_ONLY");
 
-        // Get account equity (cash + position values) for accurate P&L calculation
-        var funds = readCycleFunds(client::getAccount, () -> {
-            this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
-            checkExistingPositionExits(profilePrefix);
-        });
         var account = funds.account();
         sessionRiskAccountId = account.path("id").textValue();
         var accountEquity = funds.equity();
@@ -1167,10 +1209,15 @@ public class ProfileManager implements Runnable {
             riskGate.setMaxDrawdownHaltActive(false);
         }
 
+        // As in replay, wait for a known regime BEFORE running entry strategies.
+        // Exit and reconciliation work never depends on availability of a new bar.
+        entryCycle = DecisionCycle.at(Instant.now(), new EntryRegimePolicy.Decision(regime, !entryRegimeUnknown));
+        observed("PHASE_" + entryCycle.phase().name());
+
         // Run held-symbol strategy exits before consuming funds or rejecting other
         // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
-        Set<String> symbolsToProcess = exitFirstOrder(targetSymbols, activeSymbols);
+        Set<String> symbolsToProcess = exitFirstOrder(entryCycle.ready() ? targetSymbols : List.of(), activeSymbols);
         if (testSimulator == null && rankingBars != null && !rankingBars.isEmpty()) {
             var now = Instant.now();
             rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
@@ -1225,7 +1272,7 @@ public class ProfileManager implements Runnable {
         
         // Scalp-priority scan: always evaluate high-liquidity symbols for scalp every cycle,
         // even when not in the current main batch rotation.
-        if (config.isScalpStrategyEnabled()) {
+        if (entryCycle.ready() && config.isScalpStrategyEnabled()) {
             runScalpPriorityScan(symbolsToProcess, equity, buyingPower, regime, currentVix, profilePrefix);
         }
 
@@ -1759,8 +1806,9 @@ public class ProfileManager implements Runnable {
         var currentPosition = portfolio.getPosition(symbol);
         
         // Get current price
-        var bar = scanBar(symbol, currentPosition.isPresent());
-        if (!acceptLiveBar(symbol, bar.orElse(null), "analysis")) return;
+        var bar = currentPosition.isPresent() ? scanBar(symbol, true) : entryBar(symbol, "analysis");
+        if (currentPosition.isPresent() && !acceptLiveBar(symbol, bar.orElse(null), "analysis")) return;
+        if (bar.isEmpty()) return;
         var currentPrice = bar.get().close();
         
         // Get position quantity
@@ -1855,7 +1903,19 @@ public class ProfileManager implements Runnable {
         strategyManager.setLatestVix(currentVix);
 
         // Evaluate strategy using regime
-        var signal = strategyManager.evaluate(symbol, currentPrice, qty, regime);
+        var signal = entryCycle != null && currentPosition.isEmpty()
+                ? entryCycle.signal(() -> strategyManager.evaluate(symbol, currentPrice, qty, regime))
+                : strategyManager.evaluate(symbol, currentPrice, qty, regime);
+        // Held symbols still receive every risk and strategy exit. A possible add
+        // must be a distinct closed event and cannot use an unknown regime.
+        if (currentPosition.isPresent() && entryCycle != null
+                && (signal instanceof TradingSignal.Buy || signal instanceof TradingSignal.ScalpBuy)) {
+            var add = entryCycle.next(symbol, List.of(bar.get()), Instant.now(), entryEvents);
+            if (add.outcome() != DecisionCycle.Outcome.NEW_BAR) {
+                observed("EVENT_" + add.outcome().name());
+                signal = new TradingSignal.Hold("No new eligible add event");
+            }
+        }
         evaluatedSymbols++;
         if (signal instanceof TradingSignal.Hold) holdDecisions++;
         else if (signal instanceof TradingSignal.Sell) sells++;
@@ -2046,11 +2106,12 @@ public class ProfileManager implements Runnable {
             try (var trace = openDecisionTrace()) {
                 double qty = portfolio.getPosition(symbol).map(com.trading.risk.TradePosition::quantity).orElse(0.0);
                 if (qty > 0) continue; // already have position in this symbol
-                var bar = scanBar(symbol, false);
-                if (!acceptLiveBar(symbol, bar.orElse(null), "scalp")) continue;
+                var bar = entryBar(symbol, "scalp");
+                if (bar.isEmpty()) continue;
                 double price = bar.get().close();
 
-                var signal = strategyManager.evaluateScalpOnly(symbol, price, qty, regime);
+                var signal = entryCycle == null ? strategyManager.evaluateScalpOnly(symbol, price, qty, regime)
+                        : entryCycle.signal(() -> strategyManager.evaluateScalpOnly(symbol, price, qty, regime));
                 evaluatedSymbols++;
                 if (signal instanceof TradingSignal.Hold) holdDecisions++;
                 else if (signal instanceof TradingSignal.Sell) sells++;

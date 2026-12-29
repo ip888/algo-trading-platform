@@ -19,7 +19,7 @@ final class SpyVolatility {
                 && bar.timestamp().isAfter(now.minusSeconds(120));
     }
 
-    private static boolean valid(Bar b) {
+    static boolean valid(Bar b) {
         return b != null && b.timestamp() != null && b.volume() > 0
                 && b.low() > 0 && Double.isFinite(b.high())
                 && b.low() <= Math.min(b.open(), b.close())
@@ -52,14 +52,26 @@ final class SpyVolatility {
         return true;
     }
 
+    static boolean inWindow(Instant now) {
+        var et = now.atZone(ET);
+        var open = et.toLocalDate().atTime(9, 30).atZone(ET).toInstant();
+        return et.getHour() < 16 && !now.isBefore(open.plusSeconds((RETURNS + 1) * 60L));
+    }
+
+    static boolean oneMinuteBehind(List<Bar> daily, List<Bar> minutes, Instant now) {
+        if (minutes == null || minutes.isEmpty() || !inWindow(now)) return false;
+        var tail = minutes.getLast();
+        if (tail == null || !now.truncatedTo(ChronoUnit.MINUTES).minusSeconds(120).equals(tail.timestamp()))
+            return false;
+        // This result is only a reason to fetch again, never a trading input.
+        return assess(daily, minutes, now.minusSeconds(60)) != null;
+    }
+
     static Reading assess(List<Bar> daily, List<Bar> minutes, Instant now) {
         if (!validHistory(daily, now) || minutes == null || minutes.size() < RETURNS + 1
                 || minutes.size() > REQUEST) return null;
-        var et = now.atZone(ET);
-        if (et.getHour() >= 16) return null; // The live session calendar enforces early closes.
-        var open = et.toLocalDate().atTime(9, 30).atZone(ET).toInstant();
+        if (!inWindow(now)) return null; // Live calendar separately enforces early closes.
         var edge = now.truncatedTo(ChronoUnit.MINUTES);
-        if (edge.minusSeconds((RETURNS + 1) * 60L).isBefore(open)) return null;
 
         // Only the immediately preceding completed minute can end the window.
         int end = minutes.size() - 1;

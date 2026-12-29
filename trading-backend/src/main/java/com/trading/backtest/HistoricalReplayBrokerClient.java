@@ -1,5 +1,6 @@
 package com.trading.backtest;
 
+import com.trading.analysis.DecisionCycle;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.trading.api.BrokerClient;
@@ -98,14 +99,7 @@ public final class HistoricalReplayBrokerClient implements BrokerClient {
 
     // Alpaca timestamps an aggregate at the opening edge of its interval.
     static Instant completionTime(Instant start, String timeframe) {
-        return switch (timeframe) {
-            case "1Min" -> start.plusSeconds(60);
-            case "5Min" -> start.plusSeconds(300);
-            case "15Min" -> start.plusSeconds(900);
-            case "1Hour" -> start.plusSeconds(3600);
-            case "1Day" -> start.atZone(ET).toLocalDate().plusDays(1).atStartOfDay(ET).toInstant();
-            default -> throw new IllegalArgumentException("Unsupported replay timeframe: " + timeframe);
-        };
+        return DecisionCycle.end(start, timeframe);
     }
 
     /** Raw cached series for constructing the replay clock and scanning completed intrabar exits. */

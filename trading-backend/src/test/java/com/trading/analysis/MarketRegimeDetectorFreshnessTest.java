@@ -109,19 +109,19 @@ class MarketRegimeDetectorFreshnessTest {
         assertEquals(VIXY_PROXY, recovered.volatilitySource());
         assertEquals(20.0, recovered.vix());
         verify(client, times(1)).getMarketHistory("SPY", 14);
-        verify(client, times(1)).getBars("VIXY", "1Min", 1);
+        verify(client, times(1)).getBars("VIXY", "1Min", 2);
     }
 
     @Test void staleProxyCanRecoverOnlyFromACompletedMinuteOfTheSameProxy() throws Exception {
         when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(22, 301)));
-        when(client.getBars("VIXY", "1Min", 1)).thenReturn(List.of(bar(99, 120)));
+        when(client.getBars("VIXY", "1Min", 2)).thenReturn(List.of(bar(99, 120)));
         var reading = detector.getCurrentRegime();
         assertTrue(reading.dataAvailable());
         assertEquals(VIXY_PROXY, reading.volatilitySource());
         assertEquals(20.0, reading.vix());
         assertNotEquals(HIGH_VOLATILITY, reading.regime());
         verifyNoInteractions(sidecar);
-        verify(client, times(1)).getBars("VIXY", "1Min", 1);
+        verify(client, times(1)).getBars("VIXY", "1Min", 2);
     }
 
     @Test void badHistoryNeverAuthorizesAnEntry() throws Exception {
@@ -131,11 +131,11 @@ class MarketRegimeDetectorFreshnessTest {
                 List.of(new Bar(now.minusSeconds(120), 10, 11, 9, 12, 10)),
                 List.of(new Bar(now.minusSeconds(60), 10, 11, 9, 10, 0)))) {
             detector.setNowSupplier(() -> now);
-            when(client.getBars("VIXY", "1Min", 1)).thenReturn(bad);
+            when(client.getBars("VIXY", "1Min", 2)).thenReturn(bad);
             assertFalse(EntryRegimePolicy.resolve(detector.getCurrentRegime(), .6).known());
         }
         detector.setNowSupplier(() -> now);
-        when(client.getBars("VIXY", "1Min", 1)).thenThrow(new IllegalStateException());
+        when(client.getBars("VIXY", "1Min", 2)).thenThrow(new IllegalStateException());
         assertFalse(detector.getCurrentRegime().dataAvailable());
     }
 
@@ -192,7 +192,8 @@ class MarketRegimeDetectorFreshnessTest {
         now = now.plusSeconds(50);
         minutes.removeLast();
         assertFalse(detector.getCurrentRegime().dataAvailable());
-        verify(client, times(2)).getBars("SPY", "1Min", 12);
+        // The repeated, one-minute-late snapshot is retried exactly once.
+        verify(client, times(3)).getBars("SPY", "1Min", 12);
     }
 
     @Test void realizedNeverReplacesFreshIndexOrProxy() throws Exception {
@@ -229,5 +230,86 @@ class MarketRegimeDetectorFreshnessTest {
         var result = detector.getCurrentRegime();
         assertEquals(SPY_REALIZED, result.volatilitySource());
         assertEquals(HIGH_VOLATILITY, EntryRegimePolicy.resolve(result, .99).regime());
+    }
+
+    @Test void formingProxyTailDoesNotHideCompletedMinute() throws Exception {
+        when(client.getBars("VIXY", "1Min", 2)).thenReturn(List.of(bar(22, 60), bar(23, 0)));
+        var a = detector.getCurrentRegime();
+        assertEquals(VIXY_PROXY, a.volatilitySource());
+        assertEquals("VOL_PROXY_RECOVERED", detector.volatilityDetail(a));
+        assertTrue(EntryRegimePolicy.resolve(a, .6).known());
+        verifyNoInteractions(sidecar);
+    }
+
+    @Test void invalidTailCannotBeSkippedEvenWithCompleteSpy() throws Exception {
+        spyWindow();
+        when(client.getBars("VIXY", "1Min", 2)).thenReturn(List.of(bar(22, 70), bar(23, -50)));
+        var a = detector.getCurrentRegime();
+        assertFalse(a.dataAvailable());
+        assertEquals("VOL_INPUT_INVALID", detector.volatilityDetail(a));
+        now = now.plusSeconds(12);
+        assertSame(a, detector.beforeSelection(a));
+        verify(client, never()).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void loneFormingProxyCanUseIndependentValidatedWindow() throws Exception {
+        spyWindow();
+        when(client.getBars("VIXY", "1Min", 2)).thenReturn(List.of(bar(22, 10)));
+        assertEquals(SPY_REALIZED, detector.getCurrentRegime().volatilitySource());
+    }
+
+    private List<Bar> lag(List<Bar> bars) {
+        return bars.stream().map(b -> new Bar(b.timestamp().minusSeconds(60),
+                b.open(), b.high(), b.low(), b.close(), b.volume())).toList();
+    }
+
+    @Test void fullWindowRetryAcceptsOnlyNewCompletedDataAndStillDetectsStress() throws Exception {
+        var fresh = spyWindow();
+        var delayed = lag(fresh);
+        fresh.set(10, bar(103, 70));
+        when(client.getBars("SPY", "1Min", 12)).thenReturn(delayed, fresh);
+        var a = detector.getCurrentRegime();
+        assertEquals(SPY_REALIZED, a.volatilitySource());
+        assertEquals("VOL_WINDOW_RECOVERED", detector.volatilityDetail(a));
+        assertEquals(HIGH_VOLATILITY, EntryRegimePolicy.resolve(a, .6).regime());
+        verify(client, times(2)).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void repeatedLagNeverBecomesCurrentAndDoesNotLoop() throws Exception {
+        var delayed = lag(spyWindow());
+        when(client.getBars("SPY", "1Min", 12)).thenReturn(delayed);
+        var a = detector.getCurrentRegime();
+        assertFalse(a.dataAvailable());
+        assertEquals("VOL_WINDOW_INCOMPLETE", detector.volatilityDetail(a));
+        assertSame(a, detector.beforeSelection(a));
+        verify(client, times(2)).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void crossingMinuteDuringDailyReadUsesReceiptClock() throws Exception {
+        var fresh = spyWindow();
+        now = now.minusSeconds(11);
+        when(client.getBars("SPY", "1Min", 12)).thenAnswer(invocation -> {
+            now = now.plusSeconds(11);
+            return fresh;
+        });
+        assertEquals(SPY_REALIZED, detector.getCurrentRegime().volatilitySource());
+        verify(client, times(1)).getBars("SPY", "1Min", 12);
+    }
+
+    @Test void retryAtOpeningBoundaryKeepsDailyFactorsAndReadsFreshBeforeSelection() throws Exception {
+        var mins = spyWindow();
+        now = Instant.parse("2026-12-28T14:40:59Z");
+        var initial = detector.getCurrentRegime();
+        assertFalse(initial.dataAvailable());
+        assertEquals("VOL_OUTSIDE_WINDOW", detector.volatilityDetail(initial));
+        verify(client, never()).getBars("SPY", "1Min", 12);
+        now = now.plusSeconds(2);
+        for (int i=0; i<11; i++) mins.set(i, bar(100.4 + i*.01, 1 + (11-i)*60));
+        var recovered = detector.beforeSelection(initial);
+        assertEquals(SPY_REALIZED, recovered.volatilitySource());
+        assertEquals("VOL_SCAN_RECOVERED", detector.volatilityDetail(recovered));
+        assertNull(detector.volatilityDetail(initial));
+        assertTrue(EntryRegimePolicy.resolve(recovered, .6).known());
+        verify(client, times(1)).getMarketHistory("SPY", 24);
     }
 }

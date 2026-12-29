@@ -251,4 +251,30 @@ class SessionDiagnosticsTest {
             assertFalse(data.toString().contains("SOURCE_PRIVATE"));
         }
     }
+
+    @Test void correlatesBuyBlocksByCycleAcrossRestartWithoutGuessingTheSource() {
+        String path = dir.resolve("scan-join.db").toString();
+        try (var db = new TradeDatabase(path)) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,2,0,0,0,0,
+                new ScanDetail(open,2,0,0,"SCANNED",
+                    "SOURCE_UNAVAILABLE,REGIME_NO_VOLATILITY,BUY_REGIME_UNKNOWN,BUY_REGIME_UNKNOWN"));
+        }
+        try (var db = new TradeDatabase(path)) {
+            var boundary = open.plusSeconds(660);
+            db.recordEvaluationCycle("alpaca","ALPACA",boundary,true,1,0,0,0,0,
+                new ScanDetail(boundary,1,0,0,"SCANNED","SOURCE_UNAVAILABLE,BUY_REGIME_UNKNOWN,VOL_PRIVATE"));
+            var later = boundary.plusSeconds(90);
+            db.recordEvaluationCycle("alpaca","ALPACA",later,true,1,1,0,0,0,
+                new ScanDetail(later,0,0,0,"SCANNED","SOURCE_SPY_REALIZED,VOL_WINDOW_RECOVERED,MODE_WEAK_BULL"));
+            var d = SessionDiagnostics.read(db,"alpaca",open,close,later.plusSeconds(3));
+            assertEquals(Map.of("UNAVAILABLE",3),d.get("buySignalsBySource"));
+            assertEquals(2,d.get("unknownBuyCycles"));
+            assertEquals(2,d.get("unknownBuyBlocksFirst11Minutes"));
+            assertEquals(boundary.toString(),d.get("lastUnknownBuyCycle"));
+            assertEquals("SPY_REALIZED",d.get("lastScanSource"));
+            assertEquals(Map.of("WEAK_BULL",1),d.get("recordedRegimes"));
+            assertEquals(Map.of("VOL_WINDOW_RECOVERED",1),d.get("volatilityDetails"));
+            assertFalse(d.toString().contains("VOL_PRIVATE"));
+        }
+    }
 }

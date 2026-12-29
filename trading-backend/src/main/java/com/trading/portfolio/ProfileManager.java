@@ -891,9 +891,25 @@ public class ProfileManager implements Runnable {
         double currentVix;
         boolean measuredVix;
         
+        boolean detectRegime = config.isRegimeDetectionEnabled();
+        var initial = detectRegime ? regimeDetector.getCurrentRegime() : null;
+        // Get account equity (cash + position values) for accurate P&L calculation
+        var funds = readCycleFunds(client::getAccount, () -> {
+            this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
+            checkExistingPositionExits(profilePrefix);
+        });
+
         com.trading.analysis.MarketRegimeDetector.MarketRegimeAnalysis lastRegimeAnalysis = null;
-        if (config.isRegimeDetectionEnabled()) {
-            var regimeAnalysis = regimeDetector.getCurrentRegime();
+        if (detectRegime) {
+            // Do not spend additional recovery time ahead of held-position exits.
+            var regimeAnalysis = initial;
+            if (initial != null && initial.volatilitySource() == MarketRegimeDetector.VolatilitySource.UNAVAILABLE
+                    && portfolio.getActivePositionCount() == 0 && reconciliationReady) {
+                var refreshed = regimeDetector.beforeSelection(initial);
+                if (refreshed != null) regimeAnalysis = refreshed;
+            }
+            var detail = regimeDetector.volatilityDetail(regimeAnalysis);
+            if (detail != null) observed(detail);
             lastRegimeAnalysis = regimeAnalysis;
             var decision = EntryRegimePolicy.resolve(regimeAnalysis, config.getMinRegimeConfidence());
             entryRegimeUnknown = !decision.known();
@@ -946,15 +962,11 @@ public class ProfileManager implements Runnable {
         
         // This check precedes symbol analysis. It is not a rejected BUY.
         if (scanSource != null) observed("SOURCE_" + scanSource.name());
+        if (!entryRegimeUnknown && regime != null) observed("MODE_" + regime.name());
         if (entryRegimeUnknown) observed(lastRegimeAnalysis == null
                 ? "REGIME_NO_VOLATILITY" : lastRegimeAnalysis.missingInputCode());
         else if (regime == MarketRegime.HIGH_VOLATILITY) observed("REGIME_SCAN_EXIT_ONLY");
 
-        // Get account equity (cash + position values) for accurate P&L calculation
-        var funds = readCycleFunds(client::getAccount, () -> {
-            this.latestEquity = 0.0; // Existing exit logic uses its unavailable-equity fallback.
-            checkExistingPositionExits(profilePrefix);
-        });
         var account = funds.account();
         sessionRiskAccountId = account.path("id").textValue();
         var accountEquity = funds.equity();

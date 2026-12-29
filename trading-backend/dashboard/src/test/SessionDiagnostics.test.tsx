@@ -57,3 +57,18 @@ it('separates regime scan warnings from blocked BUY signals', async () => {
   expect(screen.getByText(/Recovered minute bars · 2/)).toBeTruthy();
   expect(screen.getByText(/Skipped checks.*ANALYSIS STALE × 3/)).toBeTruthy();
 });
+
+it('distinguishes previous unavailable BUY cycles from current recovered input', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ok:true, json:async()=>({
+    status:'OBSERVED', evaluated:4, completed:3, failed:0, partial:false, detailedCycles:3,
+    cycleStops:{}, rejections:{}, buy:3, sell:0, buyAttempts:0,
+    buySignalsBySource:{UNAVAILABLE:3}, lastScanSource:'SPY_REALIZED',
+    lastUnknownBuyCycle:'2026-12-29T14:41:00Z', unknownBuyCycles:2,
+    unknownBuyBlocksFirst11Minutes:2, volatilityDetails:{VOL_WINDOW_RECOVERED:1}
+  })}));
+  render(<SessionDiagnostics />);
+  expect(await screen.findByText(/Last cycle source.*SPY REALIZED/)).toBeTruthy();
+  expect(screen.getByText(/BUY signals by cycle source.*UNAVAILABLE × 3/)).toBeTruthy();
+  expect(screen.getByText(/Unknown regime blocked BUY in 2 cycle/)).toBeTruthy();
+  expect(screen.getByText(/Volatility checks.*VOL WINDOW RECOVERED × 1/)).toBeTruthy();
+});

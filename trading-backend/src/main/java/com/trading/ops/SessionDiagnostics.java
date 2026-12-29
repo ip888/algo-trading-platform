@@ -18,6 +18,11 @@ public final class SessionDiagnostics {
     // records mix scan and signal observations, so never infer BUY counts from them.
     private static final Set<String> SOURCES = Set.of("SOURCE_VIX", "SOURCE_VIXY_PROXY",
             "SOURCE_SPY_REALIZED", "SOURCE_UNAVAILABLE");
+    private static final Set<String> VOL_DETAILS = Set.of("VOL_HISTORY_UNAVAILABLE", "VOL_INPUT_INVALID",
+            "VOL_OUTSIDE_WINDOW", "VOL_WINDOW_INCOMPLETE", "VOL_READ_FAILED", "VOL_SCAN_RECOVERED",
+            "VOL_PROXY_RECOVERED", "VOL_WINDOW_RECOVERED");
+    private static final Set<String> MODES = Set.of("MODE_STRONG_BULL", "MODE_WEAK_BULL",
+            "MODE_STRONG_BEAR", "MODE_WEAK_BEAR", "MODE_HIGH_VOLATILITY", "MODE_RANGE_BOUND");
     private static final Set<String> REGIME_INPUTS = Set.of("REGIME_NO_VOLATILITY",
         "REGIME_NO_DAILY_FACTORS", "REGIME_NO_INPUTS", "REGIME_INVALID_INPUT", "REGIME_SCAN_EXIT_ONLY");
     private static final Set<String> BUY_REGIME_STOPS = Set.of("BUY_REGIME_UNKNOWN", "BUY_REALIZED_RESTRICTED",
@@ -79,14 +84,28 @@ public final class SessionDiagnostics {
         var buyRegimeStops = new TreeMap<String,Integer>();
         var fractionalLimits = new TreeMap<String,Integer>();
         int recoveredMinutes = 0;
+        var buySources = new TreeMap<String,Integer>();
+        var detailsByCause = new TreeMap<String,Integer>();
+        var modes = new TreeMap<String,Integer>();
+        Instant lastUnknownBuy = null;
+        int unknownBuyCycles = 0, openingUnknownBlocks = 0;
+        String lastSource = null;
         for (var row : details) {
             buys += row.buys();
             sells += row.sells();
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
+            int sourceCount = 0, unknownBlocks = 0;
+            String source = null;
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
                 if (SOURCES.contains(code)) {
-                    sources.merge(code.substring("SOURCE_".length()), 1, Integer::sum);
+                    source = code.substring("SOURCE_".length());
+                    sourceCount++;
+                    sources.merge(source, 1, Integer::sum);
+                } else if (VOL_DETAILS.contains(code)) {
+                    detailsByCause.merge(code, 1, Integer::sum);
+                } else if (MODES.contains(code)) {
+                    modes.merge(code.substring("MODE_".length()), 1, Integer::sum);
                 } else if (SIZE_LIMITS.contains(code)) {
                     fractionalLimits.merge(code, 1, Integer::sum);
                 } else if ("SCAN_MINUTE_RECOVERED".equals(code)) {
@@ -95,10 +114,20 @@ public final class SessionDiagnostics {
                     regimeInputs.merge(code, 1, Integer::sum);
                 } else if (BUY_REGIME_STOPS.contains(code)) {
                     buyRegimeStops.merge(code, 1, Integer::sum);
+                    if ("BUY_REGIME_UNKNOWN".equals(code)) unknownBlocks++;
                 } else if ("STOP_AUDIT_UNKNOWN".equals(code) || "STOP_AUDIT_UNVERIFIED".equals(code)
                         || "STOP_AUDIT_HELD_LINKED".equals(code) || "RISK_SCAN_INCOMPLETE".equals(code)) {
                     stopAlerts.merge(code, 1, Integer::sum);
                 } else if (!code.isBlank()) rejects.merge(publicReason(code), 1, Integer::sum);
+            }
+            // Join only markers from the same cycle. No inference about accepted orders.
+            lastSource = sourceCount == 1 ? source : null;
+            if (row.buys() > 0) buySources.merge(lastSource == null ? "UNCLASSIFIED" : lastSource,
+                    row.buys(), Integer::sum);
+            if (unknownBlocks > 0) {
+                unknownBuyCycles++;
+                lastUnknownBuy = row.end();
+                if (row.end().isBefore(open.plusSeconds(11 * 60))) openingUnknownBlocks += unknownBlocks;
             }
         }
         boolean partial = details.size() != cycles + failed || buys + sells + holds != evaluated;
@@ -153,6 +182,13 @@ public final class SessionDiagnostics {
         result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
         result.put("volatilitySources", sources);
+        result.put("buySignalsBySource", buySources);
+        result.put("lastScanSource", lastSource);
+        result.put("volatilityDetails", detailsByCause);
+        result.put("recordedRegimes", modes);
+        result.put("unknownBuyCycles", unknownBuyCycles);
+        result.put("unknownBuyBlocksFirst11Minutes", openingUnknownBlocks);
+        result.put("lastUnknownBuyCycle", lastUnknownBuy == null ? null : lastUnknownBuy.toString());
         result.put("regimeScanWarnings", regimeInputs);
         result.put("buyRegimeStops", buyRegimeStops);
         result.put("fractionalLimits", fractionalLimits);

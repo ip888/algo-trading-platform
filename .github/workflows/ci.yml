@@ -125,29 +125,47 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  artifact-roundtrip:
-    name: Node 24 artifact transfer smoke test
+  artifact-smoke-upload:
+    name: Node 24 artifact upload smoke test
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
     steps:
       - name: Prepare test archive
-        run: printf '%s\n' "$GITHUB_SHA" | gzip -n > "$RUNNER_TEMP/release-image.tar.gz"
+        id: archive
+        run: |
+          printf '%s\n' "$GITHUB_SHA" | gzip -n > "$RUNNER_TEMP/release-image.tar.gz"
+          printf 'sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/release-image.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: node24-transfer-smoke-${{ github.sha }}
+          name: node24-transfer-smoke-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-image.tar.gz
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+
+  artifact-roundtrip:
+    name: Node 24 artifact transfer smoke test
+    needs: artifact-smoke-upload
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: node24-transfer-smoke-${{ github.sha }}
+          name: node24-transfer-smoke-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/node24-transfer-smoke
       - name: Verify downloaded bytes and archive content
+        env:
+          EXPECTED_SHA256: ${{ needs.artifact-smoke-upload.outputs.archive_sha256 }}
         run: |
-          cmp "$RUNNER_TEMP/release-image.tar.gz" "$RUNNER_TEMP/node24-transfer-smoke/release-image.tar.gz"
-          test "$(gzip -dc "$RUNNER_TEMP/node24-transfer-smoke/release-image.tar.gz")" = "$GITHUB_SHA"
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/node24-transfer-smoke/release-image.tar.gz"
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$ARCHIVE" | cut -d' ' -f1)" = "$EXPECTED_SHA256"
+          test "$(gzip -dc "$ARCHIVE")" = "$GITHUB_SHA"
 
   production-acceptance:
     name: Verify running production without restarting the Machine

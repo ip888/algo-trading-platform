@@ -28,7 +28,7 @@ public record DecisionCycle(Instant through, Phase phase) {
         return ScopedValue.where(FRONTIER, through).call(calculation::get);
     }
 
-    public static Instant frontier() { return FRONTIER.orElse(null); }
+    public static Instant frontier() { return FRONTIER.isBound() ? FRONTIER.get() : null; }
 
     public static Instant end(Instant start, String frame) {
         return switch (frame) {

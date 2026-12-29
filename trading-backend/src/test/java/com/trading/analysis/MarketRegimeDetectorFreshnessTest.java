@@ -81,7 +81,7 @@ class MarketRegimeDetectorFreshnessTest {
         assertFalse(missing.dataAvailable());
         assertNotEquals(HIGH_VOLATILITY, missing.regime());
         now = now.plusSeconds(60);
-        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(12, 0)));
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(12, 61)));
         assertTrue(detector.getCurrentRegime().dataAvailable());
     }
 
@@ -148,7 +148,7 @@ class MarketRegimeDetectorFreshnessTest {
         assertEquals(HIGH_VOLATILITY, detector.getCurrentRegime().regime());
         detector.setNowSupplier(() -> now);
         when(client.getLatestBar("VIX")).thenReturn(Optional.empty());
-        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(20, 10)));
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(20, 80)));
         when(client.getMarketHistory("SPY", 14)).thenReturn(List.of());
         var absent = detector.getCurrentRegime();
         assertEquals("REGIME_NO_DAILY_FACTORS", absent.missingInputCode());
@@ -199,7 +199,7 @@ class MarketRegimeDetectorFreshnessTest {
     @Test void realizedNeverReplacesFreshIndexOrProxy() throws Exception {
         spyWindow();
         when(client.getLatestBar("VIX")).thenReturn(Optional.of(bar(35, 60)), Optional.empty());
-        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(12, 60)));
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(12, 70)));
         assertEquals(HIGH_VOLATILITY, detector.getCurrentRegime().regime());
         now = now.plusSeconds(60);
         assertEquals(VIXY_PROXY, detector.getCurrentRegime().volatilitySource());

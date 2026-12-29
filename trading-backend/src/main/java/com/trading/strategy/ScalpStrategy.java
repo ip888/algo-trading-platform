@@ -1,5 +1,6 @@
 package com.trading.strategy;
 
+import com.trading.analysis.DecisionCycle;
 import com.trading.api.BrokerClient;
 import com.trading.api.model.Bar;
 import com.trading.config.Config;
@@ -96,7 +97,7 @@ public class ScalpStrategy {
 
         List<Bar> bars;
         try {
-            bars = client.getBars(symbol, "15Min", 100);
+            bars = DecisionCycle.history(client.getBars(symbol, "15Min", 100), "15Min");
         } catch (Exception e) {
             logger.warn("Scalp {}: failed to fetch 15-min bars: {}", symbol, e.getMessage());
             return new TradingSignal.Hold("Scalp: bar fetch failed");

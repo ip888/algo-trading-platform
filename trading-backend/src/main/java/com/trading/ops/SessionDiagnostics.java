@@ -18,6 +18,9 @@ public final class SessionDiagnostics {
     // records mix scan and signal observations, so never infer BUY counts from them.
     private static final Set<String> SOURCES = Set.of("SOURCE_VIX", "SOURCE_VIXY_PROXY",
             "SOURCE_SPY_REALIZED", "SOURCE_UNAVAILABLE");
+    private static final Set<String> PHASES = Set.of("PHASE_WAIT_DATA", "PHASE_EXIT_ONLY", "PHASE_READY");
+    private static final Set<String> EVENTS = Set.of("EVENT_NEW_BAR", "EVENT_WAIT_BAR", "EVENT_REPEATED",
+            "EVENT_STALE_BAR", "EVENT_INVALID_BAR");
     private static final Set<String> VOL_DETAILS = Set.of("VOL_HISTORY_UNAVAILABLE", "VOL_INPUT_INVALID",
             "VOL_OUTSIDE_WINDOW", "VOL_WINDOW_INCOMPLETE", "VOL_READ_FAILED", "VOL_SCAN_RECOVERED",
             "VOL_PROXY_RECOVERED", "VOL_WINDOW_RECOVERED");
@@ -84,6 +87,9 @@ public final class SessionDiagnostics {
         var buyRegimeStops = new TreeMap<String,Integer>();
         var fractionalLimits = new TreeMap<String,Integer>();
         int recoveredMinutes = 0;
+        var phases = new TreeMap<String,Integer>();
+        var events = new TreeMap<String,Integer>();
+        String lastPhase = null;
         var buySources = new TreeMap<String,Integer>();
         var detailsByCause = new TreeMap<String,Integer>();
         var modes = new TreeMap<String,Integer>();
@@ -95,6 +101,7 @@ public final class SessionDiagnostics {
             sells += row.sells();
             attempts += row.attempts();
             if (!"SCANNED".equals(row.outcome())) stops.merge(publicOutcome(row.outcome()), 1, Integer::sum);
+            lastPhase = null;
             int sourceCount = 0, unknownBlocks = 0;
             String source = null;
             for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
@@ -102,6 +109,11 @@ public final class SessionDiagnostics {
                     source = code.substring("SOURCE_".length());
                     sourceCount++;
                     sources.merge(source, 1, Integer::sum);
+                } else if (PHASES.contains(code)) {
+                    lastPhase = code.substring("PHASE_".length());
+                    phases.merge(lastPhase, 1, Integer::sum);
+                } else if (EVENTS.contains(code)) {
+                    events.merge(code.substring("EVENT_".length()), 1, Integer::sum);
                 } else if (VOL_DETAILS.contains(code)) {
                     detailsByCause.merge(code, 1, Integer::sum);
                 } else if (MODES.contains(code)) {
@@ -182,6 +194,9 @@ public final class SessionDiagnostics {
         result.put("stopCoverageWarnings", stopAlerts);
         result.put("rejections", rejects);
         result.put("volatilitySources", sources);
+        result.put("entryPhases", phases);
+        result.put("entryBarEvents", events);
+        result.put("lastEntryPhase", lastPhase);
         result.put("buySignalsBySource", buySources);
         result.put("lastScanSource", lastSource);
         result.put("volatilityDetails", detailsByCause);

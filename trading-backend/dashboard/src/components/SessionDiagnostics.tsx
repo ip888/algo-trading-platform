@@ -22,6 +22,9 @@ interface Session {
   cycleStops: Counts;
   rejections: Counts;
   volatilitySources?: Counts;
+  entryPhases?: Counts;
+  entryBarEvents?: Counts;
+  lastEntryPhase?: string | null;
   buySignalsBySource?: Counts;
   lastScanSource?: string | null;
   volatilityDetails?: Counts;
@@ -80,6 +83,9 @@ export function SessionDiagnostics() {
       <div>{data.explanation}</div>
       {reasons(data.cycleStops) && <div>Cycle stops · {reasons(data.cycleStops)}</div>}
       {data.volatilitySources && reasons(data.volatilitySources) && <div>Volatility source by cycle · {reasons(data.volatilitySources)}</div>}
+      {data.lastEntryPhase && <div>Last entry scan · {data.lastEntryPhase.replaceAll('_',' ')}</div>}
+      {data.entryPhases && reasons(data.entryPhases) && <div>Entry scan phases · {reasons(data.entryPhases)}</div>}
+      {data.entryBarEvents && reasons(data.entryBarEvents) && <div>Entry bar events · {reasons(data.entryBarEvents)}</div>}
       {data.lastScanSource && <div>Last cycle source · {data.lastScanSource.replaceAll('_',' ')}</div>}
       {data.buySignalsBySource && reasons(data.buySignalsBySource) && <div>BUY signals by cycle source · {reasons(data.buySignalsBySource)}</div>}
       {data.volatilityDetails && reasons(data.volatilityDetails) && <div>Volatility checks · {reasons(data.volatilityDetails)}</div>}

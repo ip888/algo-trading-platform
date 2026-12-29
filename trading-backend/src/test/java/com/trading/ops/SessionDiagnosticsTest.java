@@ -265,7 +265,7 @@ class SessionDiagnosticsTest {
                 new ScanDetail(boundary,1,0,0,"SCANNED","SOURCE_UNAVAILABLE,BUY_REGIME_UNKNOWN,VOL_PRIVATE"));
             var later = boundary.plusSeconds(90);
             db.recordEvaluationCycle("alpaca","ALPACA",later,true,1,1,0,0,0,
-                new ScanDetail(later,0,0,0,"SCANNED","SOURCE_SPY_REALIZED,VOL_WINDOW_RECOVERED,MODE_WEAK_BULL"));
+                new ScanDetail(later,0,0,0,"SCANNED","SOURCE_SPY_REALIZED,VOL_WINDOW_RECOVERED,MODE_WEAK_BULL,PHASE_READY,EVENT_NEW_BAR,EVENT_REPEATED"));
             var d = SessionDiagnostics.read(db,"alpaca",open,close,later.plusSeconds(3));
             assertEquals(Map.of("UNAVAILABLE",3),d.get("buySignalsBySource"));
             assertEquals(2,d.get("unknownBuyCycles"));
@@ -273,6 +273,8 @@ class SessionDiagnosticsTest {
             assertEquals(boundary.toString(),d.get("lastUnknownBuyCycle"));
             assertEquals("SPY_REALIZED",d.get("lastScanSource"));
             assertEquals(Map.of("WEAK_BULL",1),d.get("recordedRegimes"));
+            assertEquals("READY",d.get("lastEntryPhase"));
+            assertEquals(Map.of("NEW_BAR",1,"REPEATED",1),d.get("entryBarEvents"));
             assertEquals(Map.of("VOL_WINDOW_RECOVERED",1),d.get("volatilityDetails"));
             assertFalse(d.toString().contains("VOL_PRIVATE"));
         }

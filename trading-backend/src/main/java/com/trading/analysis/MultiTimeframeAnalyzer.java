@@ -199,14 +199,22 @@ public class MultiTimeframeAnalyzer {
      */
     private TimeframeSignal analyzeTimeframe(String symbol, Timeframe timeframe) throws Exception {
         // Check cache first
-        String cacheKey = symbol + "_" + timeframe;
+        var cut = DecisionCycle.frontier();
+        // Separate live exit analysis from a closed-bar signal. Never use a later
+        // cache entry after replay rewind or across a newly completed interval.
+        String cacheKey = symbol + "_" + timeframe + (cut == null ? "" : "_closed");
         TimeframeCache cached = cache.get(cacheKey);
-        if (cached != null && Duration.between(cached.timestamp, nowSupplier.get()).compareTo(CACHE_EXPIRY) < 0) {
+        var now = cut == null ? nowSupplier.get() : cut;
+        long interval = timeframe.getMinutes() * 60L;
+        if (cached != null && !cached.timestamp.isAfter(now)
+                && Duration.between(cached.timestamp, now).compareTo(CACHE_EXPIRY) < 0
+                && (cut == null || cached.timestamp.getEpochSecond()/interval == cut.getEpochSecond()/interval)) {
             return cached.signal;
         }
         
         // Fetch bars for this timeframe using the correct Alpaca timeframe format
-        List<Bar> bars = client.getBars(symbol, timeframe.getAlpacaFormat(), timeframe.barCount);
+        List<Bar> bars = DecisionCycle.history(client.getBars(symbol, timeframe.getAlpacaFormat(),
+                timeframe.barCount), timeframe.getAlpacaFormat());
         
         if (bars.size() < 50) {
             throw new Exception("Insufficient bars: " + bars.size());
@@ -233,7 +241,7 @@ public class MultiTimeframeAnalyzer {
         );
         
         // Cache result
-        cache.put(cacheKey, new TimeframeCache(result, nowSupplier.get()));
+        cache.put(cacheKey, new TimeframeCache(result, now));
         
         return result;
     }

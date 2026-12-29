@@ -488,46 +488,33 @@ public class MarketRegimeDetector {
     private Bar freshProxy(Instant now) {
         try {
             var latest = client.getLatestBar("VIXY").orElse(null);
-            var quality = LiveBarQuality.assess(latest, now);
-            if (quality == LiveBarQuality.FRESH) return latest;
-            if (quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE) {
+            var asOf = nowSupplier.get();
+            var quality = LiveBarQuality.assess(latest, asOf);
+            if (quality == LiveBarQuality.FRESH && LiveBarQuality.completedMinute(List.of(latest), asOf) != null)
+                return latest;
+            if (quality != LiveBarQuality.MISSING && quality != LiveBarQuality.STALE
+                    && !(quality == LiveBarQuality.FRESH && SpyVolatility.valid(latest)
+                        && latest.timestamp().equals(asOf.truncatedTo(java.time.temporal.ChronoUnit.MINUTES)))) {
                 invalidVolatilityInput = true;
                 return null;
             }
-
-            // One bounded second read via the existing minute history endpoint.
-            // Never substitute an older bar for malformed or future data. A proxy
-            // remains a proxy and cannot supply an absolute VIX or an execution price.
             var bars = client.getBars("VIXY", "1Min", 2);
+            var received = nowSupplier.get();
             if (bars == null || bars.isEmpty()) return null;
-            Instant received = nowSupplier.get();
-            if (received.isBefore(now) || bars.size() > 2) {
+            if (received.isBefore(now) || bars.size() > 2 || bars.stream().anyMatch(b ->
+                    !SpyVolatility.valid(b) || b.timestamp().isAfter(received)
+                    || !b.timestamp().equals(b.timestamp().truncatedTo(java.time.temporal.ChronoUnit.MINUTES)))) {
                 invalidVolatilityInput = true;
                 return null;
             }
-            var tail = bars.getLast();
-            if (tail == null || tail.timestamp() == null || tail.timestamp().isAfter(received)
-                    || (bars.size() == 2 && (bars.getFirst() == null || bars.getFirst().timestamp() == null
-                        || !bars.getFirst().timestamp().isBefore(tail.timestamp())))) {
-                invalidVolatilityInput = true;
-                return null;
-            }
-            var edge = received.truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
-            boolean forming = tail.timestamp().equals(edge);
-            if (forming) {
-                // Only discard a well-formed current minute. Never step over a bad or future quote.
-                if (!SpyVolatility.valid(tail)) {
-                    invalidVolatilityInput = true;
-                    return null;
-                }
-                if (bars.size() == 1) return null;
-            }
-            var candidate = forming ? bars.getFirst() : tail;
-            var completed = LiveBarQuality.completedMinute(List.of(candidate), received);
-            if (completed == null && LiveBarQuality.assess(candidate, received) != LiveBarQuality.STALE)
-                invalidVolatilityInput = true;
-            if (forming && completed != null) volatilityDetail = "VOL_PROXY_RECOVERED";
+            var closed = DecisionCycle.completed(bars, "1Min", received);
+            if (closed.isEmpty()) return null;
+            var completed = LiveBarQuality.completedMinute(List.of(closed.getLast()), received);
+            if (completed != null) volatilityDetail = "VOL_PROXY_RECOVERED";
             return completed;
+        } catch (IllegalArgumentException malformed) {
+            invalidVolatilityInput = true;
+            return null;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             return null;

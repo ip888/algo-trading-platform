@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify diagnostic privacy and read-only request boundaries
         run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
 
@@ -35,7 +35,7 @@ jobs:
       group: readonly-market-observation-trading-bot-igor-waw
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Collect read-only broker, bot and market observations privately
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
@@ -46,7 +46,7 @@ jobs:
           MONITOR_ENCRYPTED_OUTPUT: ${{ runner.temp }}/encrypted-market-observation.json
         run: python3 ops/github-runner-probe/private_market_observation.py
       - name: Retain encrypted observations for independent evaluation
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: market-observation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/encrypted-market-observation.json

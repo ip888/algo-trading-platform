@@ -28,20 +28,21 @@ jobs:
       run:
         working-directory: trading-backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
+          problem-matcher: true
           cache: maven
           cache-dependency-path: trading-backend/pom.xml
       - name: Run Java tests
         run: mvn -B -ntp clean verify
       - name: Upload Java test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: java-test-results
           path: trading-backend/target/surefire-reports/
@@ -55,10 +56,10 @@ jobs:
       run:
         working-directory: trading-backend/dashboard
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
@@ -82,7 +83,7 @@ jobs:
     outputs:
       acceptance_only: ${{ steps.scope.outputs.acceptance_only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 2
@@ -116,13 +117,57 @@ jobs:
       - name: Save the exact tested image for production release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save "trading-backend:$GITHUB_SHA" | gzip > "$RUNNER_TEMP/release-image.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: release-image-${{ github.sha }}
           path: ${{ runner.temp }}/release-image.tar.gz
           retention-days: 1
           compression-level: 0
+
+  artifact-smoke-upload:
+    name: Node 24 artifact upload smoke test
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      artifact_name: ${{ steps.archive.outputs.name }}
+    steps:
+      - name: Prepare test archive
+        id: archive
+        run: |
+          printf 'name=node24-transfer-smoke-%s-%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$GITHUB_SHA" | gzip -n > "$RUNNER_TEMP/release-image.tar.gz"
+          printf 'sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/release-image.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.archive.outputs.name }}
+          path: ${{ runner.temp }}/release-image.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  artifact-roundtrip:
+    name: Node 24 artifact transfer smoke test
+    needs: artifact-smoke-upload
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.artifact-smoke-upload.outputs.artifact_name }}
+          path: ${{ runner.temp }}/node24-transfer-smoke
+      - name: Verify downloaded bytes and archive content
+        env:
+          EXPECTED_SHA256: ${{ needs.artifact-smoke-upload.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/node24-transfer-smoke/release-image.tar.gz"
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(sha256sum "$ARCHIVE" | cut -d' ' -f1)" = "$EXPECTED_SHA256"
+          test "$(gzip -dc "$ARCHIVE")" = "$GITHUB_SHA"
 
   production-acceptance:
     name: Verify running production without restarting the Machine
@@ -131,7 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Confirm a new live evaluation with maintenance released
         run: python3 ops/github-runner-probe/verify_resume.py
 
@@ -151,8 +196,8 @@ jobs:
       FLY_DEPLOY_TOKEN: ${{ secrets.FLY_DEPLOY_TOKEN }}
       FLY_TOKEN: ${{ secrets.FLY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-image-${{ github.sha }}
           path: ${{ runner.temp }}

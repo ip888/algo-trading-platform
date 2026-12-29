@@ -21,7 +21,7 @@ jobs:
     environment: production
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test diagnostic privacy and request boundaries
         run: python3 -m unittest discover -s ops/github-runner-probe -p 'test_*.py' -v
       - name: Check runner networking and protected Fly access

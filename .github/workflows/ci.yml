@@ -132,15 +132,17 @@ jobs:
     timeout-minutes: 5
     outputs:
       archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      artifact_name: ${{ steps.archive.outputs.name }}
     steps:
       - name: Prepare test archive
         id: archive
         run: |
+          printf 'name=node24-transfer-smoke-%s-%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$GITHUB_SHA" | gzip -n > "$RUNNER_TEMP/release-image.tar.gz"
           printf 'sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/release-image.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: node24-transfer-smoke-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ steps.archive.outputs.name }}
           path: ${{ runner.temp }}/release-image.tar.gz
           retention-days: 1
           compression-level: 0
@@ -155,7 +157,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: node24-transfer-smoke-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ needs.artifact-smoke-upload.outputs.artifact_name }}
           path: ${{ runner.temp }}/node24-transfer-smoke
       - name: Verify downloaded bytes and archive content
         env:

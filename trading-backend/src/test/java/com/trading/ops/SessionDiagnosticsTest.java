@@ -279,4 +279,17 @@ class SessionDiagnosticsTest {
             assertFalse(d.toString().contains("VOL_PRIVATE"));
         }
     }
+
+    @Test void decisionsAreSeparateFromRejectionsAndNeverExposeRawReasons() {
+        try (var db = new TradeDatabase(dir.resolve("decisions.db").toString())) {
+            db.recordEvaluationCycle("alpaca","ALPACA",open,true,4,2,0,0,0,
+                new ScanDetail(open,1,1,0,"SCANNED",
+                    "DEC_MTF_HOLD,DEC_MTF_SELL,DEC_BUY,DEC_MTF_UNAVAILABLE,BUY_REGIME_UNKNOWN,DEC_PRIVATE_VALUE"));
+            var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(10));
+            assertEquals(Map.of("MTF_HOLD",1,"MTF_SELL",1,"BUY",1,"MTF_UNAVAILABLE",1),data.get("decisionReasons"));
+            assertEquals(Map.of("UNCLASSIFIED",1),data.get("rejections"));
+            assertEquals(Map.of("BUY_REGIME_UNKNOWN",1),data.get("buyRegimeStops"));
+            assertFalse(data.toString().contains("PRIVATE_VALUE"));
+        }
+    }
 }

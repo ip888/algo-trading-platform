@@ -312,4 +312,31 @@ class MarketRegimeDetectorFreshnessTest {
         assertTrue(EntryRegimePolicy.resolve(recovered, .6).known());
         verify(client, times(1)).getMarketHistory("SPY", 24);
     }
+
+    @Test void freshProxyArrivingDuringAccountReadCanRecoverBeforeFirstSpyWindow() throws Exception {
+        spyWindow();
+        now = Instant.parse("2026-12-28T14:36:02Z");
+        var initial = detector.getCurrentRegime();
+        assertEquals("VOL_OUTSIDE_WINDOW", detector.volatilityDetail(initial));
+        now = now.plusSeconds(2);
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(21,64)));
+        var recovered = detector.beforeSelection(initial);
+        assertEquals(VIXY_PROXY, recovered.volatilitySource());
+        assertEquals("VOL_SCAN_RECOVERED", detector.volatilityDetail(recovered));
+        assertSame(recovered, detector.getCurrentRegime());
+        verify(client, never()).getBars("SPY","1Min",12);
+    }
+
+    @Test void openingRetryIsBoundedAndCannotAuthorizeAnUnknownRegime() throws Exception {
+        spyWindow();
+        now = Instant.parse("2026-12-28T14:36:02Z");
+        var initial = detector.getCurrentRegime();
+        now = now.plusSeconds(2);
+        var retry = detector.beforeSelection(initial);
+        assertNotSame(initial,retry);
+        now = now.plusSeconds(1);
+        assertSame(retry, detector.beforeSelection(retry));
+        assertFalse(EntryRegimePolicy.resolve(retry,.55).known());
+        verify(client,times(2)).getLatestBar("VIXY");
+    }
 }

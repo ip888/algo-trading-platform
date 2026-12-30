@@ -1321,8 +1321,7 @@ public class ProfileManager implements Runnable {
         // Broadcast account data (equity, buying power, profit targets from config)
         broadcastAccountData(equity);
         // Broadcast system status and market analysis for dashboard
-        broadcastSystemStatus(isMarketOpen, measuredVix ? currentVix : 0.0);
-        broadcastMarketAnalysis();  // Populate Asset Rankings widget
+        broadcastDashboard(isMarketOpen, measuredVix ? currentVix : 0.0);
         
         // Broadcast Real-Time Focus Dashboard data
         broadcastBotStatusData(isMarketOpen, measuredVix ? currentVix : 0.0);
@@ -1692,9 +1691,13 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private void broadcastMarketAnalysis() {
+    // Use one snapshot so both widgets see identical data and do not delay the
+    // next entry/risk poll with an extra full pass through the broker.
+    void broadcastDashboard(boolean isMarketOpen, double currentVix) {
         try {
             var analysis = marketAnalyzer.analyze(portfolio.getSymbols());
+            if (analysis == null) return;
+            broadcastSystemStatus(isMarketOpen, currentVix, analysis);
             var assetScores = analysis.assetScores();
             
             // Broadcast individual symbol updates for Asset Rankings widget
@@ -1718,9 +1721,8 @@ public class ProfileManager implements Runnable {
     }
 
     
-    private void broadcastSystemStatus(boolean isMarketOpen, double currentVix) {
+    private void broadcastSystemStatus(boolean isMarketOpen, double currentVix, MarketAnalyzer.MarketAnalysis analysis) {
         try {
-            var analysis = marketAnalyzer.analyze(portfolio.getSymbols());
             var stats = database.getTradeStatistics();
             boolean volatilityOk = !entryRegimeUnknown && latestRegime != MarketRegime.HIGH_VOLATILITY;
             
@@ -1917,6 +1919,7 @@ public class ProfileManager implements Runnable {
             }
         }
         evaluatedSymbols++;
+        observed(StrategyManager.decisionCode(signal));
         if (signal instanceof TradingSignal.Hold) holdDecisions++;
         else if (signal instanceof TradingSignal.Sell) sells++;
         else buys++;
@@ -2113,6 +2116,7 @@ public class ProfileManager implements Runnable {
                 var signal = entryCycle == null ? strategyManager.evaluateScalpOnly(symbol, price, qty, regime)
                         : entryCycle.signal(() -> strategyManager.evaluateScalpOnly(symbol, price, qty, regime));
                 evaluatedSymbols++;
+                observed(StrategyManager.decisionCode(signal));
                 if (signal instanceof TradingSignal.Hold) holdDecisions++;
                 else if (signal instanceof TradingSignal.Sell) sells++;
                 else buys++;

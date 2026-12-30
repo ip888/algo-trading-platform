@@ -37,7 +37,8 @@ public final class MarketAnalyzer {
             // Analyze each symbol
             Map<String, AssetScore> scores = new HashMap<>();
             for (String symbol : symbols) {
-                scores.put(symbol, analyzeAsset(symbol, vix));
+                var score = analyzeAsset(symbol, vix);
+                if (score != null) scores.put(symbol, score);
             }
             
             // Determine overall market trend
@@ -64,7 +65,7 @@ public final class MarketAnalyzer {
         // 1. Try direct VIX index
         try {
             var bar = client.getLatestBar("VIX").filter(LiveBarQuality::usable);
-            return bar.get().close();
+            if (bar.isPresent()) return bar.get().close();
         } catch (Exception e) {
             logger.debug("VIX index not available, trying proxy...");
         }
@@ -72,18 +73,20 @@ public final class MarketAnalyzer {
         // 2. Try VIXY ETF as proxy
         try {
             var bar = client.getLatestBar("VIXY").filter(LiveBarQuality::usable);
-            double vixyPrice = bar.get().close();
-            
-            // CRITICAL FIX: VIXY price is NOT the same as VIX level!
-            // VIXY is a VIX futures ETF with price in dollars, VIX is a volatility index
-            // Approximate conversion: VIX ≈ (VIXY_price / 2) + 2
-            // This is a rough estimate since VIXY tracks VIX futures, not spot VIX
-            // When VIXY = $30, VIX is typically around 15-17
-            double estimatedVIX = (vixyPrice / 2.0) + 2.0;
-            
-            logger.info("Using VIXY ETF as volatility proxy: VIXY=${} -> estimated VIX={}", 
-                String.format("%.2f", vixyPrice), String.format("%.2f", estimatedVIX));
-            return estimatedVIX;
+            if (bar.isPresent()) {
+                double vixyPrice = bar.get().close();
+
+                // CRITICAL FIX: VIXY price is NOT the same as VIX level!
+                // VIXY is a VIX futures ETF with price in dollars, VIX is a volatility index
+                // Approximate conversion: VIX ≈ (VIXY_price / 2) + 2
+                // This is a rough estimate since VIXY tracks VIX futures, not spot VIX
+                // When VIXY = $30, VIX is typically around 15-17
+                double estimatedVIX = (vixyPrice / 2.0) + 2.0;
+
+                logger.info("Using VIXY ETF as volatility proxy: VIXY=${} -> estimated VIX={}",
+                    String.format("%.2f", vixyPrice), String.format("%.2f", estimatedVIX));
+                return estimatedVIX;
+            }
         } catch (Exception e) {
             logger.debug("VIXY proxy not available, trying calculation...");
         }
@@ -126,6 +129,10 @@ public final class MarketAnalyzer {
     private AssetScore analyzeAsset(String symbol, double vix) {
         try {
             var bar = client.getLatestBar(symbol).filter(LiveBarQuality::usable);
+            if (bar.isEmpty() || !Double.isFinite(bar.get().open()) || bar.get().open() <= 0) {
+                logger.debug("Omitting unavailable ranking for {}", symbol);
+                return null;
+            }
             double price = bar.get().close();
             long volume = bar.get().volume();
             
@@ -181,7 +188,7 @@ public final class MarketAnalyzer {
             
         } catch (Exception e) {
             logger.error("Error analyzing {}", symbol, e);
-            return new AssetScore(symbol, 0.0, 0.0, 0.0, 0L, "FLAT", 50.0, 50.0, 50.0, 50.0, "ERROR");
+            return null;
         }
     }
     

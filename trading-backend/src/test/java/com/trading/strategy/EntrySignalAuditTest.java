@@ -106,4 +106,28 @@ class EntrySignalAuditTest {
         assertEquals(Set.of("ABC"),analysis.assetScores().keySet());
         assertEquals("ABC",analysis.topAsset());
     }
+
+    @Test void configuredBreakoutRequiresFreshClosedEventAndCannotReplay() throws Exception {
+        var open = Instant.parse("2026-12-30T14:30:00Z");
+        var at = open.plusSeconds(45*60);
+        var scan = DecisionCycle.at(at, new EntryRegimePolicy.Decision(RANGE_BOUND,true));
+        var cursor = new DecisionCycle.Cursor(open);
+        var event = new Bar(at.minusSeconds(60),101,102,100,102,1000);
+        var opening = IntStream.range(0,30).mapToObj(i ->
+            new Bar(open.plusSeconds(i*60L),100,100.5,99.5,100,1000)).toList();
+        when(broker.getBars(eq("ABC"), eq("1Min"), anyInt())).thenReturn(opening);
+        when(broker.getMarketHistory("ABC",100)).thenReturn(bars(86400,.01));
+        var live = new Config();
+        var manager = new StrategyManager(broker,new MultiTimeframeAnalyzer(broker,live),live);
+        manager.setNowSupplier(() -> at.atZone(ZoneId.of("America/New_York")));
+        var first = scan.next("ABC",List.of(event),at,cursor);
+        assertEquals(DecisionCycle.Outcome.NEW_BAR,first.outcome());
+        assertInstanceOf(TradingSignal.Buy.class,
+            scan.signal(() -> manager.evaluate("ABC",first.bar().close(),0,RANGE_BOUND)));
+        assertEquals("ORB",manager.getActiveStrategy());
+        assertEquals(DecisionCycle.Outcome.REPEATED,scan.next("ABC",List.of(event),at,cursor).outcome());
+        var unavailable = DecisionCycle.at(at, new EntryRegimePolicy.Decision(RANGE_BOUND,false));
+        assertFalse(unavailable.ready());
+        assertEquals(DecisionCycle.Outcome.WAIT_BAR,unavailable.next("ABC",List.of(event),at,cursor).outcome());
+    }
 }

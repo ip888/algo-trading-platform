@@ -65,4 +65,14 @@ class ProfileDecisionTraceTest extends ProfileManagerTestBase {
             events.stop();
         }
     }
+
+    @Test void dashboardUsesOneAnalysisForBothWidgets() throws Exception {
+        setUpCommon();
+        var analyzer = mock(com.trading.analysis.MarketAnalyzer.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        setField("marketAnalyzer", analyzer);
+        when(analyzer.analyze(anyList())).thenReturn(new com.trading.analysis.MarketAnalyzer.MarketAnalysis(
+            com.trading.analysis.MarketTrend.NEUTRAL, 20, 50, java.util.Map.of(), "neutral"));
+        profileManager.broadcastDashboard(true, 20);
+        verify(analyzer, times(1)).analyze(anyList());
+    }
 }

@@ -65,4 +65,15 @@ class ProfileDecisionTraceTest extends ProfileManagerTestBase {
             events.stop();
         }
     }
+
+    @Test void dashboardUsesOneAnalysisForBothWidgets() throws Exception {
+        setUpCommon();
+        var data = mock(BrokerClient.class, withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        var now = Instant.now();
+        when(data.getLatestBar("VIX")).thenReturn(Optional.of(new Bar(now,20,20,20,20,100)));
+        setField("marketAnalyzer", new com.trading.analysis.MarketAnalyzer(data));
+        profileManager.broadcastDashboard(true, 20);
+        verify(data, times(1)).getLatestBar("VIX");
+        verify(data, times(1)).getLatestBar("SPY");
+    }
 }

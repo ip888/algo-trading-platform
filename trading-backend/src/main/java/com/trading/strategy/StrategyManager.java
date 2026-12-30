@@ -48,12 +48,25 @@ public final class StrategyManager {
     private double lastSignalConfidence = 0.5;
     private double latestVix = 20.0;
 
-    // WEAK_BULL Momentum-vs-MACD deference (see the WEAK_BULL case below): bounds how long a
-    // symbol can defer the MACD fallback while "close" to a Momentum entry, so a symbol that
-    // never fully resolves doesn't block MACD indefinitely with no compensating benefit. Keyed
-    // by history.size() (grows by one bar per new trading day) rather than a wall-clock date —
-    // self-consistent in both live and backtest replay without needing a separate clock here.
-    private final java.util.Map<String, Integer> weakBullDeferSinceHistorySize = new java.util.concurrent.ConcurrentHashMap<>();
+    // A rolling window stays at 100 elements. Count distinct completed sessions,
+    // not polls or elapsed weekends. A continuous spell cannot re-arm itself.
+    static final class Deferral {
+        private long last;
+        private int elapsed;
+        private boolean started;
+
+        synchronized int advance(long session) {
+            if (!started || session < last) {
+                elapsed = 0;
+                started = true;
+            } else if (session > last && elapsed < MAX_WEAK_BULL_DEFER_DAYS) {
+                elapsed++;
+            }
+            last = session;
+            return elapsed;
+        }
+    }
+    private final java.util.Map<String, Deferral> weakBullDeferral = new java.util.concurrent.ConcurrentHashMap<>();
     private static final int MAX_WEAK_BULL_DEFER_DAYS = 2;
 
     public StrategyManager(BrokerClient client) {
@@ -113,6 +126,8 @@ public final class StrategyManager {
 
     private TradingSignal evaluateCandidate(String symbol, double currentPrice, double positionQty,
                                             MarketRegime regime) {
+        activeStrategy = "None";
+        if (positionQty > 0 || regime != MarketRegime.WEAK_BULL) weakBullDeferral.remove(symbol);
         lastSignalConfidence = 0.5; // reset every call -- see the field's own comment
         try {
             // ── Opening Range Breakout (morning power hour: 10:00–11:30am ET) ──
@@ -163,6 +178,8 @@ public final class StrategyManager {
             if (multiTimeframeAnalyzer != null) {
                 MultiTimeframeAnalysis mtfAnalysis = multiTimeframeAnalyzer.analyze(symbol);
                 latestMtfAnalysis = mtfAnalysis;
+                if (positionQty == 0 && DecisionCycle.frontier() != null && mtfAnalysis.signals().isEmpty())
+                    return new TradingSignal.Hold("MTF data unavailable");
 
                 logger.debug("Multi-timeframe: {}", mtfAnalysis.getSummary());
 
@@ -177,6 +194,7 @@ public final class StrategyManager {
                 // Use multi-timeframe recommendation if confidence is high
                 double mtfDirectBuyThreshold = config != null ? config.getMtfDirectBuyConfidenceThreshold() : 0.70;
                 if (mtfAnalysis.confidence() > mtfDirectBuyThreshold) {
+                    activeStrategy = "Multi-timeframe";
                     // SELL and HOLD are always authoritative — exit or wait immediately.
                     if (mtfAnalysis.recommendation() != MultiTimeframeAnalyzer.SignalType.BUY) {
                         return switch (mtfAnalysis.recommendation()) {
@@ -266,7 +284,10 @@ public final class StrategyManager {
                 }
             }
 
-            var signal = evaluateWithHistory(symbol, currentPrice, positionQty, closes, regime, highMtfBuy);
+            var lastDaily = bars.getLast().timestamp();
+            long session = lastDaily == null ? closes.size()
+                    : lastDaily.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate().toEpochDay();
+            var signal = evaluateWithHistory(symbol, currentPrice, positionQty, closes, regime, highMtfBuy, session);
 
             if (signal instanceof TradingSignal.Buy && !isMeanReversion) {
                 // 1. Block if price is in a short-term or medium-term downtrend
@@ -356,6 +377,13 @@ public final class StrategyManager {
     public TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty,
                                             List<Double> history, MarketRegime regime,
                                             boolean highMtfConfidence) {
+        // Compatibility for callers with undated, growing histories.
+        return evaluateWithHistory(symbol, currentPrice, positionQty, history, regime, highMtfConfidence, history.size());
+    }
+
+    private TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty,
+                                              List<Double> history, MarketRegime regime,
+                                              boolean highMtfConfidence, long session) {
         if (regime == null) regime = MarketRegime.HIGH_VOLATILITY;
         currentRegime = regime;
 
@@ -450,7 +478,10 @@ public final class StrategyManager {
                 // MACD is the fallback when Momentum says HOLD.
                 activeStrategy = "Momentum (Weak Bull)";
                 var momSignal = momentumStrategy.evaluateWeakBull(symbol, currentPrice, positionQty, history);
-                if (!(momSignal instanceof TradingSignal.Hold)) yield momSignal;
+                if (!(momSignal instanceof TradingSignal.Hold)) {
+                    weakBullDeferral.remove(symbol);
+                    yield momSignal;
+                }
                 // Momentum said HOLD on this cycle — before falling back to MACD, check whether
                 // Momentum is genuinely close to firing on its own (at most one of its structural
                 // gates failing). MACD's single-condition threshold almost always clears before
@@ -463,19 +494,16 @@ public final class StrategyManager {
                 // without ever fully resolving would otherwise block MACD indefinitely with no
                 // compensating benefit — the grace period caps that downside.
                 if (positionQty == 0 && momentumStrategy.isCloseToWeakBullEntry(currentPrice, history)) {
-                    int firstCloseSize = weakBullDeferSinceHistorySize.computeIfAbsent(symbol, k -> history.size());
-                    int daysDeferred = history.size() - firstCloseSize;
+                    int daysDeferred = weakBullDeferral.computeIfAbsent(symbol, k -> new Deferral()).advance(session);
                     if (daysDeferred < MAX_WEAK_BULL_DEFER_DAYS) {
                         activeStrategy = "Momentum (Weak Bull, deferring MACD)";
                         yield new TradingSignal.Hold(String.format(
                             "Momentum close to firing — deferring MACD fallback (day %d/%d)",
                             daysDeferred + 1, MAX_WEAK_BULL_DEFER_DAYS));
                     }
-                    // Grace period exhausted — clear tracking (so a future "close" spell starts
-                    // fresh) and fall through to MACD below, same as not-close.
-                    weakBullDeferSinceHistorySize.remove(symbol);
+                    // Stay eligible until the near-entry spell ends.
                 } else {
-                    weakBullDeferSinceHistorySize.remove(symbol);
+                    weakBullDeferral.remove(symbol);
                 }
                 // Momentum said HOLD and isn't close (or its grace period expired) — fall back
                 // to MACD in "sustained uptrend" mode.
@@ -632,6 +660,27 @@ public final class StrategyManager {
      */
     public double getLastSignalConfidence() {
         return lastSignalConfidence;
+    }
+
+    /** Fixed vocabulary only. Never persist the raw reason or a symbol in cycle aggregates. */
+    public static String decisionCode(TradingSignal signal) {
+        String r = java.util.Objects.toString(signal.reason(), "");
+        if (signal instanceof TradingSignal.Sell)
+            return r.equals("Multi-timeframe SELL signal") ? "DEC_MTF_SELL" : "DEC_STRATEGY_SELL";
+        if (!(signal instanceof TradingSignal.Hold)) return "DEC_BUY";
+        if (r.equals("Multi-timeframe HOLD")) return "DEC_MTF_HOLD";
+        if (r.equals("MTF data unavailable")) return "DEC_MTF_UNAVAILABLE";
+        if (r.equals("Timeframes not aligned")) return "DEC_MTF_ALIGNMENT";
+        if (r.startsWith("MTF gradient veto")) return "DEC_MTF_VETO";
+        if (r.startsWith("ORB:")) return "DEC_ORB_VETO";
+        if (r.startsWith("Downtrend")) return "DEC_TREND_VETO";
+        if (r.startsWith("Low volume")) return "DEC_VOLUME_VETO";
+        if (r.startsWith("Intraday down")) return "DEC_INTRADAY_VETO";
+        if (r.startsWith("MACD BUY filtered")) return "DEC_RSI_VETO";
+        if (r.startsWith("Momentum close")) return "DEC_MOMENTUM_WAIT";
+        if (r.startsWith("Insufficient history")) return "DEC_HISTORY";
+        if (r.startsWith("Error:")) return "DEC_ERROR";
+        return "DEC_STRATEGY_HOLD";
     }
 
     public String getActiveStrategy() {

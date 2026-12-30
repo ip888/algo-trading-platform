@@ -35,6 +35,7 @@ public class MarketRegimeDetector {
     private List<Bar> spyDaily = List.of();
     private boolean spyStress;
     private boolean invalidVolatilityInput;
+    private Instant lastOpeningRetry;
     private String volatilityDetail;
 
     /** Fixed code for this exact scan only. Never reuse across a later quote refresh. */
@@ -58,6 +59,7 @@ public class MarketRegimeDetector {
     public synchronized void setNowSupplier(java.util.function.Supplier<Instant> supplier) {
         this.nowSupplier = Objects.requireNonNull(supplier);
         cachedRegime = null;
+        lastOpeningRetry = null;
         lastUpdate = null;
         spyDaily = List.of();
         volatilityBar = null;
@@ -220,6 +222,20 @@ public class MarketRegimeDetector {
                 || Thread.currentThread().isInterrupted()
                 || !"REGIME_NO_VOLATILITY".equals(initial.missingInputCode())) return initial;
         var current = getCurrentRegime();
+        // While the first 11 SPY minutes are forming, a proxy bar can arrive
+        // during the account read. The ordinary negative cache can hide it.
+        // Retry at most once per minute, before any entry signal exists.
+        var now = nowSupplier.get();
+        if (current == initial && "VOL_OUTSIDE_WINDOW".equals(volatilityDetail)
+                && now.atZone(java.time.ZoneId.of("America/New_York")).toLocalTime()
+                        .compareTo(java.time.LocalTime.of(9, 30)) >= 0
+                && !SpyVolatility.inWindow(now)
+                && now.isAfter(initial.timestamp()) && now.isBefore(initial.timestamp().plus(RETRY_AFTER))
+                && (lastOpeningRetry == null || !now.isBefore(lastOpeningRetry.plusSeconds(60)))) {
+            lastOpeningRetry = now;
+            volatilityDetail = null;
+            current = cachedRegime = detectRegime(now, false);
+        }
         if (current != initial && current.dataAvailable() && volatilityDetail == null)
             volatilityDetail = "VOL_SCAN_RECOVERED";
         return current;

@@ -27,7 +27,7 @@ public class MultiTimeframeAnalyzer {
     private com.trading.autonomous.AdaptiveParameterManager adaptiveManager;
 
     // Cache for timeframe data
-    private final Map<String, TimeframeCache> cache = new HashMap<>();
+    private final Map<String, TimeframeCache> cache = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Duration CACHE_EXPIRY = Duration.ofMinutes(1);
 
     // Overridable clock — replaced by the backtest harness so the 1-minute cache is judged
@@ -80,6 +80,17 @@ public class MultiTimeframeAnalyzer {
         public String getAlpacaFormat() { return alpacaFormat; }
         public int getMinutes() { return minutes; }
         public int getBarCount() { return barCount; }
+
+        static Timeframe parse(String value) {
+            if (value == null) throw new IllegalArgumentException("Missing timeframe");
+            return switch (value.strip().toUpperCase(Locale.ROOT)) {
+                case "5M", "5MIN", "FIVE_MIN" -> FIVE_MIN;
+                case "15M", "15MIN", "FIFTEEN_MIN" -> FIFTEEN_MIN;
+                case "1H", "1HOUR", "ONE_HOUR" -> ONE_HOUR;
+                case "1D", "1DAY", "ONE_DAY" -> ONE_DAY;
+                default -> throw new IllegalArgumentException("Unsupported timeframe");
+            };
+        }
     }
     
     /**
@@ -154,7 +165,8 @@ public class MultiTimeframeAnalyzer {
             List<TimeframeSignal> signals = new ArrayList<>();
             
             // Analyze each timeframe
-            for (Timeframe tf : getConfiguredTimeframes()) {
+            var frames = getConfiguredTimeframes();
+            for (Timeframe tf : frames) {
                 try {
                     TimeframeSignal signal = analyzeTimeframe(symbol, tf);
                     signals.add(signal);
@@ -163,6 +175,11 @@ public class MultiTimeframeAnalyzer {
                 }
             }
             
+            // A missing entry interval must not silently turn the hourly chart
+            // into a 15-minute signal. Exit evaluation keeps its remaining evidence.
+            if (DecisionCycle.frontier() != null && signals.size() != frames.size()) {
+                return createDefaultAnalysis(symbol);
+            }
             if (signals.isEmpty()) {
                 logger.warn("No timeframe signals available for {}", symbol);
                 return createDefaultAnalysis(symbol);
@@ -221,6 +238,8 @@ public class MultiTimeframeAnalyzer {
         }
         
         List<Double> closes = bars.stream().map(Bar::close).collect(Collectors.toList());
+        if (closes.stream().anyMatch(p -> !Double.isFinite(p) || p <= 0))
+            throw new IllegalArgumentException("Invalid indicator close");
         double currentPrice = closes.get(closes.size() - 1);
         
         // Calculate SMAs
@@ -264,7 +283,7 @@ public class MultiTimeframeAnalyzer {
         
         if (priceAbove20 && priceAbove50 && sma20Above50) {
             return momentum > 0.02 ? TrendDirection.STRONG_UP : TrendDirection.WEAK_UP;
-        } else if (!priceAbove20 && !priceAbove50 && !sma20Above50) {
+        } else if (price < sma20 && price < sma50 && sma20 < sma50) {
             return momentum < -0.02 ? TrendDirection.STRONG_DOWN : TrendDirection.WEAK_DOWN;
         } else {
             return TrendDirection.NEUTRAL;
@@ -419,18 +438,20 @@ public class MultiTimeframeAnalyzer {
 
         if (!requireAlignment || aligned) {
             // Use entry timeframe (15M by default) for signal
-            String entryTF = config.getMultiTimeframeEntryTimeframe();
+            Timeframe entryTF = Timeframe.parse(config.getMultiTimeframeEntryTimeframe());
 
             Optional<TimeframeSignal> entrySignal = signals.stream()
-                .filter(s -> s.timeframe().toString().contains(entryTF))
+                .filter(s -> s.timeframe() == entryTF)
                 .findFirst();
 
             if (entrySignal.isPresent()) {
                 return entrySignal.get().signal();
             }
 
-            // Fallback to shortest timeframe
-            return signals.get(0).signal();
+            // Only preserve a defensive exit on degraded unscoped data.
+            if (DecisionCycle.frontier() == null && signals.getFirst().signal() == SignalType.SELL)
+                return SignalType.SELL;
+            return SignalType.HOLD;
         }
 
         return SignalType.HOLD;
@@ -455,13 +476,16 @@ public class MultiTimeframeAnalyzer {
      * Get configured timeframes
      */
     private List<Timeframe> getConfiguredTimeframes() {
-        // For now, return all timeframes
-        // In future, could parse from config
-        return List.of(
-            Timeframe.FIFTEEN_MIN,  // Entry timing
-            Timeframe.ONE_HOUR,     // Intermediate trend
-            Timeframe.ONE_DAY       // Primary trend
-        );
+        var frames = EnumSet.noneOf(Timeframe.class);
+        for (var value : config.getMultiTimeframeTimeframes()) frames.add(Timeframe.parse(value));
+        var primary = Timeframe.parse(config.getMultiTimeframePrimary());
+        if (frames.isEmpty() || !frames.contains(Timeframe.parse(config.getMultiTimeframeEntryTimeframe()))
+                || !frames.contains(primary))
+            throw new IllegalArgumentException("Incomplete timeframe configuration");
+        var ordered = new ArrayList<>(frames);
+        ordered.remove(primary);
+        ordered.add(primary);
+        return ordered;
     }
     
     /**

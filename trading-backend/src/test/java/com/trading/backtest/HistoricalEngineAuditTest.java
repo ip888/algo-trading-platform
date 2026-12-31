@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * strategy cooldowns. All arms use identical portfolio rules and bracket exits.
  * Equal-weight basket scenarios only, no historical SPY, VIX, inverse ETFs or news.
  */
-@EnabledIfSystemProperty(named="engine.audit", matches="true")
+
 class HistoricalEngineAuditTest {
     private static final Map<String,String> PINS = Map.of(
         "AAPL", "73b45457ea28a5cf8795e3252a7a82724aae6bfb",
@@ -223,6 +223,7 @@ class HistoricalEngineAuditTest {
         var config = new Config();
         var manager = new StrategyManager(broker,new MultiTimeframeAnalyzer(broker,config),config);
         manager.setNowSupplier(() -> broker.getSimulatedNow().atZone(ET));
+        var exits = new ExitComparison();
         var results = new TreeMap<String,Stats>();
         var funnel = new TreeMap<String,Integer>();
         var logs = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");
@@ -294,7 +295,10 @@ class HistoricalEngineAuditTest {
                             if (capStats.days==0 && arm==Arm.COMBINED && bps==10)
                                 System.out.println("SCAN_BUDGET "+sample+" amount="+capital
                                         +" fraction="+fraction+" slots="+tier.maxPositions());
-                            capStats.add(replay(date,day,signals.get(arm),capStats.cash,configured),regimes);
+                            var funded = replay(date,day,signals.get(arm),capStats.cash,configured);
+                            if (arm==Arm.COMBINED) exits.observe(date,split,day,signals.get(arm),
+                                    funded,configured,regimes,capital);
+                            capStats.add(funded,regimes);
                             // Sensitivity case only. Hold the allocation constant within each model.
                             var small = new Rules(3,.20*(1-.03),.01,.014,.015,bps,LocalTime.of(15,45));
                             String key = "smallerSlots "+arm+" capital="+capital+" bps="+bps;
@@ -304,7 +308,10 @@ class HistoricalEngineAuditTest {
                         for (String period : List.of(split,"continuous")) {
                             String key = period+" "+arm+" capital="+capital+" bps="+bps;
                             var stats = results.computeIfAbsent(key,k->new Stats(capital));
-                            stats.add(replay(date,day,signals.get(arm),stats.cash,rules),regimes);
+                            var result = replay(date,day,signals.get(arm),stats.cash,rules);
+                            if (period.equals("continuous") && arm==Arm.COMBINED && capital==10000)
+                                exits.observe(date,split,day,signals.get(arm),result,rules,regimes,capital);
+                            stats.add(result,regimes);
                         }
                     }
                 }
@@ -312,6 +319,7 @@ class HistoricalEngineAuditTest {
         } finally {
             logs.setLevel(level);
         }
+        exits.report(sample);
         results.forEach((k,s) -> s.report(sample+" "+k));
         funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+sample+" "+k+" "+n));
         assertEquals(88,results.size());

@@ -44,7 +44,12 @@ class SmallAccountEngineTest {
         var r=simulate(bars,1,2,25,26,66);
         assertEquals(2,r.trades().size());
         assertEquals(2,r.rejected().get(Reject.COOLDOWN));
-        assertEquals(1,r.rejected().get(Reject.CUTOFF));
+        // The earlier lot is still held at 15:00 and takes precedence over entry timing.
+        assertEquals(1,r.rejected().get(Reject.HELD));
+        var late=simulate(day(),66);
+        assertEquals(1,late.rejected().get(Reject.CUTOFF));
+        assertTrue(late.trades().isEmpty());
+        assertEquals(1,simulate(day(),65).trades().size());
         assertEquals(Exit.EOD,r.trades().getLast().reason());
         assertEquals(at(75),r.trades().getLast().exitBar());
     }

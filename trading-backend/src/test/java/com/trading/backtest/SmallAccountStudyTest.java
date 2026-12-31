@@ -29,7 +29,7 @@ class SmallAccountStudyTest {
     private final LocalTime flatten = LocalTime.parse(config.getEodExitTime());
     private final LocalTime cutoff = flatten.minusMinutes(config.getMainEodEntryCutoffMinutes());
     private record Observation(RankedUniverse.Pick pick, boolean routed, String route) {}
-    private final boolean forward = Boolean.getBoolean("etf.forward");
+    private boolean forward;
     private Period period(LocalDate date) {
         if (forward) return date.isBefore(LocalDate.of(2025,10,1)) ? Period.FIT :
                 date.isBefore(LocalDate.of(2026,1,1)) ? Period.VALIDATE : Period.TEST;
@@ -37,7 +37,15 @@ class SmallAccountStudyTest {
                 date.isBefore(LocalDate.of(2025,3,1)) ? Period.VALIDATE : Period.TEST;
     }
 
-    @Test void compare() throws Exception {
+    @Test void compareInitial() throws Exception { compare(); }
+
+    @Test @EnabledIfSystemProperty(named="etf.forward",matches="true")
+    void compareForward() throws Exception {
+        forward=true;
+        compare();
+    }
+
+    private void compare() throws Exception {
         var log=(ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");
         var original=log.getLevel();
         try {
@@ -47,7 +55,7 @@ class SmallAccountStudyTest {
         } finally { log.setLevel(original); }
     }
 
-    private void run(EtfMinutes data) {
+    private void run(EtfMinutes data) throws Exception {
         data.history.forEach((s,days)->System.out.println("ETF23_SERIES "+s+" sessions="+days.size()
                 +" incomplete="+data.rejected.getOrDefault(s,0)));
         var names=new TreeSet<>(config.getMainBullishSymbols());
@@ -150,6 +158,7 @@ class SmallAccountStudyTest {
                 assertTrue(book.cash>0 && Double.isFinite(book.cash));
             }
         }
+        verifySummary();
         System.out.println("ETF23_DATA "+coverage);
         boolean eligible=chosen!=null;
         if (chosen!=null) for(var stage:Period.values()) eligible &= results.passes(stage,chosen);
@@ -175,5 +184,30 @@ class SmallAccountStudyTest {
             }
         }
     }
+    // Historical regression only. Selection and all fills are complete before
+    // loading expected values. Never use expected outcomes as model inputs.
+    private void verifySummary() throws Exception {
+        String study=forward ? "forward" : "initial";
+        var expected=new HashSet<String>();
+        var actual=new TreeMap<String,Book>();
+        results.books.forEach((key,b)->actual.put(key.period()+","+key.capital()+","+key.bps()+","+key.pair(),b));
+        for(String line:java.nio.file.Files.readAllLines(Path.of("research","etf_results.csv"))) {
+            String[] f=line.split(",");
+            if (!f[0].equals(study)) continue;
+            String key=String.join(",",Arrays.copyOfRange(f,1,5));
+            assertTrue(expected.add(key));
+            Book b=actual.get(key);
+            assertNotNull(b,key);
+            assertEquals(Integer.parseInt(f[5]),b.daily.size(),key);
+            assertEquals(Integer.parseInt(f[6]),b.trades,key);
+            assertEquals(Integer.parseInt(f[7]),b.active,key);
+            assertEquals(Integer.parseInt(f[8]),b.wins,key);
+            assertEquals(Double.parseDouble(f[9]),b.cash-Integer.parseInt(f[2]),.0001,key);
+            assertEquals(Double.parseDouble(f[10]),b.drawdown,.0001,key);
+            assertEquals(Double.parseDouble(f[11]),b.costs,.0001,key);
+        }
+        assertEquals(expected,actual.keySet());
+    }
+
     private void count(String key) { coverage.merge(key,1,Integer::sum); }
 }

@@ -38,6 +38,12 @@ jobs:
           problem-matcher: true
           cache: maven
           cache-dependency-path: trading-backend/pom.xml
+      - name: Check public ETF samples on this pull request
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/etf"
+          "$RUNNER_TEMP/etf/bin/pip" install --only-binary=:all: --no-deps duckdb==1.4.4
+          "$RUNNER_TEMP/etf/bin/python" research/etf_minutes.py "$RUNNER_TEMP/bars" --sample
       - name: Run Java tests
         run: mvn -B -ntp clean verify
       - name: Upload Java test results

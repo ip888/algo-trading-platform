@@ -4,6 +4,7 @@ import com.trading.analysis.*;
 import com.trading.analysis.MarketRegimeDetector.*;
 import com.trading.api.model.Bar;
 import com.trading.config.Config;
+import com.trading.exits.AdaptiveExitEngine.Policy;
 import com.trading.risk.*;
 import com.trading.strategy.*;
 import com.trading.strategy.SmallAccountEngine.Entry;
@@ -28,7 +29,10 @@ class SmallAccountStudyTest {
     private final LocalTime flatten = LocalTime.parse(config.getEodExitTime());
     private final LocalTime cutoff = flatten.minusMinutes(config.getMainEodEntryCutoffMinutes());
     private record Observation(RankedUniverse.Pick pick, boolean routed, String route) {}
-    private static Period period(LocalDate date) {
+    private final boolean forward = Boolean.getBoolean("etf.forward");
+    private Period period(LocalDate date) {
+        if (forward) return date.isBefore(LocalDate.of(2025,10,1)) ? Period.FIT :
+                date.isBefore(LocalDate.of(2026,1,1)) ? Period.VALIDATE : Period.TEST;
         return date.isBefore(LocalDate.of(2025,1,1)) ? Period.FIT :
                 date.isBefore(LocalDate.of(2025,3,1)) ? Period.VALIDATE : Period.TEST;
     }
@@ -38,7 +42,8 @@ class SmallAccountStudyTest {
         var original=log.getLevel();
         try {
             log.setLevel(ch.qos.logback.classic.Level.ERROR);
-            run(EtfMinutes.read(Path.of(System.getProperty("etf.csv"))));
+            var path=Path.of(System.getProperty("etf.csv"));
+            run(forward ? EtfMinutes.read(path,YearMonth.of(2024,7),YearMonth.of(2026,4)) : EtfMinutes.read(path));
         } finally { log.setLevel(original); }
     }
 
@@ -55,11 +60,13 @@ class SmallAccountStudyTest {
         manager.setNowSupplier(()->broker.getSimulatedNow().atZone(ET));
         var grid=new ArrayList<Pair>();
         for (var entry:Entry.values()) for(var exit:SmallAccountEngine.EXITS) grid.add(new Pair(entry,exit));
-        Pair chosen=null;
-        boolean locked=false;
+        // The extension is fully prespecified. All three periods are forward checks.
+        Pair chosen=forward ? new Pair(Entry.QUALITY,Policy.PROTECTED_SHORT) : null;
+        boolean locked=forward;
+        if (forward) System.out.println("ETF23_FORWARD_LOCK "+chosen);
         for (var session:data.days.entrySet()) {
             var date=session.getKey();
-            if (date.isBefore(FIRST)) continue;
+            if (date.isBefore(forward ? LocalDate.of(2025,6,1) : FIRST)) continue;
             var p=period(date);
             if (!locked && p!=Period.FIT) {
                 chosen=results.select(grid).orElse(null);
@@ -107,7 +114,11 @@ class SmallAccountStudyTest {
             // Post-selection attribution only. Cross each locked leg with the baseline.
             // These controls never participate in selection or the promotion decision.
             var policies=new LinkedHashSet<Pair>();
-            if (p==Period.FIT) policies.addAll(grid);
+            if (forward) {
+                for (var filter:List.of(Entry.ROUTED,Entry.QUALITY))
+                    for (var exit:List.of(Policy.PROTECTED20,Policy.PROTECTED_SHORT,Policy.SHORT_TARGET))
+                        policies.add(new Pair(filter,exit));
+            } else if (p==Period.FIT) policies.addAll(grid);
             else {
                 policies.add(BASE);
                 if (chosen!=null) {
@@ -147,7 +158,7 @@ class SmallAccountStudyTest {
             Key k=e.getKey();
             Book b=e.getValue();
             System.out.println("ETF23_BOOK "+k.period()+" "+k.capital()+" "+k.bps()+" "+k.pair()+" "+b.summary(k.capital()));
-            if (k.period()!=Period.FIT && k.bps()==10)
+            if ((forward || k.period()!=Period.FIT) && k.bps()==10)
                 System.out.println("ETF23_DETAIL "+k.period()+" "+k.capital()+" "+k.pair()+" "+b.counts+" "+b.pnl);
             assertTrue(b.daily.size()>=25,"Too few sessions for "+k);
         }

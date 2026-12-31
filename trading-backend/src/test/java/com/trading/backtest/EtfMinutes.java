@@ -16,8 +16,11 @@ final class EtfMinutes {
     private static final Set<String> CLOCKS = Set.of("SPY","VIXY");
 
     static EtfMinutes read(Path dir) throws IOException {
+        return read(dir,YearMonth.of(2023,11),YearMonth.of(2025,6));
+    }
+    static EtfMinutes read(Path dir,YearMonth first,YearMonth until) throws IOException {
         var data = new EtfMinutes();
-        for (var month=YearMonth.of(2023,11); month.isBefore(YearMonth.of(2025,6)); month=month.plusMonths(1)) {
+        for (var month=first; month.isBefore(until); month=month.plusMonths(1)) {
             var raw = new TreeMap<LocalDate,Map<String,List<Bar>>>();
             try (var file=Files.newBufferedReader(dir.resolve(month+".csv"))) {
                 String line;

@@ -4,7 +4,7 @@ package com.trading.exits;
 public final class AdaptiveExitEngine {
     private AdaptiveExitEngine() {}
 
-    public enum Policy { FIXED, TIGHT_STOP, SHORT_TARGET, FLAT_HOUR, BREAK_EVEN, VIX12, VIX20, PROTECTED12, PROTECTED20, DELAYED20, ADAPTIVE }
+    public enum Policy { FIXED, TIGHT_STOP, SHORT_TARGET, FLAT_HOUR, BREAK_EVEN, VIX12, VIX20, PROTECTED12, PROTECTED20, PROTECTED_SHORT, DELAYED20, ADAPTIVE }
 
     /** A raised local floor may never be above the mark that triggered the change. */
     public static double bearishFloor(double previous, double entry, double mark) {
@@ -43,7 +43,8 @@ public final class AdaptiveExitEngine {
                 floor = Math.max(stop, entry);
             // Sensitivity to a working protective order deferring the one-hour release.
             // Keep a hard target and the four-hour losing-position limit.
-            if (policy == Policy.PROTECTED12 || policy == Policy.PROTECTED20 || policy == Policy.DELAYED20) {
+            if (policy == Policy.PROTECTED12 || policy == Policy.PROTECTED20 || policy == Policy.PROTECTED_SHORT
+                    || policy == Policy.DELAYED20) {
                 timed = minutes>=240 && move<=0;
                 double trigger = policy==Policy.DELAYED20 ? .005 : .002;
                 if (close>=entry*(1+trigger)) floor = Math.max(floor,entry);
@@ -70,6 +71,7 @@ public final class AdaptiveExitEngine {
         switch (policy) {
             case TIGHT_STOP -> risk = Math.min(risk,.0075);
             case SHORT_TARGET -> reward = .01;
+            case PROTECTED_SHORT -> { risk = .01; reward = .01; }
             case VIX12, PROTECTED12 -> { risk = .0078; reward = .009; }
             case VIX20, PROTECTED20, DELAYED20 -> { risk = .01; reward = .015; }
             case ADAPTIVE -> {

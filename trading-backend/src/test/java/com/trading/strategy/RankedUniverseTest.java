@@ -144,4 +144,42 @@ class RankedUniverseTest {
             assertInstanceOf(TradingSignal.Hold.class,signal);
         }
     }
+
+    private static RankedUniverse.Pick candidate(com.trading.analysis.MarketRegimeDetector.MarketRegime mode, String market, String... sources) {
+        return new RankedUniverse.Pick("A",mode,CUT,100,market,Arrays.stream(sources)
+                .map(s -> new IntradayEngine.Proposal(s,.9,true,"test")).toList(),10000,.002);
+    }
+
+    @Test void confirmationUsesIndependentEvidenceInWeakBear() {
+        assertFalse(candidate(WEAK_BEAR,"RANGE","TREND","TREND").qualityConfirmed());
+        assertFalse(candidate(WEAK_BEAR,"RANGE","TREND","MOMENTUM").qualityConfirmed());
+        assertTrue(candidate(WEAK_BEAR,"UP","TREND","MOMENTUM").qualityConfirmed());
+        assertTrue(candidate(WEAK_BEAR,"RANGE","MEAN_REVERSION").qualityConfirmed());
+        assertTrue(candidate(WEAK_BEAR,"RANGE","ORB","MOMENTUM").qualityConfirmed());
+        assertEquals(.9,candidate(WEAK_BEAR,"DOWN","TREND").score());
+        assertEquals(.9,candidate(WEAK_BULL,"UP","TREND").score());
+    }
+
+    @Test void rangeRanksContinuationBelowReversalWithoutIncreasingSize() {
+        var preferred = candidate(RANGE_BOUND,"RANGE","MEAN_REVERSION");
+        var isolated = candidate(RANGE_BOUND,"RANGE","MOMENTUM");
+        assertTrue(isolated.score()>0 && isolated.score()<preferred.score());
+        var manager = new StrategyManager(new HistoricalReplayBrokerClient(CUT));
+        var buy = new TradingSignal.Buy("eligible base");
+        for (var mode : List.of(WEAK_BEAR,RANGE_BOUND,WEAK_BULL)) {
+            var routed = CYCLE.signal(() -> {
+                manager.evaluate("A",100,0,mode);
+                return manager.routeRanked("A",100,mode,buy,candidate(mode,"RANGE","MOMENTUM"));
+            });
+            if (mode==WEAK_BEAR) {
+                assertInstanceOf(TradingSignal.Hold.class,routed);
+                assertTrue(manager.entryGates().contains(StrategyGate.E2_WEAK_BEAR_QUALITY));
+            } else {
+                assertSame(buy,routed);
+                assertEquals(mode==RANGE_BOUND,manager.entryGates().contains(StrategyGate.E2_RANGE_DEFERRED));
+                assertEquals(mode==RANGE_BOUND ? .45 : .9,manager.rankedScore());
+                assertEquals(.5,manager.getLastSignalConfidence());
+            }
+        }
+    }
 }

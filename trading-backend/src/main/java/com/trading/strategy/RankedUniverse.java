@@ -27,9 +27,8 @@ public final class RankedUniverse {
                     && Double.isFinite(p.score()) && p.score()>0 && p.score()<=1);
         }
 
-        /** A standalone trend or volume spike cannot confirm a long in a weak or
-         * sideways market. Accept a VWAP reversal, a volume-backed first break,
-         * or joint trend and momentum evidence on a rising tape. */
+        /** For ordinary longs require this evidence in WEAK_BEAR and prefer
+         * it when allocating a scarce slot in RANGE_BOUND. */
         public boolean qualityConfirmed() {
             if (regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.RANGE_BOUND)
                 return true;
@@ -37,10 +36,13 @@ public final class RankedUniverse {
             if (eligible("ORB") && eligible("MOMENTUM")) return true;
             return "UP".equals(market) && eligible("TREND") && eligible("MOMENTUM");
         }
-        public double score() {
-            return qualityConfirmed() || "DOWN".equals(market)
-                    ? best().map(IntradayEngine.Proposal::score).orElse(0.0) : 0.0;
+        double priority(double raw) {
+            if (qualityConfirmed() || "DOWN".equals(market)) return raw;
+            // Qualified scores lie in [0.60,1]. Keep a strictly lower tier
+            // for sideways continuations. This score never controls sizing.
+            return regime == MarketRegime.RANGE_BOUND ? raw/2 : 0.0;
         }
+        public double score() { return priority(best().map(IntradayEngine.Proposal::score).orElse(0.0)); }
         public boolean current(String name, MarketRegime mode, Instant cut) {
             return cut != null && symbol.equals(name) && regime == mode && end.equals(boundary(cut))
                     && !cut.isBefore(end) && cut.isBefore(end.plusSeconds(120));

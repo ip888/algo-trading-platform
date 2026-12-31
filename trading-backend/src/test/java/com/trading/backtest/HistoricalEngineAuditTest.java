@@ -285,6 +285,13 @@ class HistoricalEngineAuditTest {
                 for (int bps : List.of(10,20)) {
                     var rules = new Rules(4,.25,.01,.014,.015,bps,LocalTime.of(15,45));
                     for (int capital : List.of(500,1000,10000)) for (var arm : Arm.values()) {
+                        if (capital<=1000 && (arm==Arm.ENGINE_20 || arm==Arm.COMBINED)) {
+                            // Sensitivity case only. Hold the allocation constant within each model.
+                            var small = new Rules(3,.20*(1-.03),.01,.014,.015,bps,LocalTime.of(15,45));
+                            String key = "smallerSlots "+arm+" capital="+capital+" bps="+bps;
+                            var stats = results.computeIfAbsent(key,k->new Stats(capital));
+                            stats.add(replay(date,day,signals.get(arm),stats.cash,small),regimes);
+                        }
                         for (String period : List.of(split,"continuous")) {
                             String key = period+" "+arm+" capital="+capital+" bps="+bps;
                             var stats = results.computeIfAbsent(key,k->new Stats(capital));
@@ -298,7 +305,7 @@ class HistoricalEngineAuditTest {
         }
         results.forEach((k,s) -> s.report(sample+" "+k));
         funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+sample+" "+k+" "+n));
-        assertEquals(72,results.size());
+        assertEquals(80,results.size());
         if ("original".equals(sample)) {
             var baseline = results.get("continuous ENGINE_20 capital=1000 bps=10");
             assertEquals(9,baseline.trades);

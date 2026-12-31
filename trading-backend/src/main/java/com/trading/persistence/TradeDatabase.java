@@ -3297,14 +3297,20 @@ public class TradeDatabase implements AutoCloseable {
     /** A closed trade row, as needed by the daily fill reconciler and digest. */
     public record TradeRow(int id, String symbol, String strategy, Instant entryTime, Instant exitTime,
                            double entryPrice, double exitPrice, double quantity, double pnl,
-                           String exitReason, String entryReason) {}
+                           String exitReason, String entryReason, String entryRegime) {
+        public TradeRow(int id, String symbol, String strategy, Instant entryTime, Instant exitTime,
+                        double entryPrice, double exitPrice, double quantity, double pnl,
+                        String exitReason, String entryReason) {
+            this(id,symbol,strategy,entryTime,exitTime,entryPrice,exitPrice,quantity,pnl,exitReason,entryReason,null);
+        }
+    }
 
     /** Closed trades of {@code broker} whose exit_time falls in [from, to). Never return a partial ledger. */
     public java.util.List<TradeRow> getClosedTradesBetween(String broker, Instant from, Instant to) {
         // exit_time is Instant.toString() (variable fractional digits), so narrow by date prefix in SQL
         // and do the exact comparison in Java rather than trusting string order at second boundaries.
         String sql = "SELECT id, symbol, strategy, entry_time, exit_time, entry_price, exit_price, quantity, pnl, " +
-                     "exit_reason, entry_reason FROM trades WHERE broker = ? AND status = 'CLOSED' " +
+                     "exit_reason, entry_reason, regime FROM trades WHERE broker = ? AND status = 'CLOSED' " +
                      "AND exit_time >= ? AND exit_time < ? ORDER BY exit_time, id";
         var out = new java.util.ArrayList<TradeRow>();
         long stamp = lock.readLock();
@@ -3323,7 +3329,7 @@ public class TradeDatabase implements AutoCloseable {
                     out.add(new TradeRow(rs.getInt("id"), rs.getString("symbol"), rs.getString("strategy"),
                         Instant.parse(rs.getString("entry_time")), exit,
                         rs.getDouble("entry_price"), rs.getDouble("exit_price"), rs.getDouble("quantity"),
-                        pnl, rs.getString("exit_reason"), rs.getString("entry_reason")));
+                        pnl, rs.getString("exit_reason"), rs.getString("entry_reason"), rs.getString("regime")));
                 }
             }
         } catch (Exception e) {

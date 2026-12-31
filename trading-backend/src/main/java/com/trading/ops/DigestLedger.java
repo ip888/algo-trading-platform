@@ -96,6 +96,9 @@ final class DigestLedger {
     private void refresh(Map<String, Object> digest, List<TradeRow> trades) {
         var current = new LinkedHashMap<String, Object>();
         DailyCloseJob.writeTradeSummary(current, trades);
+        // Keep additive analytics outside the historical reconciliation comparison.
+        digest.put("byStrategyRegime", com.trading.strategy.ExpectedValueEngine
+                .before(trades,java.time.Instant.MAX).report());
         var original = new LinkedHashMap<String, Object>();
         current.keySet().forEach(key -> original.put(key, digest.get(key)));
         if (current.equals(original)) {

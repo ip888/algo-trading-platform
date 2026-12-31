@@ -351,4 +351,13 @@ class TradePositionTest {
             assertTrue(p3.hasPartialExit(3));
         }
     }
+
+    @Test void holdLimitStartsAtTheConfiguredBoundary() {
+        var now = Instant.parse("2026-06-08T14:00:00Z");
+        var p = new TradePosition("ABC",100,1,99,101,now);
+        assertFalse(p.isHoldTimeLimitExceeded(4,now.plusSeconds(14399)));
+        assertTrue(p.isHoldTimeLimitExceeded(4,now.plusSeconds(14400)));
+        assertTrue(p.isHoldTimeLimitExceeded(4,now.plusSeconds(16000)));
+        assertFalse(new TradePosition("ABC",100,1,99,101,null).isHoldTimeLimitExceeded(4,now));
+    }
 }

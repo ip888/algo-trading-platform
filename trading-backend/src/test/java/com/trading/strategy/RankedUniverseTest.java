@@ -182,4 +182,23 @@ class RankedUniverseTest {
             }
         }
     }
+
+    @Test void participationAndAvailableSharesOnlyReorderCurrentAffordableCandidates() {
+        var proposals = List.of(new IntradayEngine.Proposal("MEAN_REVERSION",.9,true,"test"));
+        var thin = new RankedUniverse.Pick("A",RANGE_BOUND,CUT,100,"RANGE",proposals,5000,.0003);
+        var liquid = new RankedUniverse.Pick("B",RANGE_BOUND,CUT,100,"RANGE",proposals,2e6,.002);
+        var snapshot = new RankedUniverse.Snapshot(Map.of("A",thin,"B",liquid),"RANGE",0,CUT);
+        var prices = Map.of("A",bar(0,100,100,1000),"B",bar(0,100,100,1000));
+        var names = new ArrayList<>(List.of("A","B","Z"));
+        snapshot.prioritize(names,prices,250,10,RANGE_BOUND,CUT.plusSeconds(120));
+        assertEquals(List.of("A","B","Z"),names);
+        snapshot.prioritize(names,prices,250,10,WEAK_BEAR,CUT);
+        assertEquals(List.of("A","B","Z"),names);
+        snapshot.prioritize(names,prices,250,10,RANGE_BOUND,CUT);
+        assertEquals(List.of("B","A","Z"),names);
+        assertEquals(0,liquid.capitalPriority(251,250,10));
+        assertEquals(0,liquid.capitalPriority(100,Double.NaN,10));
+        assertTrue(liquid.capitalPriority(125,250,10)>liquid.capitalPriority(126,250,10));
+        assertTrue(liquid.capitalPriority(125,250,10)<=liquid.score());
+    }
 }

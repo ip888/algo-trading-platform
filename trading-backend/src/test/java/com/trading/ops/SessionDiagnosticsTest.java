@@ -25,8 +25,9 @@ class SessionDiagnosticsTest {
             db.recordEvaluationCycle("alpaca","ALPACA",open,true,0,0,0,0,0,
                     new ScanDetail(open,0,0,0,"SCANNED","SCAN_FIVE_REPAIRED,SCAN_SINGLE_READ,"
                             +"SCAN_WHOLE_POSSIBLE,SCAN_WHOLE_POSSIBLE,SCAN_PRICE_UNKNOWN,SCAN_ABOVE_CEILING,"
-                            +"SCAN_BATCH_FAILED,SCAN_LAGGED_MINUTE,SCAN_PRIVATE_VALUE"));
+                            +"SCAN_BATCH_FAILED,SCAN_LAGGED_MINUTE,EV_SPARSE,EV_NO_HISTORY,EV_SPARSE,SCAN_PRIVATE_VALUE"));
             var d = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(5));
+            assertEquals(Map.of("SPARSE",2,"NO_HISTORY",1),d.get("entryExpectancy"));
             assertEquals(Map.of("FIVE_REPAIRED",1,"SINGLE_READ",1,"WHOLE_POSSIBLE",2,
                     "PRICE_UNKNOWN",1,"ABOVE_CEILING",1,"BATCH_FAILED",1,"LAGGED_MINUTE",1),d.get("scanInputs"));
             assertEquals(Map.of("UNCLASSIFIED",1),d.get("rejections"));

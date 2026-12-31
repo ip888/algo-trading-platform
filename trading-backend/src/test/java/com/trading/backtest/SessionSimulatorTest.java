@@ -1,5 +1,7 @@
 package com.trading.backtest;
 
+import com.trading.exits.AdaptiveExitEngine;
+import com.trading.exits.AdaptiveExitEngine.Policy;
 import com.trading.api.model.Bar;
 import org.junit.jupiter.api.Test;
 
@@ -95,5 +97,57 @@ class SessionSimulatorTest {
         assertThrows(IllegalArgumentException.class,() -> replay(DATE,Map.of("A",bars),Map.of(),1000,RULES));
         bars.remove(2);
         assertThrows(IllegalArgumentException.class,() -> replay(DATE,Map.of("A",bars),Map.of(),1000,RULES));
+    }
+
+    @Test void timeDecisionUsesNextOpenAndDoesNotAssumeFillAtSignalClose() {
+        var bars = day(100);
+        bars.set(13,new Bar(at(13),98,102,97,100,100));
+        var t = replay(DATE,Map.of("X",bars),Map.of(at(1),List.of(buy("X",1,.9))),
+                1000,RULES,Policy.FLAT_HOUR).trades().getFirst();
+        assertEquals(at(13),t.exitBar());
+        assertEquals(98,t.exit());
+        assertEquals(Exit.TIME,t.reason());
+    }
+
+    @Test void trailingOnlyAppliesAfterCloseAndDoesNotSeeFutureRange() {
+        var bars = day(100);
+        bars.set(1,new Bar(at(1),100,100.65,99.8,100.6,100));
+        bars.set(2,new Bar(at(2),100.5,101,99,100,100));
+        var result = replay(DATE,Map.of("X",bars),Map.of(at(1),List.of(buy("X",1,.9))),
+                1000,RULES,Policy.ADAPTIVE);
+        var t = result.trades().getFirst();
+        assertEquals(at(2),t.exitBar());
+        assertEquals(100.45,t.exit(),.00001);
+        assertEquals(Exit.STOP,t.reason());
+    }
+
+    @Test void neverWidenOrRaiseAboveCurrentMark() {
+        assertEquals(100,AdaptiveExitEngine.bearishFloor(99,100,100.03));
+        assertEquals(100.1,AdaptiveExitEngine.bearishFloor(99,100,100.2),.00001);
+        assertEquals(100.3,AdaptiveExitEngine.bearishFloor(100.3,100,101));
+        var p = AdaptiveExitEngine.open(Policy.ADAPTIVE,100,.003,.005,.006);
+        assertEquals(99.7,p.stop(),.00001);
+        assertEquals(100.5,p.target(),.00001);
+        assertThrows(IllegalArgumentException.class,()->p.afterClose(101,5));
+    }
+
+    @Test void sampledExcursionsCannotLeakAcrossPartialFillsOrReentries() {
+        var a = AdaptiveExitEngine.Excursion.observe(null,OPEN,100,2,101);
+        var b = AdaptiveExitEngine.Excursion.observe(a,OPEN,100,2,99);
+        assertEquals(100,b.peakBps(),1e-8);
+        assertEquals(-100,b.troughBps(),1e-8);
+        assertEquals(0,AdaptiveExitEngine.Excursion.observe(b,OPEN,100,1,99).peakBps());
+        assertEquals(0,AdaptiveExitEngine.Excursion.observe(b,at(1),100,2,99).peakBps());
+        assertNull(AdaptiveExitEngine.Excursion.observe(b,OPEN,100,2,Double.NaN));
+    }
+
+    @Test void protectedStopDefersFlatHourAndDelayedBreakEvenAltersOnlyFutureBars() {
+        var p = AdaptiveExitEngine.open(Policy.PROTECTED20,100,.01,.014,.003);
+        assertFalse(p.afterClose(100,60).closeNextOpen());
+        assertTrue(p.afterClose(99.9,240).closeNextOpen());
+        assertEquals(100,p.afterClose(100.3,15).stop());
+        var d = AdaptiveExitEngine.open(Policy.DELAYED20,100,.01,.014,.003);
+        assertTrue(d.afterClose(100.3,15).stop()<100);
+        assertEquals(100,d.afterClose(100.6,20).stop());
     }
 }

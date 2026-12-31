@@ -28,6 +28,8 @@ import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.DecisionCycle;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.strategy.StrategyManager;
+import com.trading.strategy.ExpectedValueEngine;
+import com.trading.strategy.RankedUniverse;
 import com.trading.strategy.SymbolSelector;
 import com.trading.strategy.TradingProfile;
 import com.trading.strategy.TradingSignal;
@@ -440,6 +442,52 @@ public class ProfileManager implements Runnable {
             else return false;
         }
         return stop && target;
+    }
+
+    // Read at most once per five-minute bucket, on the BUY path only, before funds refresh.
+    private ExpectedValueEngine expectancy;
+    private Instant expectancyCut;
+
+    private void refreshExpectancy(Instant now) {
+        if (testSimulator!=null) return;
+        var cut = Instant.ofEpochSecond(Math.floorDiv(now.getEpochSecond(),300)*300);
+        if (cut.equals(expectancyCut)) return;
+        expectancyCut = cut;
+        expectancy = null;
+        try {
+            var rows = database.getClosedTradesBetween(brokerName,cut.minus(Duration.ofDays(90)),cut);
+            expectancy = ExpectedValueEngine.before(rows,cut);
+        } catch (RuntimeException unavailable) {
+            logger.warn("Entry expectancy history unavailable for {}",brokerName);
+        }
+    }
+
+    private void observeExpectancy(String symbol, MarketRegime regime, double price, double quantity,
+                                   double stop, double target) {
+        if (testSimulator!=null) return;
+        try {
+            var pick = engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
+            if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
+                    && price>stop && stop>0 && target>price) {
+                // Diagnostic only. Do not replace an order or a broker-protected floor.
+                var alternative = com.trading.exits.AdaptiveExitEngine.open(
+                        com.trading.exits.AdaptiveExitEngine.Policy.ADAPTIVE,price,1-stop/price,
+                        target/price-1,pick.rangeFraction());
+                logger.info("EXIT_COMPARISON symbol={} stop={} target={} range={} candidateStop={} candidateTarget={}",
+                        symbol,stop,target,pick.rangeFraction(),alternative.stop(),alternative.target());
+            }
+            if (expectancy==null) { observed("EV_UNAVAILABLE"); return; }
+            String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
+            double friction = config.getEngineFrictionBps();
+            var estimate = expectancy.estimate(source,regime,price*quantity,friction);
+            if (estimate.isEmpty()) { observed("EV_NO_HISTORY"); return; }
+            var e = estimate.get();
+            observed(!e.supported() ? "EV_SPARSE" : e.netBps()>0 ? "EV_POSITIVE" : "EV_NONPOSITIVE");
+            logger.info("ENTRY_EV symbol={} group={} cut={} n={} days={} supported={} extraBps={} netBps={} usd={}",
+                    symbol,e.group(),expectancyCut,e.trades(),e.sessions(),e.supported(),friction,e.netBps(),e.dollars());
+        } catch (RuntimeException unavailable) {
+            observed("EV_UNAVAILABLE");
+        }
     }
 
     private void observed(String reason) {
@@ -1263,7 +1311,8 @@ public class ProfileManager implements Runnable {
                     else observed("SCAN_WHOLE_POSSIBLE");
                 }
                 symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, prices,
-                        fractionalAt == null ? Map.of() : fractionalAt, ceiling, now);
+                        fractionalAt == null ? Map.of() : fractionalAt, ceiling, now,
+                        engineSnapshot,regime,config.getEngineFrictionBps());
             } catch (RuntimeException unavailable) {
                 logger.debug("Scan priority unavailable, using original exit-first order");
             }
@@ -1604,6 +1653,12 @@ public class ProfileManager implements Runnable {
     // Keep every candidate: funds, risk or price can change before its turn.
     static Set<String> wholeShareOrder(Set<String> exitFirst, Collection<String> held,
             Map<String, Bar> prices, Map<String, Instant> fractional, double ceiling, Instant now) {
+        return wholeShareOrder(exitFirst,held,prices,fractional,ceiling,now,null,null,0);
+    }
+
+    static Set<String> wholeShareOrder(Set<String> exitFirst, Collection<String> held,
+            Map<String, Bar> prices, Map<String, Instant> fractional, double ceiling, Instant now,
+            RankedUniverse.Snapshot snapshot, MarketRegime mode, double frictionBps) {
         if (!(ceiling > 0) || !Double.isFinite(ceiling)) return exitFirst;
         Set<String> ordered = new LinkedHashSet<>();
         List<String> possible = new ArrayList<>(), unknown = new ArrayList<>(), deferred = new ArrayList<>();
@@ -1619,6 +1674,7 @@ public class ProfileManager implements Runnable {
                     && !rejected.isBefore(now.minusSeconds(60)))) deferred.add(symbol);
             else possible.add(symbol);
         }
+        if (snapshot!=null) snapshot.prioritize(possible,prices,ceiling,frictionBps,mode,now);
         ordered.addAll(possible);
         ordered.addAll(unknown);
         ordered.addAll(deferred);
@@ -2444,6 +2500,7 @@ public class ProfileManager implements Runnable {
             return;
         }
 
+        refreshExpectancy(Instant.now());
         // ========== DOUBLE-ENTRY RACE GUARD (cross-profile safe) ==========
         // putIfAbsent is atomic: whichever profile wins the CAS owns the entry, the other returns.
         // This closes the race where MAIN and EXPERIMENTAL both pass a containsKey check at the
@@ -2630,6 +2687,8 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
+            observeExpectancy(symbol,regime,entryLimitPrice!=null ? entryLimitPrice : currentPrice,
+                    positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");

@@ -835,6 +835,11 @@ public final class AlpacaClient implements BrokerClient {
         return bars;
     }
 
+    java.util.Map<String,List<Bar>> scanBars(java.util.Collection<String> symbols, String frame,
+            java.time.Instant start, java.time.Instant through) throws Exception {
+        return AlpacaBarBatch.fetch(symbols,frame,start,through,objectMapper,url -> sendRequest(url,"GET"));
+    }
+
     private String sendRequest(String url, String method) throws Exception {
         return sendRequest(url, method, null);
     }

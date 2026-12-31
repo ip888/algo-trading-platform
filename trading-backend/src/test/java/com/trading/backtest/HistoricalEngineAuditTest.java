@@ -33,12 +33,12 @@ class HistoricalEngineAuditTest {
         "MSFT", "44fd54ed2e95a257a251337fe711f0940202223b",
         "AMD", "ba5c3595fd8f4e5aa482599b783b96d68c84a200");
 
+    // AMZN and GOOG were excluded before the second run because the vendor files
+    // contain negative lows and closes. Keep the strict price validation below.
     private static final Map<String,String> EXTRA = Map.of(
-            "GOOG", "37369f7358a56d1b6397fbd49e88b9c1822b387f",
             "AVGO", "8757d1bd6b1888356c9ef4c4611e01b3c0ff607f",
             "TSLA", "2fabf2bc1dbec007068847b035bb2659df71d751",
             "INTC", "0bda2825119cc97c8f2ef0b7a6ddcd97b8ea7119",
-            "AMZN", "bf3247bfa0406855a2a24db1082dfbdfa48a0541",
             "C", "8de7d0acdf661127eb30adb3814dc14584d97412");
 
     // Opt-in, public numeric inputs only. Never use the trading client for research.

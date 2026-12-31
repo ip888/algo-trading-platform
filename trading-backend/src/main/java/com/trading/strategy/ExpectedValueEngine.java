@@ -40,8 +40,11 @@ public final class ExpectedValueEngine {
         String source = "SCALP".equals(t.strategy()) ? "SCALP" : parts.length>1 ? parts[1] : "";
         var match = MODE.matcher(reason);
         MarketRegime mode = null;
-        if (match.find()) {
-            try { mode = MarketRegime.valueOf(match.group(1)); }
+        String stored = t.entryRegime();
+        if (stored==null || stored.isBlank() || stored.equals("UNKNOWN"))
+            stored = match.find() ? match.group(1) : null;
+        if (stored!=null) {
+            try { mode = MarketRegime.valueOf(stored); }
             catch (IllegalArgumentException ignored) { /* Unrecognized legacy regime. */ }
         }
         return key(source,mode);
@@ -102,7 +105,7 @@ public final class ExpectedValueEngine {
             row.put("sessions",s.sessions.size());
             row.put("wins",s.wins);
             row.put("losses",s.losses);
-            row.put("supported",!key.contains("UNKNOWN") && s.supported());
+            row.put("attributed",!key.contains("UNKNOWN"));
             row.put("fillPnlUsd",s.pnl);
             if (s.n>0) {
                 row.put("meanFillBps",s.net(0));

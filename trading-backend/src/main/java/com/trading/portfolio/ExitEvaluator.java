@@ -1068,6 +1068,11 @@ final class ExitEvaluator {
                             TradingWebSocketHandler.broadcastActivity(
                                 String.format("[%s] %s time-decay exit unresolved; verify broker position and orders",
                                     profile.name(), symbol), "ERROR");
+                            if (durable) {
+                                // Never attempt a second discretionary sale on an uncertain fill.
+                                complete = false;
+                                continue;
+                            }
                         }
                     }
 
@@ -1247,7 +1252,8 @@ final class ExitEvaluator {
                     if (!isBearishEtf && isInBearishRegime) {
                         double pnlPct = (currentPrice - entryPrice) / entryPrice * 100.0;
                         if (pnlPct > 0 && position.stopLoss() < entryPrice) {
-                            double breakevenStop = entryPrice * 1.001;
+                            double breakevenStop = com.trading.exits.AdaptiveExitEngine.bearishFloor(
+                                    position.stopLoss(), entryPrice, currentPrice);
                             var tightened = new TradePosition(
                                 position.symbol(), position.entryPrice(), position.quantity(),
                                 breakevenStop, position.takeProfit(), position.entryTime(),

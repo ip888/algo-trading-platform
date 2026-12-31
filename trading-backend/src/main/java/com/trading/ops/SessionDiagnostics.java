@@ -38,6 +38,8 @@ public final class SessionDiagnostics {
             "DEC_MTF_HOLD", "DEC_MTF_UNAVAILABLE", "DEC_MTF_ALIGNMENT", "DEC_MTF_VETO", "DEC_ORB_VETO",
             "DEC_TREND_VETO", "DEC_VOLUME_VETO", "DEC_INTRADAY_VETO", "DEC_RSI_VETO", "DEC_MOMENTUM_WAIT",
             "DEC_INTRADAY_CONFIRMATION", "DEC_HISTORY", "DEC_ERROR", "DEC_STRATEGY_HOLD");
+    private static final Set<String> EXPECTANCY = Set.of("EV_UNAVAILABLE","EV_NO_HISTORY","EV_SPARSE",
+            "EV_POSITIVE","EV_NONPOSITIVE");
     private static final Set<String> SCAN_INPUTS = Set.of("SCAN_FIVE_REPAIRED","SCAN_BATCH_FAILED",
             "SCAN_SINGLE_READ","SCAN_WHOLE_POSSIBLE","SCAN_PRICE_UNKNOWN","SCAN_ABOVE_CEILING","SCAN_LAGGED_MINUTE");
     private static final Set<String> EVENTS = Set.of("EVENT_NEW_BAR", "EVENT_WAIT_BAR", "EVENT_REPEATED",
@@ -109,6 +111,7 @@ public final class SessionDiagnostics {
         var fractionalLimits = new TreeMap<String,Integer>();
         int recoveredMinutes = 0;
         var phases = new TreeMap<String,Integer>();
+        var expectancy = new TreeMap<String,Integer>();
         var scanInputs = new TreeMap<String,Integer>();
         var events = new TreeMap<String,Integer>();
         var rules = new TreeMap<String,Integer>();
@@ -178,6 +181,8 @@ public final class SessionDiagnostics {
                     modes.merge(code.substring("MODE_".length()), 1, Integer::sum);
                 } else if (SIZE_LIMITS.contains(code)) {
                     fractionalLimits.merge(code, 1, Integer::sum);
+                } else if (EXPECTANCY.contains(code)) {
+                    expectancy.merge(code.substring(3),1,Integer::sum);
                 } else if (SCAN_INPUTS.contains(code)) {
                     scanInputs.merge(code.substring(5),1,Integer::sum);
                 } else if ("SCAN_MINUTE_RECOVERED".equals(code)) {
@@ -256,6 +261,7 @@ public final class SessionDiagnostics {
         result.put("volatilitySources", sources);
         result.put("entryPhases", phases);
         result.put("entryBarEvents", events);
+        result.put("entryExpectancy",expectancy);
         result.put("scanInputs", scanInputs);
         result.put("decisionReasons", decisions);
         result.put("strategyGates", rules);

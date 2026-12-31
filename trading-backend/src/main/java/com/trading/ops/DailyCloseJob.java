@@ -201,6 +201,7 @@ public final class DailyCloseJob {
             // 2) Day summary from the (now corrected) DB rows
             List<TradeRow> trades = database.getClosedTradesBetween(brokerName, from, to);
             double net = writeTradeSummary(digest, trades);
+            digest.put("byStrategyRegime", com.trading.strategy.ExpectedValueEngine.before(trades,to).report());
 
             // 3) Broker truth + gap. The account endpoint only knows "today vs last close", so a manual
             // re-run for a PAST date (e.g. a fill-repricing backfill) has no broker figure to compare with.

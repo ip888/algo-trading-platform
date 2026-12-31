@@ -83,15 +83,13 @@ public final class RSIStrategy implements TradingStrategy {
      * Wilder's smoothed RSI using the last N bars.
      * Seed with simple average of first PERIOD changes, then apply
      * Wilder's exponential smoothing for remaining bars.
-     * Operates on the tail of the history to avoid index-0 bias.
+     * Use one seed so dropping only the last observation gives the matching previous RSI.
      */
     static double calculateRSI(List<Double> prices, int period) {
         int n = prices.size();
         if (n < period + 1) return 50.0;
 
-        // Seed: simple average of first `period` changes starting from (n - period*2)
-        // Using 2× period window ensures enough warmup bars for EMA to converge.
-        int warmupStart = Math.max(1, n - period * 2);
+        int warmupStart = 1;
 
         double avgGain = 0.0;
         double avgLoss = 0.0;
@@ -115,7 +113,7 @@ public final class RSIStrategy implements TradingStrategy {
             avgLoss = (avgLoss * (period - 1) + loss) / period;
         }
 
-        if (avgLoss == 0.0) return 100.0;
+        if (avgLoss == 0.0) return avgGain == 0.0 ? 50.0 : 100.0;
         double rs = avgGain / avgLoss;
         return 100.0 - (100.0 / (1.0 + rs));
     }

@@ -1920,6 +1920,10 @@ public class ProfileManager implements Runnable {
         }
         evaluatedSymbols++;
         observed(StrategyManager.decisionCode(signal));
+        if (currentPosition.isEmpty() && entryCycle != null) {
+            for (var gate : strategyManager.entryGates()) observed("RULE_" + gate.name());
+            for (var gate : strategyManager.shadowGates()) observed("PROBE_" + gate.name());
+        }
         var audit = strategyManager.lastMtfAudit();
         if (audit != null && currentPosition.isEmpty() && entryCycle != null)
             observed(audit.code() + (signal instanceof TradingSignal.Buy ? "_LIVE_BUY" : "_LIVE_OTHER"));

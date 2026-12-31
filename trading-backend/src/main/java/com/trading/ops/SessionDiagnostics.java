@@ -20,6 +20,8 @@ public final class SessionDiagnostics {
     private static final Set<String> SOURCES = Set.of("SOURCE_VIX", "SOURCE_VIXY_PROXY",
             "SOURCE_SPY_REALIZED", "SOURCE_UNAVAILABLE");
     private static final Set<String> PHASES = Set.of("PHASE_WAIT_DATA", "PHASE_EXIT_ONLY", "PHASE_READY");
+    private static final Set<String> RULES = Arrays.stream(com.trading.strategy.StrategyGate.values())
+            .map(Enum::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
     private static final Set<String> SHADOW = auditCodes();
     private static Set<String> auditCodes() {
         var codes = new HashSet<String>();
@@ -106,6 +108,8 @@ public final class SessionDiagnostics {
         int recoveredMinutes = 0;
         var phases = new TreeMap<String,Integer>();
         var events = new TreeMap<String,Integer>();
+        var rules = new TreeMap<String,Integer>();
+        var probes = new TreeMap<String,Integer>();
         var shadow = new TreeMap<String,Integer>();
         var decisions = new TreeMap<String,Integer>();
         String lastPhase = null;
@@ -131,6 +135,10 @@ public final class SessionDiagnostics {
                 } else if (PHASES.contains(code)) {
                     lastPhase = code.substring("PHASE_".length());
                     phases.merge(lastPhase, 1, Integer::sum);
+                } else if (code.startsWith("RULE_") || code.startsWith("PROBE_")) {
+                    var name = code.substring(code.indexOf('_') + 1);
+                    if (RULES.contains(name))
+                        (code.startsWith("RULE_") ? rules : probes).merge(name, 1, Integer::sum);
                 } else if (code.startsWith("SHADOW_")) {
                     // Never treat a diagnostic from a different version as a live rejection.
                     if (SHADOW.contains(code)) shadow.merge(code.substring("SHADOW_".length()), 1, Integer::sum);
@@ -221,6 +229,8 @@ public final class SessionDiagnostics {
         result.put("entryPhases", phases);
         result.put("entryBarEvents", events);
         result.put("decisionReasons", decisions);
+        result.put("strategyGates", rules);
+        result.put("shadowStrategyGates", probes);
         result.put("mtfShadow", shadow);
         result.put("lastEntryPhase", lastPhase);
         result.put("buySignalsBySource", buySources);

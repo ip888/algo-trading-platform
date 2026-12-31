@@ -31,19 +31,18 @@ public final class MACDStrategy implements TradingStrategy {
      * Pass 0.20 in RANGE_BOUND regime to require stronger trend confirmation before entry.
      */
     public TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty, List<Double> history, double histogramThreshold) {
-        if (history.size() <= SLOW_PERIOD + SIGNAL_PERIOD) {
+        // The first complete signal is at index 33. One more bar gives a pair.
+        if (history.size() < SLOW_PERIOD + SIGNAL_PERIOD) {
             return new TradingSignal.Hold("Insufficient history for MACD");
         }
-
-        // We need the last TWO values to detect a crossover
-        // Index -1 is current, Index -2 is previous
-        double[] macdValuesCurrent = calculateMACD(history, history.size() - 1);
-        double[] macdValuesPrev = calculateMACD(history, history.size() - 2);
-
-        double macdLine = macdValuesCurrent[0];
-        double signalLine = macdValuesCurrent[1];
-        double prevMacdLine = macdValuesPrev[0];
-        double prevSignalLine = macdValuesPrev[1];
+        if (!Double.isFinite(histogramThreshold) || history.stream().anyMatch(
+                p -> p == null || !Double.isFinite(p) || p <= 0))
+            return new TradingSignal.Hold("Invalid MACD input");
+        var pair = lines(history);
+        double macdLine = pair.current();
+        double signalLine = pair.signal();
+        double prevMacdLine = pair.previous();
+        double prevSignalLine = pair.previousSignal();
 
         double histogram = macdLine - signalLine;
         double prevHistogram = prevMacdLine - prevSignalLine;
@@ -93,75 +92,30 @@ public final class MACDStrategy implements TradingStrategy {
             context = String.format("MACD=%.2f, Signal=%.2f (%s, have position, waiting for crossover to sell)", 
                 macdLine, signalLine, trend);
         } else {
-            context = String.format("MACD=%.2f, Signal=%.2f (%s, no crossover detected)", 
-                macdLine, signalLine, trend);
+            context = histogram <= 0 ? "MACD nonpositive"
+                    : prevHistogram <= 0 ? "MACD first positive"
+                    : histogram <= prevHistogram ? "MACD not growing" : "MACD below threshold";
         }
         return new TradingSignal.Hold(context);
     }
 
-    private double[] calculateMACD(List<Double> prices, int index) {
-        // This is a simplified calculation for the specific index
-        // In a real optimized system we would maintain state, but for this we recalculate
-        // We need enough data before 'index' to calculate EMAs
-        
-        double fastEma = calculateEMA(prices, FAST_PERIOD, index);
-        double slowEma = calculateEMA(prices, SLOW_PERIOD, index);
-        double macdLine = fastEma - slowEma;
-        
-        // To get the signal line, we technically need the MACD history
-        // For simplicity in this stateless version, we approximate the signal line 
-        // by calculating the EMA of the MACD difference over the last SIGNAL_PERIOD points
-        // This is computationally expensive but correct for this architecture
-        
-        double signalLine = calculateSignalLine(prices, SIGNAL_PERIOD, index);
-        
-        return new double[]{macdLine, signalLine};
-    }
+    record Lines(double previous, double previousSignal, double current, double signal) {}
 
-    private double calculateEMA(List<Double> prices, int period, int endIndex) {
-        double k = 2.0 / (period + 1);
-        // Seed the EMA with the SMA of the first `period` bars in a 2×period lookback window.
-        // Seeding from a single price biases the EMA for many bars (decay constant ≈ period/2).
-        int windowStart = Math.max(0, endIndex - period * 2 + 1);
-        int seedEnd = Math.min(windowStart + period - 1, endIndex);
-        double seedSum = 0.0;
-        for (int i = windowStart; i <= seedEnd; i++) {
-            seedSum += prices.get(i);
+    /** Seed each EMA once. Both observations share the same history and recursion. */
+    static Lines lines(List<Double> prices) {
+        if (prices.size() < SLOW_PERIOD + SIGNAL_PERIOD) throw new IllegalArgumentException("Missing MACD history");
+        double fast = 0, slow = 0, macd = 0, signal = 0, prev = 0, prevSignal = 0;
+        for (int i = 0; i < prices.size(); i++) {
+            double p = prices.get(i);
+            fast += (p - fast) * (i < FAST_PERIOD ? 1.0/(i+1) : 2.0/(FAST_PERIOD+1));
+            slow += (p - slow) * (i < SLOW_PERIOD ? 1.0/(i+1) : 2.0/(SLOW_PERIOD+1));
+            if (i < SLOW_PERIOD - 1) continue;
+            prev = macd;
+            prevSignal = signal;
+            macd = fast - slow;
+            int count = i - SLOW_PERIOD + 2;
+            signal += (macd - signal) * (count <= SIGNAL_PERIOD ? 1.0/count : 2.0/(SIGNAL_PERIOD+1));
         }
-        double ema = seedSum / (seedEnd - windowStart + 1);
-        for (int i = seedEnd + 1; i <= endIndex; i++) {
-            ema = prices.get(i) * k + ema * (1 - k);
-        }
-        return ema;
-    }
-    
-    private double calculateSignalLine(List<Double> prices, int period, int endIndex) {
-        // Build a MACD history over (period * 2) bars to properly seed the EMA.
-        // Using seed = 2×period gives enough warmup so that the EMA is fully converged
-        // by the time we reach endIndex.
-        int seedBars = period * 2;
-        int startIndex = endIndex - seedBars + 1;
-        if (startIndex < SLOW_PERIOD) {
-            // Not enough history; fall back to SMA of last `period` MACD values
-            double sum = 0;
-            for (int i = 0; i < period; i++) {
-                double fast = calculateEMA(prices, FAST_PERIOD, endIndex - i);
-                double slow = calculateEMA(prices, SLOW_PERIOD, endIndex - i);
-                sum += (fast - slow);
-            }
-            return sum / period;
-        }
-
-        // Seed the signal EMA with the first MACD value in the window
-        double signal = calculateEMA(prices, FAST_PERIOD, startIndex)
-                      - calculateEMA(prices, SLOW_PERIOD, startIndex);
-
-        double k = 2.0 / (period + 1);
-        for (int i = startIndex + 1; i <= endIndex; i++) {
-            double macd = calculateEMA(prices, FAST_PERIOD, i)
-                        - calculateEMA(prices, SLOW_PERIOD, i);
-            signal = macd * k + signal * (1 - k);
-        }
-        return signal;
+        return new Lines(prev,prevSignal,macd,signal);
     }
 }

@@ -284,8 +284,10 @@ class SessionDiagnosticsTest {
         try (var db = new TradeDatabase(dir.resolve("decisions.db").toString())) {
             db.recordEvaluationCycle("alpaca","ALPACA",open,true,4,2,0,0,0,
                 new ScanDetail(open,1,1,0,"SCANNED",
-                    "DEC_MTF_HOLD,DEC_MTF_SELL,DEC_BUY,DEC_MTF_UNAVAILABLE,BUY_REGIME_UNKNOWN,DEC_PRIVATE_VALUE,SHADOW_MIXED_FILTERED_BUY_LIVE_OTHER,SHADOW_PRIVATE_VALUE"));
+                    "DEC_MTF_HOLD,DEC_MTF_SELL,DEC_BUY,DEC_MTF_UNAVAILABLE,BUY_REGIME_UNKNOWN,DEC_PRIVATE_VALUE,SHADOW_MIXED_FILTERED_BUY_LIVE_OTHER,SHADOW_PRIVATE_VALUE,RULE_ORB_TREND,PROBE_MACD_NOT_GROWING,RULE_PRIVATE_VALUE"));
             var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(10));
+            assertEquals(Map.of("ORB_TREND",1),data.get("strategyGates"));
+            assertEquals(Map.of("MACD_NOT_GROWING",1),data.get("shadowStrategyGates"));
             assertEquals(Map.of("MIXED_FILTERED_BUY_LIVE_OTHER",1),data.get("mtfShadow"));
             assertEquals(Map.of("MTF_HOLD",1,"MTF_SELL",1,"BUY",1,"MTF_UNAVAILABLE",1),data.get("decisionReasons"));
             assertEquals(Map.of("UNCLASSIFIED",1),data.get("rejections"));

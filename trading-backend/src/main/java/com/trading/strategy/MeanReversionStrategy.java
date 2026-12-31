@@ -21,6 +21,8 @@ public final class MeanReversionStrategy implements TradingStrategy {
     }
 
     public TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty, List<Double> history) {
+        if (!Double.isFinite(currentPrice) || currentPrice <= 0 || history.stream().anyMatch(p -> p == null || !Double.isFinite(p) || p <= 0))
+            return new TradingSignal.Hold("Invalid mean reversion input");
         if (history.size() < PERIOD) {
             return new TradingSignal.Hold("Insufficient history for Mean Reversion");
         }
@@ -39,13 +41,17 @@ public final class MeanReversionStrategy implements TradingStrategy {
 
         // Logic: Buy the dip, Sell the rip
         if (positionQty == 0) {
+            if (stdDev <= Math.ulp(sma)) return new TradingSignal.Hold("MeanReversion: flat band");
             if (currentPrice <= lowerBand) {
                 // Direction guard: don't buy into a sustained downtrend.
                 // Lower Bollinger Band in a declining market keeps walking down — buying there
                 // catches a falling knife, not a mean-reversion bounce.
                 // Require: either price is above SMA-50 (generally bullish) OR SMA-50 is rising
                 // (downtrend is ending). Both failing = structural bear, skip entry.
+                // The standalone band evaluator supports 20+ bars. When the macro
+                // guard applies, both 50-session windows must be complete.
                 if (history.size() >= 50) {
+                    if (history.size() < 55) return new TradingSignal.Hold("Insufficient history for SMA-50 slope");
                     double sma50 = calculateSMA(history, 50);
                     double sma50Prev = calculateSMA(history.subList(0, history.size() - 5), 50);
                     boolean sma50Declining = sma50 < sma50Prev && currentPrice < sma50;

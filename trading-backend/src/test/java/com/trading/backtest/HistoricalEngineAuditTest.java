@@ -286,6 +286,16 @@ class HistoricalEngineAuditTest {
                     var rules = new Rules(4,.25,.01,.014,.015,bps,LocalTime.of(15,45));
                     for (int capital : List.of(500,1000,10000)) for (var arm : Arm.values()) {
                         if (capital<=1000 && (arm==Arm.ENGINE_20 || arm==Arm.COMBINED)) {
+                            var tier = com.trading.risk.CapitalTierManager.getParameters(capital);
+                            double fraction = com.trading.risk.CapitalAllocation.scanCeiling(
+                                    config,capital,capital,capital)/capital;
+                            var configured = new Rules(tier.maxPositions(),fraction,.01,.014,.015,bps,LocalTime.of(15,45));
+                            String actual = "configured "+arm+" capital="+capital+" bps="+bps;
+                            var capStats = results.computeIfAbsent(actual,k->new Stats(capital));
+                            if (capStats.days==0 && arm==Arm.COMBINED && bps==10)
+                                System.out.println("SCAN_BUDGET "+sample+" amount="+capital
+                                        +" fraction="+fraction+" slots="+tier.maxPositions());
+                            capStats.add(replay(date,day,signals.get(arm),capStats.cash,configured),regimes);
                             // Sensitivity case only. Hold the allocation constant within each model.
                             var small = new Rules(3,.20*(1-.03),.01,.014,.015,bps,LocalTime.of(15,45));
                             String key = "smallerSlots "+arm+" capital="+capital+" bps="+bps;
@@ -305,7 +315,7 @@ class HistoricalEngineAuditTest {
         }
         results.forEach((k,s) -> s.report(sample+" "+k));
         funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+sample+" "+k+" "+n));
-        assertEquals(80,results.size());
+        assertEquals(88,results.size());
         if ("original".equals(sample)) {
             var baseline = results.get("continuous ENGINE_20 capital=1000 bps=10");
             assertEquals(9,baseline.trades);

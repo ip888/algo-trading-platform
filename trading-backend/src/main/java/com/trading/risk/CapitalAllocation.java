@@ -11,6 +11,22 @@ public final class CapitalAllocation {
 
     private CapitalAllocation() {}
 
+    /** Optimistic price limit used only for ordering and historical coverage.
+     * Pass the lower of overall and non-marginable buying power.
+     * All final sizing and funding checks remain mandatory. */
+    public static double scanCeiling(com.trading.config.Config config, double equity, double cash, double buyingPower) {
+        double reserve = config.getSmartCapitalReservePercent();
+        double cashLimit = maxCashFundedShares(
+                1.0, equity, cash,
+                buyingPower, reserve);
+        double tierLimit = equity * CapitalTierManager.getParameters(equity).maxPositionPercent();
+        double fraction = config.getPositionSizingMaxPercent();
+        if ("FIXED".equals(config.getPositionSizingMethod()))
+            fraction = Math.min(fraction, config.getPositionSizingFixedPercent());
+        double configured = deployableEquity(equity, reserve) * fraction;
+        return Math.min(cashLimit, Math.min(tierLimit, configured));
+    }
+
     public static boolean validFraction(double fraction) {
         return Double.isFinite(fraction) && fraction >= 0.0 && fraction <= 1.0;
     }

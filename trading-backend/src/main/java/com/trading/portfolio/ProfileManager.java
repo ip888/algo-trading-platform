@@ -1596,16 +1596,8 @@ public class ProfileManager implements Runnable {
     // Optimistic upper bound only. No extra account calls, no model runs and no
     // approval to buy. Per-signal sizing and the final fresh-funds gate remain authoritative.
     double scanCeiling(JsonNode account, double equity, double buyingPower) {
-        double reserve = config.getSmartCapitalReservePercent();
-        double cashLimit = com.trading.risk.CapitalAllocation.maxCashFundedShares(
-                1.0, equity, accountAmount(account, "cash"),
-                Math.min(buyingPower, accountAmount(account, "non_marginable_buying_power")), reserve);
-        double tierLimit = equity * com.trading.risk.CapitalTierManager.getParameters(equity).maxPositionPercent();
-        double fraction = config.getPositionSizingMaxPercent();
-        if ("FIXED".equals(config.getPositionSizingMethod()))
-            fraction = Math.min(fraction, config.getPositionSizingFixedPercent());
-        double configured = com.trading.risk.CapitalAllocation.deployableEquity(equity, reserve) * fraction;
-        return Math.min(cashLimit, Math.min(tierLimit, configured));
+        return com.trading.risk.CapitalAllocation.scanCeiling(config,equity,accountAmount(account,"cash"),
+                Math.min(buyingPower,accountAmount(account,"non_marginable_buying_power")));
     }
 
     // Stable buckets preserve exit priority and strategy order within each bucket.

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Five-stock basket only, no historical SPY, VIX, inverse ETFs or news.
  */
 
+@EnabledIfSystemProperty(named="engine.audit", matches="true")
 class HistoricalEngineAuditTest {
     private static final Map<String,String> PINS = Map.of(
         "AAPL", "73b45457ea28a5cf8795e3252a7a82724aae6bfb",

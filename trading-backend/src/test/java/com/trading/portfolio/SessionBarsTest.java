@@ -70,4 +70,35 @@ class SessionBarsTest {
         assertSame(SessionBars.EMPTY,SessionBars.read(List.of("X"),Set.of("X"),EDGE,
                 (s,f,a,b)->fail("Read held symbol")));
     }
+
+    @Test void offSlotReadsOneTailAndNeverRanksAnUnfinishedMinute() {
+        var cut = EDGE.plusSeconds(180);
+        var calls = new ArrayList<String>();
+        var data = SessionBars.read(List.of("A","B"),Set.of(),cut,(symbols,frame,start,through) -> {
+            calls.add(frame);
+            assertEquals(cut.minusSeconds(360),start);
+            assertEquals(cut,through);
+            return Map.of("A",List.of(bar(12,10)),"B",List.of(bar(13,10)));
+        });
+        assertEquals(List.of("1Min"),calls);
+        assertEquals(Set.of("A"),data.prices(cut,cut.plusSeconds(65)).keySet());
+        assertTrue(data.five().isEmpty());
+    }
+
+    @Test void completeUniverseTakesTwoBatchReads() {
+        var names = new LinkedHashSet<String>();
+        for (int i=0;i<14;i++) names.add("S"+i);
+        var calls = new ArrayList<String>();
+        var data = SessionBars.read(names,Set.of(),EDGE,(symbols,frame,start,through) -> {
+            calls.add(frame);
+            var bars = new HashMap<String,List<Bar>>();
+            for (String name : symbols)
+                bars.put(name,"5Min".equals(frame)?List.of(bar(0,10),bar(5,11)):List.of(bar(9,11)));
+            return bars;
+        });
+        assertEquals(List.of("5Min","1Min"),calls);
+        assertEquals(15,data.five().size());
+        assertEquals(names,data.prices(EDGE,EDGE).keySet());
+        assertTrue(data.repaired().isEmpty());
+    }
 }

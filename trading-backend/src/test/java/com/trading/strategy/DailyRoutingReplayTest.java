@@ -37,7 +37,6 @@ class DailyRoutingReplayTest {
         return rows;
     }
 
-    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="routing.audit", matches="true")
     @Test void compareDaily() throws Exception {
         var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
         var tapes = new TreeMap<String,Map<Instant,Bar>>();
@@ -60,6 +59,12 @@ class DailyRoutingReplayTest {
         var mean = new MeanReversionStrategy();
         var totals = new TreeMap<String,MtfReplayTest.Stats>();
         var regimes = new TreeMap<String,Integer>();
+        // Historical affordability illustration using the supplied opening prices.
+        // The files may be split adjusted. Do not use them as live quotes or fills.
+        var eligibleNames = new TreeSet<>(config.getMainBullishSymbols());
+        eligibleNames.retainAll(SYMBOLS);
+        var coverage = new TreeMap<String,Map<String,Integer>>();
+        var dates = new TreeMap<String,Integer>();
         var log = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");
         var previous = log.getLevel();
         try {
@@ -78,6 +83,19 @@ class DailyRoutingReplayTest {
                 var regime = policy.regime();
                 regimes.merge(regime.name(),1,Integer::sum);
                 String split = date.getYear()<2024 ? "2020-23 " : "2024-25 ";
+                if (date.getYear()>=2024) {
+                    for (int amount : List.of(500,1000)) {
+                        double budget = amount*.20*(1-.03);
+                        String segment = amount+" "+regime;
+                        dates.merge(segment,1,Integer::sum);
+                        var fit = coverage.computeIfAbsent(segment,k -> new TreeMap<>());
+                        for (String name : eligibleNames) {
+                            var quote = tapes.get(name).get(time);
+                            assertNotNull(quote);
+                            if (quote.open()*1.001 <= budget) fit.merge(name,1,Integer::sum);
+                        }
+                    }
+                }
                 for (String symbol : SYMBOLS) {
                     var bars = broker.getMarketHistory(symbol,100);
                     assertEquals(100,bars.size());
@@ -102,6 +120,8 @@ class DailyRoutingReplayTest {
             log.setLevel(previous);
         }
         assertTrue(regimes.values().stream().mapToInt(Integer::intValue).sum()>1200);
+        coverage.forEach((k,v) -> System.out.println("ETF_FIT "+k+" days="+dates.get(k)
+                +" candidates="+eligibleNames+" within="+v));
         System.out.println("DAILY regimes "+regimes);
         totals.forEach((k,v) -> System.out.println("DAILY "+k+" "+v.summary()));
     }

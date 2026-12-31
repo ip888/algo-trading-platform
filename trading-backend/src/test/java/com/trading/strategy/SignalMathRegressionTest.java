@@ -68,4 +68,22 @@ class SignalMathRegressionTest {
         inverse.evaluateWithHistory("SH",x.getLast(),0,x,MarketRegime.WEAK_BEAR);
         assertEquals(Set.of(StrategyGate.MACD_NONPOSITIVE),inverse.entryGates());
     }
+
+    @Test void macdFallbackMustPassVolumeAndTraceIsClearedOnNextEvaluation() {
+        var clock = java.time.Instant.parse("2026-12-30T18:00:00Z");
+        var broker = new com.trading.backtest.HistoricalReplayBrokerClient(clock);
+        var bars = IntStream.range(0,100).mapToObj(i -> {
+            double price = 100 + (i%2==1 ? 3 : -3) + Math.max(0,i-95)*.5;
+            return new com.trading.api.model.Bar(clock.minusSeconds((100L-i)*86400),
+                    price,price,price,price,i == 99 ? 10 : 1000);
+        }).toList();
+        broker.loadBars("SPY","1Day",bars);
+        var manager = new StrategyManager(broker,null,new Config());
+        manager.setNowSupplier(() -> clock.atZone(java.time.ZoneId.of("America/New_York")));
+        var blocked = manager.evaluate("SPY",105,0,MarketRegime.RANGE_BOUND);
+        assertEquals("DEC_VOLUME_VETO",StrategyManager.decisionCode(blocked));
+        assertEquals(Set.of(StrategyGate.MEAN_WAIT,StrategyGate.MACD_BUY),manager.entryGates());
+        manager.evaluate("SPY",105,0,MarketRegime.WEAK_BEAR);
+        assertEquals(Set.of(StrategyGate.WEAK_BEAR_STRICT),manager.entryGates());
+    }
 }

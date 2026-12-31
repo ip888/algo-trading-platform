@@ -119,7 +119,7 @@ class MtfReplayTest {
     }
 
     @Test void compare() throws Exception {
-        boolean historical = "fix/closed-regime-and-indicators".equals(System.getenv("GITHUB_HEAD_REF")) || Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
+        boolean historical = Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
         var config = new Config();
         assertTrue(config.isMtfDirectBuyDisabled());
         var logs = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");

@@ -37,8 +37,8 @@ class DailyRoutingReplayTest {
         return rows;
     }
 
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="routing.audit", matches="true")
     @Test void compareDaily() throws Exception {
-        if (!Boolean.getBoolean("routing.audit") && !"fix/closed-regime-and-indicators".equals(System.getenv("GITHUB_HEAD_REF"))) return;
         var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
         var tapes = new TreeMap<String,Map<Instant,Bar>>();
         try (var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()) {

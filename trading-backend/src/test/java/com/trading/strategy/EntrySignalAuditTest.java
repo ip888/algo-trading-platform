@@ -85,6 +85,30 @@ class EntrySignalAuditTest {
         assertEquals("DEC_MTF_SELL",StrategyManager.decisionCode(ready.signal(() -> bearish.evaluate("ABC",98,0,RANGE_BOUND))));
     }
 
+    @Test void shadowCannotAlterExitOrReuseItsResultForHeldStock() throws Exception {
+        var mtf = analyzer("15M");
+        when(broker.getMarketHistory("ABC",100)).thenReturn(bars(86400,.03));
+        when(config.getMtfDirectBuyConfidenceThreshold()).thenReturn(.7);
+        var manager = new StrategyManager(broker,mtf,config);
+        manager.setNowSupplier(() -> CUT.atZone(ZoneId.of("America/New_York")));
+        org.slf4j.MDC.put("decision","test-marker");
+        try {
+            var actual = ready.signal(() -> manager.evaluate("ABC",98,0,RANGE_BOUND));
+            assertEquals("DEC_MTF_SELL",StrategyManager.decisionCode(actual));
+            assertEquals("Multi-timeframe",manager.getActiveStrategy());
+            assertEquals(.5,manager.getLastSignalConfidence());
+            assertEquals(MtfEntryAudit.Route.BEARISH,manager.lastMtfAudit().route());
+            assertNotEquals(MtfEntryAudit.Outcome.ERROR,manager.lastMtfAudit().outcome());
+            assertEquals("test-marker",org.slf4j.MDC.get("decision"));
+            verify(broker,times(1)).getMarketHistory("ABC",100);
+            verify(broker,times(1)).getBars("ABC","15Min",100);
+            assertInstanceOf(TradingSignal.Sell.class,manager.evaluate("ABC",98,1,RANGE_BOUND));
+            assertNull(manager.lastMtfAudit());
+        } finally {
+            org.slf4j.MDC.remove("decision");
+        }
+    }
+
     @Test void twoCompletedSessionsNotTwoPollsAndNoAutomaticRearming() {
         var d = new StrategyManager.Deferral();
         for (int i=0; i<100; i++) assertEquals(0,d.advance(10));

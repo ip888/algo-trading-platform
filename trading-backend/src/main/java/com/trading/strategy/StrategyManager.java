@@ -47,6 +47,9 @@ public final class StrategyManager {
     // one, which would just be adding an untested parameter dressed up as a signal.
     private double lastSignalConfidence = 0.5;
     private double latestVix = 20.0;
+    private StrategyManager auditOnly;
+    private MtfEntryAudit.Observation lastAudit;
+    public MtfEntryAudit.Observation lastMtfAudit() { return lastAudit; }
 
     // A rolling window stays at 100 elements. Count distinct completed sessions,
     // not polls or elapsed weekends. A continuous spell cannot re-arm itself.
@@ -119,6 +122,9 @@ public final class StrategyManager {
      */
     public TradingSignal evaluate(String symbol, double currentPrice, double positionQty,
                                  MarketRegime regime) {
+        lastAudit = null;
+        if (auditOnly != null && (positionQty != 0 || regime != MarketRegime.WEAK_BULL))
+            auditOnly.weakBullDeferral.remove(symbol);
         currentRegime = regime == null ? MarketRegime.HIGH_VOLATILITY : regime;
         var candidate = evaluateCandidate(symbol, currentPrice, positionQty, currentRegime);
         return EntryRegimePolicy.filter(candidate, regime);
@@ -178,6 +184,12 @@ public final class StrategyManager {
             if (multiTimeframeAnalyzer != null) {
                 MultiTimeframeAnalysis mtfAnalysis = multiTimeframeAnalyzer.analyze(symbol);
                 latestMtfAnalysis = mtfAnalysis;
+                if (positionQty == 0 && DecisionCycle.frontier() != null && config != null
+                        && !inverseEtfAssets.contains(symbol) && regime != MarketRegime.HIGH_VOLATILITY
+                        && regime != MarketRegime.STRONG_BEAR) {
+                    recordAlternative(symbol, currentPrice, regime, bars, closes, volumes,
+                            isMeanReversion, mtfAnalysis);
+                }
                 if (positionQty == 0 && DecisionCycle.frontier() != null && mtfAnalysis.signals().isEmpty())
                     return new TradingSignal.Hold("MTF data unavailable");
 
@@ -284,82 +296,123 @@ public final class StrategyManager {
                 }
             }
 
-            var lastDaily = bars.getLast().timestamp();
-            long session = lastDaily == null ? closes.size()
-                    : lastDaily.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate().toEpochDay();
-            var signal = evaluateWithHistory(symbol, currentPrice, positionQty, closes, regime, highMtfBuy, session);
-
-            if (signal instanceof TradingSignal.Buy && !isMeanReversion) {
-                // 1. Block if price is in a short-term or medium-term downtrend
-                if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
-                    logger.info("{}: Blocked {} BUY — downtrend detected", symbol, activeStrategy);
-                    return new TradingSignal.Hold("Downtrend — blocking BUY");
-                }
-                // 2. Block if volume is too low to support the move
-                if (!isVolumeConfirming(volumes)) {
-                    logger.info("{}: Blocked {} BUY — low volume", symbol, activeStrategy);
-                    return new TradingSignal.Hold("Low volume — BUY not confirmed");
-                }
-                // 3. Block if the symbol is already down > 0.5% from yesterday's close.
-                // MACD uses daily bars — a BUY signal from yesterday's data does not mean today
-                // is a good day to enter. If the stock is actively declining intraday, entering
-                // long adds to an active downtrend.
-                // Threshold history: 1.0% → 0.7% (Aug 10 NVDA, fell -0.84%) → 0.5% (Aug 17 AMD,
-                // fell -0.68% and slipped through the 0.7% gate, hit stop immediately).
-                // Matches the MTF-path gate at line 164. Normal morning chop ≤0.3–0.4% is unaffected.
-                if (!closes.isEmpty()) {
-                    double yesterdayClose = closes.get(closes.size() - 1);
-                    if (yesterdayClose > 0) {
-                        double intradayPct = (currentPrice - yesterdayClose) / yesterdayClose * 100.0;
-                        if (intradayPct < -0.50) {
-                            logger.info("{}: Blocked {} BUY — down {}% on the day vs yesterday close",
-                                symbol, activeStrategy, String.format("%.2f", intradayPct));
-                            return new TradingSignal.Hold(
-                                String.format("Intraday down %.2f%% — blocking BUY (entry against day trend)", intradayPct));
-                        }
-                    }
-                }
-                // 4. MTF confidence gradient veto (0.6–0.7): strategy says BUY but MTF is leaning
-                //    SELL/HOLD at medium confidence — don't fight a conflicting signal.
-                //    Below 0.6 we already returned HOLD above; above 0.7 MTF was authoritative.
-                //    This window specifically catches the ambiguous middle zone.
-                if (latestMtfAnalysis != null) {
-                    double conf = latestMtfAnalysis.confidence();
-                    if (conf >= 0.6 && conf <= 0.7
-                            && latestMtfAnalysis.recommendation() != MultiTimeframeAnalyzer.SignalType.BUY) {
-                        logger.info("{}: MTF gradient veto — strategy BUY blocked by MTF {} at {}% confidence",
-                            symbol, latestMtfAnalysis.recommendation(), (int)(conf * 100));
-                        return new TradingSignal.Hold(
-                            String.format("MTF gradient veto (%s at %.0f%% confidence)",
-                                latestMtfAnalysis.recommendation(), conf * 100));
-                    }
-                }
-            }
-
-            // Scalp overlay — check intraday conditions AFTER regime signal.
-            // Fires only when: positionQty==0, scalp window active, and not in a crash regime.
-            // ScalpBuy overrides a HOLD from the regime strategy, allowing fast intraday entries
-            // the daily-bar strategies miss. Does NOT override an existing SELL signal.
-            if (scalpStrategy != null
-                    && positionQty == 0
-                    && !(signal instanceof TradingSignal.Sell)
-                    && regime != MarketRegime.STRONG_BEAR
-                    && regime != MarketRegime.HIGH_VOLATILITY
-                    && !(config != null && config.isScalpRangeBoundDisabled()
-                         && regime == MarketRegime.RANGE_BOUND)) {
-                var scalpSignal = scalpStrategy.evaluate(symbol, currentPrice, positionQty);
-                if (scalpSignal instanceof TradingSignal.ScalpBuy) {
-                    activeStrategy = "Scalp (15-min)";
-                    return scalpSignal;
-                }
-            }
-
-            return signal;
+            return evaluateDaily(symbol, currentPrice, positionQty, regime, bars, closes, volumes,
+                    isMeanReversion, highMtfBuy, latestMtfAnalysis);
 
         } catch (Exception e) {
             logger.error("Error evaluating strategy", e);
             return new TradingSignal.Hold("Error: " + e.getMessage());
         }
+    }
+
+    // Isolate mutable strategy state (including MACD deferral) and use the
+    // same daily guards with no broker, no scalp, no direct MTF entry and
+    // no second ORB evaluation. Never return an order-capable signal.
+    private void recordAlternative(String symbol, double price, MarketRegime regime, List<Bar> bars,
+            List<Double> closes, List<Long> volumes, boolean meanReversion, MultiTimeframeAnalysis analysis) {
+        String context = org.slf4j.MDC.get("decision");
+        try {
+            org.slf4j.MDC.put("decision", "MTF_SHADOW_ONLY");
+            var route = MtfEntryAudit.route(analysis);
+            if (route == MtfEntryAudit.Route.UNAVAILABLE) {
+                lastAudit = new MtfEntryAudit.Observation(route, MtfEntryAudit.Outcome.UNAVAILABLE);
+                return;
+            }
+            if (auditOnly == null) auditOnly = new StrategyManager(null, null, config);
+            auditOnly.latestVix = latestVix;
+            auditOnly.currentRegime = regime;
+            auditOnly.activeStrategy = "None";
+            // No MTF relaxation. Every eligible route must earn a standalone strategy BUY.
+            var proposal = auditOnly.evaluateDaily(symbol, price, 0, regime, bars, closes, volumes,
+                    meanReversion, false, null);
+            var outcome = MtfEntryAudit.Outcome.HOLD;
+            if (proposal instanceof TradingSignal.Buy) {
+                outcome = MtfEntryAudit.admits(route)
+                        ? MtfEntryAudit.Outcome.BUY : MtfEntryAudit.Outcome.FILTERED_BUY;
+            }
+            lastAudit = new MtfEntryAudit.Observation(route, outcome);
+        } catch (RuntimeException failedAudit) {
+            lastAudit = new MtfEntryAudit.Observation(MtfEntryAudit.Route.UNAVAILABLE, MtfEntryAudit.Outcome.ERROR);
+        } finally {
+            if (context == null) org.slf4j.MDC.remove("decision");
+            else org.slf4j.MDC.put("decision", context);
+        }
+    }
+
+    private TradingSignal evaluateDaily(String symbol, double currentPrice, double positionQty,
+            MarketRegime regime, List<Bar> bars, List<Double> closes, List<Long> volumes,
+            boolean isMeanReversion, boolean highMtfBuy, MultiTimeframeAnalysis latestMtfAnalysis) {
+        var lastDaily = bars.getLast().timestamp();
+        long session = lastDaily == null ? closes.size()
+                : lastDaily.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate().toEpochDay();
+        var signal = evaluateWithHistory(symbol, currentPrice, positionQty, closes, regime, highMtfBuy, session);
+
+        if (signal instanceof TradingSignal.Buy && !isMeanReversion) {
+            // 1. Block if price is in a short-term or medium-term downtrend
+            if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
+                logger.info("{}: Blocked {} BUY — downtrend detected", symbol, activeStrategy);
+                return new TradingSignal.Hold("Downtrend — blocking BUY");
+            }
+            // 2. Block if volume is too low to support the move
+            if (!isVolumeConfirming(volumes)) {
+                logger.info("{}: Blocked {} BUY — low volume", symbol, activeStrategy);
+                return new TradingSignal.Hold("Low volume — BUY not confirmed");
+            }
+            // 3. Block if the symbol is already down > 0.5% from yesterday's close.
+            // MACD uses daily bars — a BUY signal from yesterday's data does not mean today
+            // is a good day to enter. If the stock is actively declining intraday, entering
+            // long adds to an active downtrend.
+            // Threshold history: 1.0% → 0.7% (Aug 10 NVDA, fell -0.84%) → 0.5% (Aug 17 AMD,
+            // fell -0.68% and slipped through the 0.7% gate, hit stop immediately).
+            // Matches the MTF-path gate at line 164. Normal morning chop ≤0.3–0.4% is unaffected.
+            if (!closes.isEmpty()) {
+                double yesterdayClose = closes.get(closes.size() - 1);
+                if (yesterdayClose > 0) {
+                    double intradayPct = (currentPrice - yesterdayClose) / yesterdayClose * 100.0;
+                    if (intradayPct < -0.50) {
+                        logger.info("{}: Blocked {} BUY — down {}% on the day vs yesterday close",
+                            symbol, activeStrategy, String.format("%.2f", intradayPct));
+                        return new TradingSignal.Hold(
+                            String.format("Intraday down %.2f%% — blocking BUY (entry against day trend)", intradayPct));
+                    }
+                }
+            }
+            // 4. MTF confidence gradient veto (0.6–0.7): strategy says BUY but MTF is leaning
+            //    SELL/HOLD at medium confidence — don't fight a conflicting signal.
+            //    Below 0.6 we already returned HOLD above; above 0.7 MTF was authoritative.
+            //    This window specifically catches the ambiguous middle zone.
+            if (latestMtfAnalysis != null) {
+                double conf = latestMtfAnalysis.confidence();
+                if (conf >= 0.6 && conf <= 0.7
+                        && latestMtfAnalysis.recommendation() != MultiTimeframeAnalyzer.SignalType.BUY) {
+                    logger.info("{}: MTF gradient veto — strategy BUY blocked by MTF {} at {}% confidence",
+                        symbol, latestMtfAnalysis.recommendation(), (int)(conf * 100));
+                    return new TradingSignal.Hold(
+                        String.format("MTF gradient veto (%s at %.0f%% confidence)",
+                            latestMtfAnalysis.recommendation(), conf * 100));
+                }
+            }
+        }
+
+        // Scalp overlay — check intraday conditions AFTER regime signal.
+        // Fires only when: positionQty==0, scalp window active, and not in a crash regime.
+        // ScalpBuy overrides a HOLD from the regime strategy, allowing fast intraday entries
+        // the daily-bar strategies miss. Does NOT override an existing SELL signal.
+        if (scalpStrategy != null
+                && positionQty == 0
+                && !(signal instanceof TradingSignal.Sell)
+                && regime != MarketRegime.STRONG_BEAR
+                && regime != MarketRegime.HIGH_VOLATILITY
+                && !(config != null && config.isScalpRangeBoundDisabled()
+                     && regime == MarketRegime.RANGE_BOUND)) {
+            var scalpSignal = scalpStrategy.evaluate(symbol, currentPrice, positionQty);
+            if (scalpSignal instanceof TradingSignal.ScalpBuy) {
+                activeStrategy = "Scalp (15-min)";
+                return scalpSignal;
+            }
+        }
+
+        return signal;
     }
 
     /**

@@ -48,12 +48,14 @@ public final class DailyCloseJob {
     private final BrokerClient client;
     private final Config config;
     private final String brokerName;
+    private final DigestLedger ledger;
 
     public DailyCloseJob(TradeDatabase database, BrokerClient client, Config config, String brokerName) {
         this.database = database;
         this.client = client;
         this.config = config;
         this.brokerName = brokerName;
+        this.ledger = new DigestLedger(database, brokerName, config);
     }
 
     public static void register(DailyCloseJob job) { instance = job; }
@@ -157,6 +159,9 @@ public final class DailyCloseJob {
             Instant from = date.atStartOfDay(ET).toInstant();
             Instant to = date.plusDays(1).atStartOfDay(ET).toInstant();
 
+            boolean historical = date.isBefore(LocalDate.now(ET));
+            String snapshot = historical ? database.loadBotState("digest:" + date) : null;
+
             // 1) Re-price from real fills (best effort — never blocks the digest)
             var applied = new ArrayList<Map<String, Object>>();
             var skipped = new ArrayList<String>();
@@ -181,38 +186,23 @@ public final class DailyCloseJob {
                 logger.warn("Fill reconciliation failed: {}", e.getMessage());
                 skipped.add("fill reconciliation failed: " + e.getMessage());
             }
+            // Explicit historical retries may correct SQLite fills, but must never replace
+            // close-time evidence with today's account, blocked entries or incident state.
+            if (snapshot != null) {
+                var report = new LinkedHashMap<>(ledger.project(Map.of(date.toString(), snapshot)).getFirst());
+                report.put("retryFillCorrections", applied);
+                report.put("retryFillCorrectionsSkipped", skipped);
+                return report;
+            }
             digest.put("fillCorrections", applied);
             digest.put("fillCorrectionsSkipped", skipped);
 
             // 2) Day summary from the (now corrected) DB rows
             List<TradeRow> trades = database.getClosedTradesBetween(brokerName, from, to);
-            int wins = 0;
-            double net = 0;
-            var bySource = new TreeMap<String, double[]>();   // n, wins, net
-            var byExit = new TreeMap<String, double[]>();
-            var bySymbol = new TreeMap<String, double[]>();
-            int scalpTrades = 0;
-            for (TradeRow t : trades) {
-                net += t.pnl();
-                if (t.pnl() > 0) wins++;
-                String src = sourceOf(t);
-                if ("SCALP".equals(src)) scalpTrades++;
-                add(bySource, src, t.pnl());
-                add(byExit, t.exitReason() == null ? "unknown" : t.exitReason(), t.pnl());
-                add(bySymbol, t.symbol(), t.pnl());
-            }
-            digest.put("trades", trades.size());
-            digest.put("wins", wins);
-            digest.put("winRate", trades.isEmpty() ? 0.0 : round2(100.0 * wins / trades.size()));
-            digest.put("dbNetPnL", round2(net));
-            digest.put("bySource", table(bySource));
-            digest.put("byExitReason", table(byExit));
-            digest.put("bySymbol", table(bySymbol));
-            digest.put("scalpTrades", scalpTrades);
+            double net = writeTradeSummary(digest, trades);
 
             // 3) Broker truth + gap. The account endpoint only knows "today vs last close", so a manual
             // re-run for a PAST date (e.g. a fill-repricing backfill) has no broker figure to compare with.
-            boolean historical = date.isBefore(LocalDate.now(ET));
             digest.put("historical", historical);
             int openPositions = 0;
             double gap = 0;
@@ -256,8 +246,9 @@ public final class DailyCloseJob {
 
             // 6) Alerts
             double limit = config.getDigestGapAlertUsd();
+            digest.put("gapAlertLimitUsd", limit);
             if (!historical && openPositions == 0 && Math.abs(gap) > limit) {
-                alerts.add(String.format("DB P&L differs from Alpaca equity change by $%.2f (limit $%.2f)", gap, limit));
+                alerts.add(DigestLedger.gapAlert(gap, limit));
             }
             if (openPositions > 0) {
                 alerts.add(openPositions + " position(s) still open after the close (EOD flatten should have closed them)");
@@ -304,7 +295,7 @@ public final class DailyCloseJob {
                 database.saveBotState("digest:latest", json);
             }
             logger.info("[DAILY_DIGEST] {} trades={} wins={} dbNet={} gap={} open={} alerts={} historical={}",
-                date, trades.size(), wins, String.format("%.2f", net),
+                date, trades.size(), digest.get("wins"), String.format("%.2f", net),
                 String.format("%.2f", gap), openPositions, alerts.size(), historical);
             for (String a : alerts) {
                 logger.error("[DIGEST_ALERT] {} — {}", date, a);
@@ -397,20 +388,41 @@ public final class DailyCloseJob {
         return report;
     }
 
-    /** Persisted digest JSON for a date, or null. */
+    /** Stored close-time evidence with current SQLite trade totals. Never invokes the broker. */
     public String loadDigest(String dateOrLatest) {
-        return database.loadBotState("digest:" + dateOrLatest);
+        return ledger.read(dateOrLatest);
     }
 
-    /** Persisted digests, newest first. */
+    /** Refreshed daily digests, newest first. */
     public List<String> loadHistory(int days) {
-        var all = new TreeMap<>(database.loadBotStateWithPrefix("digest:2"));
-        var out = new ArrayList<String>();
-        for (var e : all.descendingMap().entrySet()) {
-            out.add(e.getValue());
-            if (out.size() >= Math.max(1, days)) break;
+        return ledger.history(days);
+    }
+
+    static double writeTradeSummary(Map<String, Object> digest, List<TradeRow> trades) {
+        int wins = 0;
+        double net = 0;
+        var bySource = new TreeMap<String, double[]>();   // n, wins, net
+        var byExit = new TreeMap<String, double[]>();
+        var bySymbol = new TreeMap<String, double[]>();
+        int scalpTrades = 0;
+        for (TradeRow t : trades) {
+            net += t.pnl();
+            if (t.pnl() > 0) wins++;
+            String src = sourceOf(t);
+            if ("SCALP".equals(src)) scalpTrades++;
+            add(bySource, src, t.pnl());
+            add(byExit, t.exitReason() == null ? "unknown" : t.exitReason(), t.pnl());
+            add(bySymbol, t.symbol(), t.pnl());
         }
-        return out;
+        digest.put("trades", trades.size());
+        digest.put("wins", wins);
+        digest.put("winRate", trades.isEmpty() ? 0.0 : round2(100.0 * wins / trades.size()));
+        digest.put("dbNetPnL", round2(net));
+        digest.put("bySource", table(bySource));
+        digest.put("byExitReason", table(byExit));
+        digest.put("bySymbol", table(bySymbol));
+        digest.put("scalpTrades", scalpTrades);
+        return net;
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
@@ -443,6 +455,6 @@ public final class DailyCloseJob {
         return out;
     }
 
-    private static double round2(double v) { return Math.round(v * 100.0) / 100.0; }
+    static double round2(double v) { return Math.round(v * 100.0) / 100.0; }
 }
 

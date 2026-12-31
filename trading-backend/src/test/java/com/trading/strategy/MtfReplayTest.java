@@ -144,6 +144,8 @@ class MtfReplayTest {
                             boolean live = a instanceof TradingSignal.Buy;
                             boolean next = audit.outcome() == MtfEntryAudit.Outcome.BUY;
                             boolean unfiltered = b instanceof TradingSignal.Buy;
+                            assertEquals(unfiltered, next || audit.outcome() == MtfEntryAudit.Outcome.FILTERED_BUY,
+                                    "Shadow strategy and independently clocked reference diverged");
                             String decision = StrategyManager.decisionCode(a);
                             counts.merge(regime + " " + decision,1,Integer::sum);
                             if (unfiltered && !live) counts.merge(regime+" missed "+decision,1,Integer::sum);

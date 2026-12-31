@@ -310,7 +310,9 @@ public final class StrategyManager {
     // no second ORB evaluation. Never return an order-capable signal.
     private void recordAlternative(String symbol, double price, MarketRegime regime, List<Bar> bars,
             List<Double> closes, List<Long> volumes, boolean meanReversion, MultiTimeframeAnalysis analysis) {
+        String context = org.slf4j.MDC.get("decision");
         try {
+            org.slf4j.MDC.put("decision", "MTF_SHADOW_ONLY");
             var route = MtfEntryAudit.route(analysis);
             if (route == MtfEntryAudit.Route.UNAVAILABLE) {
                 lastAudit = new MtfEntryAudit.Observation(route, MtfEntryAudit.Outcome.UNAVAILABLE);
@@ -320,11 +322,9 @@ public final class StrategyManager {
             auditOnly.latestVix = latestVix;
             auditOnly.currentRegime = regime;
             auditOnly.activeStrategy = "None";
-            boolean confirmed = route == MtfEntryAudit.Route.CONFIRMED && momentumAssets.contains(symbol)
-                    && analysis.recommendation() == MultiTimeframeAnalyzer.SignalType.BUY
-                    && analysis.confidence() > config.getMtfDirectBuyConfidenceThreshold();
+            // No MTF relaxation. Every eligible route must earn a standalone strategy BUY.
             var proposal = auditOnly.evaluateDaily(symbol, price, 0, regime, bars, closes, volumes,
-                    meanReversion, confirmed, null);
+                    meanReversion, false, null);
             var outcome = MtfEntryAudit.Outcome.HOLD;
             if (proposal instanceof TradingSignal.Buy) {
                 outcome = MtfEntryAudit.admits(route)
@@ -333,6 +333,9 @@ public final class StrategyManager {
             lastAudit = new MtfEntryAudit.Observation(route, outcome);
         } catch (RuntimeException failedAudit) {
             lastAudit = new MtfEntryAudit.Observation(MtfEntryAudit.Route.UNAVAILABLE, MtfEntryAudit.Outcome.ERROR);
+        } finally {
+            if (context == null) org.slf4j.MDC.remove("decision");
+            else org.slf4j.MDC.put("decision", context);
         }
     }
 

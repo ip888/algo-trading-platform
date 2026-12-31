@@ -46,7 +46,8 @@ public final class MtfEntryAudit {
         if (down(entry) || down(hour) || down(day) || entry.signal() == SELL) return Route.BEARISH;
         if (up(entry) && !supports(entry)) return Route.EXTENDED;
         if (supports(entry) && (supports(hour) || supports(day))) return Route.CONFIRMED;
-        if (entry.trend() == NEUTRAL && entry.signal() == HOLD && supports(hour) && supports(day)
+        if (entry.trend() == NEUTRAL && entry.signal() == HOLD && (supports(hour) || supports(day))
+                && (!up(hour) || supports(hour)) && (!up(day) || supports(day))
                 && entry.currentPrice() >= entry.sma20() && entry.currentPrice() < entry.sma20() * 1.03)
             return Route.RECOVERY;
         return Route.MIXED;

@@ -131,8 +131,9 @@ public final class SessionDiagnostics {
                 } else if (PHASES.contains(code)) {
                     lastPhase = code.substring("PHASE_".length());
                     phases.merge(lastPhase, 1, Integer::sum);
-                } else if (SHADOW.contains(code)) {
-                    shadow.merge(code.substring("SHADOW_".length()), 1, Integer::sum);
+                } else if (code.startsWith("SHADOW_")) {
+                    // Never treat a diagnostic from a different version as a live rejection.
+                    if (SHADOW.contains(code)) shadow.merge(code.substring("SHADOW_".length()), 1, Integer::sum);
                 } else if (DECISIONS.contains(code)) {
                     decisions.merge(code.substring("DEC_".length()), 1, Integer::sum);
                 } else if (EVENTS.contains(code)) {

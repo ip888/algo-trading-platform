@@ -1596,7 +1596,7 @@ public class ProfileManager implements Runnable {
     // Optimistic upper bound only. No extra account calls, no model runs and no
     // approval to buy. Per-signal sizing and the final fresh-funds gate remain authoritative.
     double scanCeiling(JsonNode account, double equity, double buyingPower) {
-        return com.trading.risk.CapitalAllocation.scanCeiling(config,equity,accountAmount(account,"cash"),
+        return com.trading.risk.WholeShareBudget.scanCeiling(config,equity,accountAmount(account,"cash"),
                 Math.min(buyingPower,accountAmount(account,"non_marginable_buying_power")));
     }
 

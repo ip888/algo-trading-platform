@@ -85,7 +85,7 @@ class DailyRoutingReplayTest {
                 String split = date.getYear()<2024 ? "2020-23 " : "2024-25 ";
                 if (date.getYear()>=2024) {
                     for (int amount : List.of(500,1000)) {
-                        double budget = com.trading.risk.CapitalAllocation.scanCeiling(config,amount,amount,amount);
+                        double budget = com.trading.risk.WholeShareBudget.scanCeiling(config,amount,amount,amount);
                         String segment = amount+" "+regime;
                         dates.merge(segment,1,Integer::sum);
                         var fit = coverage.computeIfAbsent(segment,k -> new TreeMap<>());

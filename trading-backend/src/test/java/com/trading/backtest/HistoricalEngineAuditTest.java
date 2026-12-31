@@ -287,7 +287,7 @@ class HistoricalEngineAuditTest {
                     for (int capital : List.of(500,1000,10000)) for (var arm : Arm.values()) {
                         if (capital<=1000 && (arm==Arm.ENGINE_20 || arm==Arm.COMBINED)) {
                             var tier = com.trading.risk.CapitalTierManager.getParameters(capital);
-                            double fraction = com.trading.risk.CapitalAllocation.scanCeiling(
+                            double fraction = com.trading.risk.WholeShareBudget.scanCeiling(
                                     config,capital,capital,capital)/capital;
                             var configured = new Rules(tier.maxPositions(),fraction,.01,.014,.015,bps,LocalTime.of(15,45));
                             String actual = "configured "+arm+" capital="+capital+" bps="+bps;

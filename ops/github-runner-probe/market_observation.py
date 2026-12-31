@@ -763,9 +763,19 @@ def execution_costs(fetch, result, feed, configured_bps):
             bucket['excess_bps'] = bucket['weighted_bps'] - bps/2
         except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
+    # The activities and orders queries are independent snapshots. A newly
+    # reported execution may be missing on one side of the join.
+    for key, order in by_id.items():
+        if key not in grouped:
+            try:
+                if number(order['filled_qty']) == 0:
+                    continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+            report['orders'].append({'order_id': key, 'fills': 0, 'status': 'missing_fill_evidence'})
     matched = sum(b['orders'] for b in report['by_reference'].values())
-    if grouped:
-        report['status'] = ('complete' if matched == len(grouped) else 'partial' if matched else 'unavailable')
+    if report['orders']:
+        report['status'] = ('complete' if matched == len(report['orders']) else 'partial' if matched else 'unavailable')
     return report
 
 
@@ -838,7 +848,10 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
                       'full_signal_order_correlation_available':False}
     # Last, so quote failures cannot displace the health and protection checks.
     try:
-        result['costs']['execution'] = execution_costs(fetch, result, feed, settings.get('ENGINE_FRICTION_BPS', 10))
+        execution = execution_costs(fetch, result, feed, settings.get('ENGINE_FRICTION_BPS', 10))
+        result['costs']['execution'] = execution
+        if execution['status'] in ('complete', 'partial'):
+            result['costs']['slippage'] = 'see_execution_by_reference_decision_price_unknown'
     except Exception:
         result['costs']['execution'] = {'status': 'incomplete'}
     result['capture_finished_at']=stamp(clock_now())

@@ -137,7 +137,8 @@ class EtfEconomicsStudyTest {
         });
         lines.forEach(line->System.out.println("ETF24_BOOK "+line));
         var saved=Path.of("research","etf24_results.csv");
-        if (Files.exists(saved)) assertEquals(Files.readAllLines(saved).stream()
+        // Load regression evidence only after the final decision of the window.
+        assertEquals(Files.readAllLines(saved).stream()
                 .filter(line->line.startsWith(year+",")).toList(),lines);
     }
 }

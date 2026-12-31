@@ -79,3 +79,24 @@ class ExecutionCostsTest(unittest.TestCase):
             self.assertEqual("complete", r["status"])
             self.assertIn(f"sell/{kind}/{kind}_price", r["by_reference"])
             self.assertAlmostEqual(3*(price-100.06), r["orders"][0]["price_cost_usd"])
+
+    def test_missing_activity_is_distinct_from_an_empty_session(self):
+        self.fills.clear()
+        self.assertEqual("unavailable", self.measure()["status"])
+        self.order["filled_qty"] = "0"
+        self.assertEqual("no_fills", self.measure()["status"])
+
+    def test_no_quote_or_failure_does_not_invent_a_cost(self):
+        def unavailable(url):
+            raise TimeoutError()
+        self.assertEqual("unavailable", market.execution_costs(unavailable, self.data, "sip", 10)["status"])
+        self.assertEqual("invalid_model", market.execution_costs(self.fetch, self.data, "iex", "NaN")["status"])
+
+    def test_weighting_and_incomplete_coverage(self):
+        other = dict(self.order, id="second", filled_qty="1", filled_avg_price="99.98")
+        self.data["session_orders"]["value"].append(other)
+        self.assertEqual("partial", self.measure()["status"])
+        self.fills.append(dict(self.fills[0], id="three", order_id="second", price="99.98"))
+        result = self.measure()
+        self.assertEqual("complete", result["status"])
+        self.assertAlmostEqual(4, result["by_reference"]["buy/market/pre_submission_midpoint"]["weighted_bps"])

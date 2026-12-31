@@ -99,10 +99,27 @@ class MtfReplayTest {
         }
     }
 
+    // Offline smoke path for ordinary CI. The historical path is explicitly requested.
+    private static List<List<Bar>> fixture() {
+        var days = new ArrayList<List<Bar>>();
+        var date = LocalDate.of(2026,3,2);
+        while (days.size() < 70) {
+            var start = date.atTime(9,30).atZone(ET).toInstant();
+            date = date.plusDays(1);
+            if (start.atZone(ET).getDayOfWeek().getValue() > 5) continue;
+            var bars = new ArrayList<Bar>();
+            for (int i=0;i<78;i++) {
+                double t = days.size()+i/78.0;
+                double p = 100 + .15*t + Math.sin(t) + .2*Math.sin(12*t);
+                bars.add(new Bar(start.plusSeconds(300L*i),p,p+.1,p-.1,p,1000));
+            }
+            days.add(bars);
+        }
+        return days;
+    }
+
     @Test void compare() throws Exception {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("mtf.audit")
-                || System.getProperty("mtf.csv") != null
-                || "audit/mtf-independent-evidence".equals(System.getenv("GITHUB_HEAD_REF")));
+        boolean historical = Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
         var config = new Config();
         assertTrue(config.isMtfDirectBuyDisabled());
         var logs = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");
@@ -111,10 +128,10 @@ class MtfReplayTest {
         var counts = new TreeMap<String,Integer>();
         try {
             logs.setLevel(ch.qos.logback.classic.Level.ERROR);
-            for (String symbol : new TreeSet<>(PINS.keySet())) {
-                var days = sessions(input(symbol));
+            for (String symbol : new TreeSet<>(historical ? PINS.keySet() : Set.of("MSFT"))) {
+                var days = historical ? sessions(input(symbol)) : fixture();
                 assertTrue(days.size() > 60);
-                System.out.printf("TAPE %s days=%d start=%s end=%s%n",symbol,days.size(),
+                if (historical) System.out.printf("TAPE %s days=%d start=%s end=%s%n",symbol,days.size(),
                         days.get(50).getFirst().timestamp(),days.getLast().getLast().timestamp());
                 var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
                 broker.loadBars(symbol,"5Min",aggregate(days,1));
@@ -166,6 +183,11 @@ class MtfReplayTest {
             }
         } finally {
             logs.setLevel(level);
+        }
+        if (!historical) {
+            assertEquals(20 * 13 * 4, counts.entrySet().stream().filter(e -> e.getKey().split(" ")[1].startsWith("DEC_"))
+                    .mapToInt(Map.Entry::getValue).sum());
+            return;
         }
         counts.forEach((k,v) -> System.out.println("FUNNEL "+k+" "+v));
         results.forEach((k,v) -> System.out.println("AUDIT "+k+" "+v.summary()));

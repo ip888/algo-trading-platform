@@ -201,7 +201,7 @@ jobs:
         with:
           name: release-image-${{ github.sha }}
           path: ${{ runner.temp }}
-      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
       - name: Refuse a stale main release
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Stage the tested image in Fly Registry before maintenance

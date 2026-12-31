@@ -1,0 +1,71 @@
+package com.trading.strategy;
+
+import com.trading.analysis.MarketRegimeDetector.MarketRegime;
+import com.trading.config.Config;
+import java.util.*;
+import java.util.stream.IntStream;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+
+class SignalMathRegressionTest {
+    private static List<Double> vector() {
+        return IntStream.range(0,75).mapToObj(i -> 100.0 + (i*7 % 17) + i/9).toList();
+    }
+
+    @Test void commonSeedMatchesIndependentFullSeriesReference() {
+        var x = vector();
+        var a = MACDStrategy.lines(x);
+        assertEquals(.28120051144451,a.previous(),1e-10);
+        assertEquals(.41239758902816,a.current(),1e-10);
+        assertEquals(.64029870540817,a.previousSignal(),1e-10);
+        assertEquals(.59471848213217,a.signal(),1e-10);
+        var b = MACDStrategy.lines(x.subList(0,74));
+        assertEquals(b.current(),a.previous());
+        assertEquals(b.signal(),a.previousSignal());
+        assertEquals(50.99380400296109,RSIStrategy.calculateRSI(x,14),1e-10);
+    }
+
+    @Test void positiveNeedsTwoBarsAndHeldCrossoverStillExits() {
+        var prices = new ArrayList<>(Collections.nCopies(40,100.0));
+        var macd = new MACDStrategy();
+        prices.add(104.);
+        assertEquals(StrategyGate.MACD_FIRST_POSITIVE,StrategyGate.classify(StrategyGate.Family.MACD,
+                macd.evaluateWithHistory("TEST",104,0,prices,.20)));
+        prices.add(106.);
+        assertInstanceOf(TradingSignal.Buy.class,macd.evaluateWithHistory("TEST",106,0,prices,.20));
+        assertInstanceOf(TradingSignal.Hold.class,macd.evaluateWithHistory("TEST",106,1,prices,.20));
+        prices.add(80.);
+        assertInstanceOf(TradingSignal.Sell.class,macd.evaluateWithHistory("TEST",80,1,prices,.20));
+    }
+
+    @Test void tenReturnsUseElevenCloses() {
+        var x = new ArrayList<>(Collections.nCopies(60,100.));
+        x.set(49,98.);
+        x.set(50,103.);
+        var g = new MomentumStrategy().diagnoseWeakBull(100,x);
+        assertEquals(100./98.-1,g.momentum(),1e-12);
+        assertTrue(g.hasPositiveMomentum());
+    }
+
+    @Test void flatBandAndIncompleteSlopeDoNotCreateBuy() {
+        var strategy = new MeanReversionStrategy();
+        var flat = new ArrayList<>(Collections.nCopies(54,100.));
+        assertInstanceOf(TradingSignal.Hold.class,strategy.evaluateWithHistory("TEST",100,0,flat));
+        flat.set(53,99.);
+        assertInstanceOf(TradingSignal.Hold.class,strategy.evaluateWithHistory("TEST",90,0,flat));
+        flat.addFirst(95.);
+        assertInstanceOf(TradingSignal.Buy.class,strategy.evaluateWithHistory("TEST",90,0,flat));
+        flat.set(0,110.);
+        assertInstanceOf(TradingSignal.Hold.class,strategy.evaluateWithHistory("TEST",90,0,flat));
+    }
+
+    @Test void strictRegimeAndMacdRejectionHaveDifferentEvidence() {
+        var manager = new StrategyManager(null,null,new Config());
+        var x = vector();
+        manager.evaluateWithHistory("SPY",x.getLast(),0,x,MarketRegime.WEAK_BEAR);
+        assertTrue(manager.entryGates().contains(StrategyGate.WEAK_BEAR_STRICT));
+        var inverse = new StrategyManager(null,null,new Config());
+        inverse.evaluateWithHistory("SH",x.getLast(),0,x,MarketRegime.WEAK_BEAR);
+        assertEquals(Set.of(StrategyGate.MACD_NONPOSITIVE),inverse.entryGates());
+    }
+}

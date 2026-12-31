@@ -415,6 +415,7 @@ public class MarketRegimeDetector {
     private BreadthAnalysis analyzeBreadth(List<Bar> daily, Instant now) {
         if (daily.size() < 6) return new BreadthAnalysis(.5,0,0,.5);
         var reference = daily.subList(daily.size()-6, daily.size());
+        var et = java.time.ZoneId.of("America/New_York");
         // 8 independent SPDR sector ETFs — truly cross-sector breadth.
         // SPY/QQQ/IWM/DIA removed: all are broad-market and move identically, so 4/8 "advancing"
         // when they all rise was guaranteed regardless of real sector divergence. With independent
@@ -432,7 +433,8 @@ public class MarketRegimeDetector {
                 var window = bars.subList(bars.size()-6,bars.size());
                 boolean sameSessions = true;
                 for (int i=0;i<6;i++) {
-                    if (!window.get(i).timestamp().equals(reference.get(i).timestamp())) sameSessions = false;
+                    if (!window.get(i).timestamp().atZone(et).toLocalDate()
+                            .equals(reference.get(i).timestamp().atZone(et).toLocalDate())) sameSessions = false;
                 }
                 if (!sameSessions) continue;
                 double recent = window.getLast().close();

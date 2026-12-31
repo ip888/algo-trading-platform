@@ -340,4 +340,30 @@ class MarketRegimeDetectorFreshnessTest {
         assertFalse(EntryRegimePolicy.resolve(retry,.55).known());
         verify(client,times(2)).getLatestBar("VIXY");
     }
+
+    @Test void settledVolumeUsesLastThreePrecedingSessionsAndBreadthUsesFiveChanges() throws Exception {
+        var bars = new java.util.ArrayList<Bar>();
+        long[] volumes = {900,900,900,1,100,100,100,150,99999};
+        for (int i=0;i<volumes.length;i++) {
+            double p = i == 8 ? 1 : 10+i;
+            bars.add(new Bar(now.minusSeconds((8-i)*86400L+60),p,p,p,p,volumes[i]));
+        }
+        when(client.getMarketHistory(anyString(),anyInt())).thenReturn(bars);
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(21,60)));
+        var a = detector.getCurrentRegime();
+        assertTrue(a.dataAvailable());
+        assertEquals(17,a.trend().currentPrice());
+        assertEquals(1.5,a.volume().volumeRatio(),1e-12);
+        assertEquals(8,a.breadth().advancingStocks());
+        assertEquals(MarketRegimeDetector.MarketRegime.STRONG_BULL,a.regime());
+        verify(client,times(1)).getMarketHistory(eq("SPY"),anyInt());
+    }
+
+    @Test void shortSectorHistoryDoesNotSupplyFiveDayBreadth() throws Exception {
+        when(client.getMarketHistory(anyString(),eq(8))).thenReturn(List.of(bar(2,172800),bar(3,86400)));
+        when(client.getLatestBar("VIXY")).thenReturn(Optional.of(bar(21,60)));
+        var a = detector.getCurrentRegime();
+        assertFalse(a.dataAvailable());
+        assertFalse(EntryRegimePolicy.resolve(a,.55).known());
+    }
 }

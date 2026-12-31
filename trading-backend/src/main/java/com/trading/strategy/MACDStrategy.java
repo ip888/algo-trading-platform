@@ -92,8 +92,9 @@ public final class MACDStrategy implements TradingStrategy {
             context = String.format("MACD=%.2f, Signal=%.2f (%s, have position, waiting for crossover to sell)", 
                 macdLine, signalLine, trend);
         } else {
-            context = String.format("MACD=%.2f, Signal=%.2f (%s, no crossover detected)", 
-                macdLine, signalLine, trend);
+            context = histogram <= 0 ? "MACD nonpositive"
+                    : prevHistogram <= 0 ? "MACD first positive"
+                    : histogram <= prevHistogram ? "MACD not growing" : "MACD below threshold";
         }
         return new TradingSignal.Hold(context);
     }

@@ -201,6 +201,11 @@ public final class StrategyManager {
             gates.add(StrategyGate.E2_NO_SETUP);
             return new TradingSignal.Hold("E2: no intraday confirmation");
         }
+        if (!pick.qualityConfirmed()) {
+            gates.add(regime == MarketRegime.WEAK_BEAR ? StrategyGate.E2_WEAK_BEAR_QUALITY
+                    : StrategyGate.E2_RANGE_QUALITY);
+            return new TradingSignal.Hold("E2: insufficient regime confirmation");
+        }
         if (!(Double.isFinite(price) && price > 0 && Double.isFinite(pick.reference())
                 && pick.reference() > 0 && Math.abs(price / pick.reference() - 1) <= .002)) {
             gates.add(StrategyGate.E2_PRICE);

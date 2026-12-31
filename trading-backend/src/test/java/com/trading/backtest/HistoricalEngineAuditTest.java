@@ -21,10 +21,10 @@ import static org.junit.jupiter.api.Assertions.*;
  * Historical entry comparison, not live P&L. Incumbent and combined use the
  * same flat-position StrategyManager scan. No broker side effects or fill-based
  * strategy cooldowns. All arms use identical portfolio rules and bracket exits.
- * Five-stock basket only, no historical SPY, VIX, inverse ETFs or news.
+ * Equal-weight basket scenarios only, no historical SPY, VIX, inverse ETFs or news.
  */
 
-@EnabledIfSystemProperty(named="engine.audit", matches="true")
+
 class HistoricalEngineAuditTest {
     private static final Map<String,String> PINS = Map.of(
         "AAPL", "73b45457ea28a5cf8795e3252a7a82724aae6bfb",
@@ -33,13 +33,21 @@ class HistoricalEngineAuditTest {
         "MSFT", "44fd54ed2e95a257a251337fe711f0940202223b",
         "AMD", "ba5c3595fd8f4e5aa482599b783b96d68c84a200");
 
+    private static final Map<String,String> EXTRA = Map.of(
+            "GOOG", "37369f7358a56d1b6397fbd49e88b9c1822b387f",
+            "AVGO", "8757d1bd6b1888356c9ef4c4611e01b3c0ff607f",
+            "TSLA", "2fabf2bc1dbec007068847b035bb2659df71d751",
+            "INTC", "0bda2825119cc97c8f2ef0b7a6ddcd97b8ea7119",
+            "AMZN", "bf3247bfa0406855a2a24db1082dfbdfa48a0541",
+            "C", "8de7d0acdf661127eb30adb3814dc14584d97412");
+
     // Opt-in, public numeric inputs only. Never use the trading client for research.
     private String input(String symbol) throws Exception {
         String dir = System.getProperty("engine.csv");
         if (dir != null) return Files.readString(Path.of(dir, symbol + "_5m.csv"));
         var uri = URI.create("https://raw.githubusercontent.com/getdata-finance/"
                 + symbol.toLowerCase(Locale.ROOT) + "-5m-ohlcv-stocks-historical-data/"
-                + PINS.get(symbol) + "/" + symbol + "_5m.csv");
+                + PINS.getOrDefault(symbol, EXTRA.get(symbol)) + "/" + symbol + "_5m.csv");
         var response = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
                 .send(HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25)).GET().build(),
                         HttpResponse.BodyHandlers.ofString());
@@ -92,7 +100,7 @@ class HistoricalEngineAuditTest {
 
     private static final LocalDate SPLIT = LocalDate.of(2026,8,1);
     private static final int WARMUP = 50;
-    private enum Arm { INCUMBENT, INTRADAY, COMBINED }
+    private enum Arm { INCUMBENT, INTRADAY, ENGINE_20, COMBINED }
 
     // Daily reset to 100 with equal dollar weights at the open. Synthetic highs
     // and lows are envelopes only. Never trade or label this series as SPY.
@@ -187,11 +195,16 @@ class HistoricalEngineAuditTest {
     }
 
     @Test void compare() throws Exception {
+        compare("original",PINS.keySet());
+        compare("additional",EXTRA.keySet());
+    }
+
+    private void compare(String sample, Set<String> names) throws Exception {
         var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
         // Six complete intervals give the opening high and low without invented minute ticks.
         broker.useFiveMinuteOpening(true);
         var common = new TreeMap<LocalDate,Map<String,List<Bar>>>();
-        for (var symbol : new TreeSet<>(PINS.keySet())) {
+        for (var symbol : new TreeSet<>(names)) {
             var days = sessions(input(symbol));
             assertTrue(days.size()>WARMUP);
             broker.loadBars(symbol,"5Min",aggregate(days,1));
@@ -203,10 +216,10 @@ class HistoricalEngineAuditTest {
                 common.computeIfAbsent(date,k -> new TreeMap<>()).put(symbol,day);
             }
         }
-        common.values().removeIf(day -> day.size()!=PINS.size());
+        common.values().removeIf(day -> day.size()!=names.size());
         assertTrue(common.firstKey().isBefore(SPLIT) && !common.lastKey().isBefore(SPLIT));
         System.out.printf("ENGINE_DATA equal_weight_basket_not_SPY symbols=%s warmup=%d "
-                +"sessions=%d first=%s lateFrom=%s last=%s%n",new TreeSet<>(PINS.keySet()),
+                +"sessions=%d first=%s lateFrom=%s last=%s%n",new TreeSet<>(names),
                 WARMUP,common.size(),common.firstKey(),SPLIT,common.lastKey());
         var config = new Config();
         var manager = new StrategyManager(broker,new MultiTimeframeAnalyzer(broker,config),config);
@@ -249,6 +262,20 @@ class HistoricalEngineAuditTest {
                                 signals.get(Arm.INTRADAY).computeIfAbsent(now,k->new ArrayList<>())
                                         .add(new Candidate(symbol,p.source(),p.score(),now));
                         }
+                        // Frozen 2.0 selection on identical flat scans. Price equals the closed
+                        // reference and the basket contains no hedge instruments.
+                        if (base instanceof TradingSignal.Buy) {
+                            boolean opening = "ORB".equals(manager.getActiveStrategy());
+                            proposals.stream().filter(p -> p.eligible() && (!opening || "ORB".equals(p.source())))
+                                    .sorted(Comparator.comparingDouble(IntradayEngine.Proposal::score).reversed()
+                                            .thenComparing(IntradayEngine.Proposal::source))
+                                    .findFirst().ifPresent(p -> signals.get(Arm.ENGINE_20)
+                                            .computeIfAbsent(now,k -> new ArrayList<>()).add(new Candidate(symbol,
+                                                    "E2_"+p.source()+" / "+manager.getActiveStrategy(),p.score(),now)));
+                        } else if (base.toAction().equals("BUY")) {
+                            signals.get(Arm.ENGINE_20).computeIfAbsent(now,k -> new ArrayList<>())
+                                    .add(new Candidate(symbol,manager.getActiveStrategy(),confidence,now));
+                        }
                         var selected = cycle.signal(() -> combined(symbol,now,regime,bars,benchmark,
                                 broker,base,confidence,proposals,manager));
                         signals.get(Arm.COMBINED).computeIfAbsent(now,k->new ArrayList<>()).addAll(selected);
@@ -257,7 +284,7 @@ class HistoricalEngineAuditTest {
                 }
                 for (int bps : List.of(10,20)) {
                     var rules = new Rules(4,.25,.01,.014,.015,bps,LocalTime.of(15,45));
-                    for (int capital : List.of(1000,10000)) for (var arm : Arm.values()) {
+                    for (int capital : List.of(500,1000,10000)) for (var arm : Arm.values()) {
                         for (String period : List.of(split,"continuous")) {
                             String key = period+" "+arm+" capital="+capital+" bps="+bps;
                             var stats = results.computeIfAbsent(key,k->new Stats(capital));
@@ -269,9 +296,15 @@ class HistoricalEngineAuditTest {
         } finally {
             logs.setLevel(level);
         }
-        results.forEach((k,s) -> s.report(k));
-        funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+k+" "+n));
-        assertEquals(36,results.size());
+        results.forEach((k,s) -> s.report(sample+" "+k));
+        funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+sample+" "+k+" "+n));
+        assertEquals(72,results.size());
+        if ("original".equals(sample)) {
+            var baseline = results.get("continuous ENGINE_20 capital=1000 bps=10");
+            assertEquals(9,baseline.trades);
+            assertEquals(.22,baseline.cash-1000,.01);
+            assertEquals(-222.56,results.get("continuous ENGINE_20 capital=10000 bps=10").cash-10000,.01);
+        }
         assertTrue(results.get("continuous COMBINED capital=10000 bps=10").trades > 0);
         for (var r : results.values()) assertTrue(Double.isFinite(r.cash) && r.days > 0);
     }

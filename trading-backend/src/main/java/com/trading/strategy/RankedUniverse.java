@@ -22,7 +22,25 @@ public final class RankedUniverse {
                     .sorted(Comparator.comparingDouble(IntradayEngine.Proposal::score).reversed()
                             .thenComparing(IntradayEngine.Proposal::source)).findFirst();
         }
-        public double score() { return best().map(IntradayEngine.Proposal::score).orElse(0.0); }
+        private boolean eligible(String source) {
+            return proposals.stream().anyMatch(p -> source.equals(p.source()) && p.eligible()
+                    && Double.isFinite(p.score()) && p.score()>0 && p.score()<=1);
+        }
+
+        /** A standalone trend or volume spike cannot confirm a long in a weak or
+         * sideways market. Accept a VWAP reversal, a volume-backed first break,
+         * or joint trend and momentum evidence on a rising tape. */
+        public boolean qualityConfirmed() {
+            if (regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.RANGE_BOUND)
+                return true;
+            if (eligible("MEAN_REVERSION")) return true;
+            if (eligible("ORB") && eligible("MOMENTUM")) return true;
+            return "UP".equals(market) && eligible("TREND") && eligible("MOMENTUM");
+        }
+        public double score() {
+            return qualityConfirmed() || "DOWN".equals(market)
+                    ? best().map(IntradayEngine.Proposal::score).orElse(0.0) : 0.0;
+        }
         public boolean current(String name, MarketRegime mode, Instant cut) {
             return cut != null && symbol.equals(name) && regime == mode && end.equals(boundary(cut))
                     && !cut.isBefore(end) && cut.isBefore(end.plusSeconds(120));

@@ -178,7 +178,8 @@ class MtfReplayTest {
                 broker.loadBars(symbol,"1Hour",aggregate(days,12));
                 broker.loadBars(symbol,"1Day",aggregate(days,78));
                 for (var regime : List.of(MarketRegime.RANGE_BOUND, MarketRegime.WEAK_BULL,
-                        MarketRegime.STRONG_BULL, MarketRegime.WEAK_BEAR)) {
+                        MarketRegime.STRONG_BULL, MarketRegime.WEAK_BEAR,
+                        MarketRegime.STRONG_BEAR, MarketRegime.HIGH_VOLATILITY)) {
                     var mtf = new MultiTimeframeAnalyzer(broker,config);
                     var base = new StrategyManager(broker,mtf,config);
                     var free = new StrategyManager(broker,null,config);
@@ -192,6 +193,15 @@ class MtfReplayTest {
                             var a = cycle.signal(() -> base.evaluate(symbol,price,0,regime));
                             var b = cycle.signal(() -> free.evaluate(symbol,price,0,regime));
                             var audit = base.lastMtfAudit();
+                            if (regime == MarketRegime.STRONG_BEAR || regime == MarketRegime.HIGH_VOLATILITY) {
+                                assertNull(audit);
+                                for (var result : List.of(a,b)) {
+                                    assertNotEquals("DEC_ERROR", StrategyManager.decisionCode(result));
+                                    assertNotEquals("DEC_BUY", StrategyManager.decisionCode(result));
+                                }
+                                counts.merge(regime + " " + StrategyManager.decisionCode(a),1,Integer::sum);
+                                continue;
+                            }
                             assertNotNull(audit);
                             assertNotEquals(MtfEntryAudit.Outcome.ERROR,audit.outcome());
                             assertNotEquals(MtfEntryAudit.Route.UNAVAILABLE,audit.route());
@@ -225,7 +235,7 @@ class MtfReplayTest {
             logs.setLevel(level);
         }
         if (!historical) {
-            assertEquals(20 * 13 * 4, counts.entrySet().stream().filter(e -> e.getKey().split(" ")[1].startsWith("DEC_"))
+            assertEquals(20 * 13 * 6, counts.entrySet().stream().filter(e -> e.getKey().split(" ")[1].startsWith("DEC_"))
                     .mapToInt(Map.Entry::getValue).sum());
             return;
         }

@@ -456,6 +456,14 @@ public class ProfileManager implements Runnable {
     // Resets to null whenever regime turns non-bearish.
     private java.time.Instant bearishRegimeMarketStart = null;
 
+    // Only continuous bearish observations in this regular session count.
+    static Instant bearishStart(Instant prior, Instant now, MarketRegime regime, boolean known, boolean open) {
+        if (!known || !open || (regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.STRONG_BEAR))
+            return null;
+        return prior != null && !prior.isAfter(now)
+                && prior.atZone(EOD_ET).toLocalDate().equals(now.atZone(EOD_ET).toLocalDate()) ? prior : now;
+    }
+
     // 2026-11-19: track transitions only (not every cycle while still tripped) so persisting
     // these doesn't spam system_events every ~20s for the duration of a halt -- mirrors
     // HeartbeatMonitor's pause/resume symmetry. See decision_log.md, Nov 19 2026 entry.
@@ -948,27 +956,6 @@ public class ProfileManager implements Runnable {
             scanSource = regimeAnalysis.volatilitySource();
             measuredVix = scanSource == MarketRegimeDetector.VolatilitySource.VIX;
 
-            // ── Bearish regime persistence clock ──────────────────────────────
-            // Track how long we've been in a bearish regime during market hours.
-            // Inverse ETF entry guard in handleBuy() reads bearishRegimeMarketStart.
-            boolean isBearishRegime = (regime == MarketRegime.STRONG_BEAR || regime == MarketRegime.WEAK_BEAR);
-            if (isBearishRegime && marketHoursFilter.isMarketOpen()) {
-                if (bearishRegimeMarketStart == null) {
-                    bearishRegimeMarketStart = java.time.Instant.now();
-                    logger.info("{} 🐻 Bearish regime ({}) confirmed during market hours — " +
-                        "inverse ETF entries blocked for {}min persistence window",
-                        profilePrefix, regime, config.getBearEntryPersistenceMinutes());
-                }
-            } else if (!isBearishRegime) {
-                if (bearishRegimeMarketStart != null) {
-                    logger.info("{} 🔄 Regime flipped {} → {} — resetting bearish persistence clock",
-                        profilePrefix,
-                        isBearishRegime ? regime : "bearish",
-                        regime);
-                }
-                bearishRegimeMarketStart = null;
-            }
-
             targetSymbols = symbolSelector.selectSymbols(regime);
             logger.debug("{} {}", profilePrefix, regimeAnalysis.getSummary());
 
@@ -986,10 +973,15 @@ public class ProfileManager implements Runnable {
             currentVix = measuredVix ? reading.vix() : 20.0;
             entryRegimeUnknown = !decision.known();
             regime = decision.regime();
-            targetSymbols = Double.isFinite(reading.vix()) ? symbolSelector.selectSymbols(currentVix)
-                    : symbolSelector.selectSymbols(regime);
+            targetSymbols = symbolSelector.selectSymbols(regime);
         }
         
+        boolean bearish = regime == MarketRegime.WEAK_BEAR || regime == MarketRegime.STRONG_BEAR;
+        bearishRegimeMarketStart = bearishStart(bearishRegimeMarketStart, Instant.now(), regime,
+                !entryRegimeUnknown, bearish && marketHoursFilter.isMarketOpen());
+        if (!entryRegimeUnknown && lastRegimeAnalysis != null && lastRegimeAnalysis.regime() != null)
+            observed("RAW_" + lastRegimeAnalysis.regime().name());
+
         // This check precedes symbol analysis. It is not a rejected BUY.
         if (scanSource != null) observed("SOURCE_" + scanSource.name());
         if (!entryRegimeUnknown && regime != null) observed("MODE_" + regime.name());
@@ -2129,6 +2121,7 @@ public class ProfileManager implements Runnable {
                 else buys++;
                 logger.info("{} {} scalp_decision={} reason={} bar_time={}", profilePrefix, symbol,
                     signal.toAction(), signal.reason(), bar.get().timestamp());
+                for (var gate : strategyManager.entryGates()) observed("RULE_" + gate.name());
                 if (signal instanceof TradingSignal.Buy) observed("SCALP_ONLY");
                 if (!(signal instanceof TradingSignal.ScalpBuy scalpBuy)) continue;
                 if (database.hasOpenTrade(symbol, brokerName)) {

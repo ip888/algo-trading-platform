@@ -38,6 +38,16 @@ class MarketRegimeDetectorFreshnessTest {
         detector.setNowSupplier(() -> now);
     }
 
+    @Test void dailySnapshotExpiresAtNewYorkDateBoundary() throws Exception {
+        now = Instant.parse("2021-01-12T04:59:45Z");
+        when(client.getLatestBar("VIX")).thenAnswer(inv -> Optional.of(bar(16, 10)));
+        var first = detector.getCurrentRegime();
+        assertTrue(first.dataAvailable());
+        now = now.plusSeconds(20);
+        assertNotSame(first,detector.getCurrentRegime());
+        verify(client,times(2)).getMarketHistory("SPY",14);
+    }
+
     @Test
     void replayUsesSimulatedTimeAndRefreshesSpikeWithoutReloadingDailyFactors() throws Exception {
         when(client.getLatestBar("VIX")).thenReturn(Optional.of(bar(16, 10)));

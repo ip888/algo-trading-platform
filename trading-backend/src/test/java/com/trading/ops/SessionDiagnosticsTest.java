@@ -284,8 +284,11 @@ class SessionDiagnosticsTest {
         try (var db = new TradeDatabase(dir.resolve("decisions.db").toString())) {
             db.recordEvaluationCycle("alpaca","ALPACA",open,true,4,2,0,0,0,
                 new ScanDetail(open,1,1,0,"SCANNED",
-                    "DEC_MTF_HOLD,DEC_MTF_SELL,DEC_BUY,DEC_MTF_UNAVAILABLE,BUY_REGIME_UNKNOWN,DEC_PRIVATE_VALUE,SHADOW_MIXED_FILTERED_BUY_LIVE_OTHER,SHADOW_PRIVATE_VALUE,RULE_ORB_TREND,PROBE_MACD_NOT_GROWING,RULE_PRIVATE_VALUE"));
+                    "DEC_MTF_HOLD,DEC_MTF_SELL,DEC_BUY,DEC_MTF_UNAVAILABLE,BUY_REGIME_UNKNOWN,DEC_PRIVATE_VALUE,RAW_WEAK_BEAR,MODE_RANGE_BOUND,SHADOW_MIXED_FILTERED_BUY_LIVE_OTHER,SHADOW_PRIVATE_VALUE,RULE_ORB_TREND,PROBE_MACD_NOT_GROWING,RULE_PRIVATE_VALUE"));
             var data = SessionDiagnostics.read(db,"alpaca",open,close,open.plusSeconds(10));
+            assertEquals(Map.of("WEAK_BEAR_TO_RANGE_BOUND",1),data.get("regimeRouting"));
+            assertEquals(Map.of("RANGE_BOUND", Map.of("DEC_MTF_HOLD",1,"DEC_MTF_SELL",1,"DEC_BUY",1,
+                    "DEC_MTF_UNAVAILABLE",1,"RULE_ORB_TREND",1,"PROBE_MACD_NOT_GROWING",1)),data.get("decisionsByRegime"));
             assertEquals(Map.of("ORB_TREND",1),data.get("strategyGates"));
             assertEquals(Map.of("MACD_NOT_GROWING",1),data.get("shadowStrategyGates"));
             assertEquals(Map.of("MIXED_FILTERED_BUY_LIVE_OTHER",1),data.get("mtfShadow"));

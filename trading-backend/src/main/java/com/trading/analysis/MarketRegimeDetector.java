@@ -192,7 +192,9 @@ public class MarketRegimeDetector {
     public synchronized MarketRegimeAnalysis getCurrentRegime() {
         Instant now = nowSupplier.get();
         boolean cached = cachedRegime != null && !now.isBefore(cachedRegime.timestamp)
-            && lastUpdate != null && now.isBefore(lastUpdate.plus(cacheExpiry));
+            && lastUpdate != null && now.isBefore(lastUpdate.plus(cacheExpiry))
+            && lastUpdate.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate()
+                    .equals(now.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate());
         if (cached && now.isBefore(cachedRegime.timestamp.plus(
                 cachedRegime.dataAvailable() ? QUOTE_TTL : RETRY_AFTER))
                 && (cachedRegime.dataAvailable() || invalidVolatilityInput
@@ -203,9 +205,7 @@ public class MarketRegimeDetector {
             return cachedRegime;
         }
 
-        boolean refreshDaily = !cached || !cachedRegime.hasDailyFactors()
-                || !lastUpdate.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate()
-                    .equals(now.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate());
+        boolean refreshDaily = !cached || !cachedRegime.hasDailyFactors();
         volatilityDetail = null;
         cachedRegime = detectRegime(now, refreshDaily);
         if (refreshDaily) {

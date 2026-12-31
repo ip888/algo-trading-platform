@@ -52,6 +52,15 @@ class EntryRegimePolicyTest extends ProfileManagerTestBase {
                 98, 101, 97, 98 + i*.02, 1000L)).toList());
         assertInstanceOf(TradingSignal.Buy.class, strategy.evaluate("ABC", 102, 0, RANGE_BOUND));
         assertEquals("ORB", strategy.getActiveStrategy());
+        var strict = new StrategyManager(client,null,new com.trading.config.Config());
+        strict.setNowSupplier(() -> OPEN.plusSeconds(2700).atZone(ZoneId.of("America/New_York")));
+        for (var regime : MarketRegime.values()) {
+            var result = strict.evaluate("ABC",102,0,regime);
+            if (regime == STRONG_BEAR || regime == WEAK_BEAR || regime == HIGH_VOLATILITY)
+                assertInstanceOf(TradingSignal.Hold.class,result,regime.name());
+            else assertInstanceOf(TradingSignal.Buy.class,result,regime.name());
+            assertInstanceOf(TradingSignal.Sell.class,strict.evaluate("ABC",98,1,regime),regime.name());
+        }
         assertInstanceOf(TradingSignal.Hold.class, strategy.evaluate("ABC", 102, 0, HIGH_VOLATILITY));
         assertInstanceOf(TradingSignal.Sell.class, strategy.evaluate("ABC", 98, 1, HIGH_VOLATILITY));
     }
@@ -63,6 +72,16 @@ class EntryRegimePolicyTest extends ProfileManagerTestBase {
         assertTrue(EntryRegimePolicy.resolve(reading(WEAK_BULL, .4, 19), .6).admits(RANGE_BOUND));
         assertFalse(EntryRegimePolicy.simple(new Observation(VolatilitySource.UNAVAILABLE, Double.NaN)).known());
         assertFalse(EntryRegimePolicy.simple(new Observation(VolatilitySource.VIXY_PROXY, Double.NaN)).admits(STRONG_BEAR));
+    }
+
+    @Test void bearishPersistenceCannotAccumulateOvernightOrThroughUnknownData() {
+        var now = OPEN.plusSeconds(600);
+        assertEquals(OPEN, ProfileManager.bearishStart(OPEN,now,STRONG_BEAR,true,true));
+        assertEquals(now, ProfileManager.bearishStart(OPEN.minusSeconds(86400),now,WEAK_BEAR,true,true));
+        assertEquals(now, ProfileManager.bearishStart(now.plusSeconds(5),now,WEAK_BEAR,true,true));
+        assertNull(ProfileManager.bearishStart(OPEN,now,WEAK_BEAR,false,true));
+        assertNull(ProfileManager.bearishStart(OPEN,now,WEAK_BEAR,true,false));
+        assertNull(ProfileManager.bearishStart(OPEN,now,RANGE_BOUND,true,true));
     }
 
     @Test void regimeChangeAfterSizingOrAdmissionInvalidatesDecision() throws Exception {

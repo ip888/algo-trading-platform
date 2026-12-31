@@ -145,6 +145,7 @@ public final class MomentumStrategy implements TradingStrategy {
         if (!g.priceAboveSMA50()) failing++;
         if (!g.fastAboveSlow()) failing++;
         if (!g.volatilityOK()) failing++;
+        if (g.percentAboveSMA() >= maxAboveSmaPercent) failing++;
         return failing <= 1;
     }
 
@@ -186,28 +187,12 @@ public final class MomentumStrategy implements TradingStrategy {
     private TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty,
                                               List<Double> history, double effectiveMomentumMin,
                                               boolean requireConsistency) {
-        if (history.size() < Math.max(RSI_PERIOD + 1, SMA_PERIOD_MACRO + 5)) {
-            return new TradingSignal.Hold("Insufficient history for Momentum Strategy");
-        }
-
-        double rsi = calculateRSI(history, RSI_PERIOD);
-        double rsiPrev = calculateRSI(history.subList(0, history.size() - 1), RSI_PERIOD);
-        boolean rsiRising = rsi > rsiPrev;
-
-        double momentum = calculateMomentum(history, MOMENTUM_PERIOD);
-        boolean momentumConsistent = !requireConsistency || isMomentumConsistent(history, momentumConfirmationBars);
-
-        double sma20 = calculateSMA(history, SMA_PERIOD);
-        double sma50 = calculateSMA(history, SMA_PERIOD_MACRO);
-        double sma9 = calculateSMA(history, SMA_PERIOD_FAST);
-        boolean priceAboveSMA = currentPrice > sma20;
-        boolean priceAboveSMA50 = currentPrice > sma50;
-        boolean fastAboveSlow = sma9 > sma20; // SMA9 > SMA20 = bullish crossover
-        double percentAboveSMA = ((currentPrice - sma20) / sma20) * 100;
-
-        // Calculate ATR for volatility check
-        double atrPercent = calculateATRPercent(history, ATR_PERIOD, currentPrice);
-        boolean volatilityOK = atrPercent < maxAtrPercent;
+        var gates = computeGates(currentPrice, history, effectiveMomentumMin, requireConsistency);
+        if (!gates.sufficientHistory()) return new TradingSignal.Hold("Insufficient history for Momentum Strategy");
+        double rsi = gates.rsi(), rsiPrev = gates.rsiPrev(), momentum = gates.momentum();
+        double percentAboveSMA = gates.percentAboveSMA(), atrPercent = gates.atrPercent();
+        boolean rsiRising = gates.rsiRising(), momentumConsistent = gates.momentumConsistent();
+        boolean priceAboveSMA50 = gates.priceAboveSMA50(), volatilityOK = gates.volatilityOK();
 
         logger.debug("{} Momentum: Price=${} RSI={}({}) Mom={}%({}) AboveSMA20={}% AboveSMA50={} ATR={}%",
             symbol,
@@ -248,20 +233,7 @@ public final class MomentumStrategy implements TradingStrategy {
                 return new TradingSignal.Hold(String.format("Volatility too high: ATR=%.2f%%", atrPercent));
             }
             
-            boolean rsiInSweetSpot = rsi >= rsiBuyMin && rsi <= rsiBuyMax;
-            boolean hasPositiveMomentum = momentum >= effectiveMomentumMin;
-            
-            // ENTRY: Require ALL conditions
-            // 1. RSI in sweet spot AND rising
-            // 2. Momentum positive AND consistent
-            // 3. Price above SMA20 AND SMA50 (macro trend must be up)
-            // 4. SMA9 > SMA20 (trend confirmation)
-            // 5. Not too far above SMA (avoid chasing)
-            if (rsiInSweetSpot && rsiRising &&
-                hasPositiveMomentum && momentumConsistent &&
-                priceAboveSMA && priceAboveSMA50 && fastAboveSlow &&
-                percentAboveSMA < maxAboveSmaPercent) { // Don't buy if already too far above SMA
-                
+            if (gates.wouldBuy()) {
                 String reason = String.format("Momentum Buy: RSI=%.1f↑, Mom=+%.2f%% (consistent), %.1f%% above SMA", 
                     rsi, momentum * 100, percentAboveSMA);
                 logger.info("{}: BUY signal - {}", symbol, reason);
@@ -269,19 +241,11 @@ public final class MomentumStrategy implements TradingStrategy {
             }
             
             // Log why we're not entering
-            if (rsiInSweetSpot && hasPositiveMomentum) {
-                if (!rsiRising) {
-                    logger.debug("{}: No entry - RSI not rising ({}→{})", symbol, rsiPrev, rsi);
-                } else if (!momentumConsistent) {
-                    logger.debug("{}: No entry - Momentum not consistent", symbol);
-                } else if (!priceAboveSMA50) {
-                    logger.debug("{}: No entry - Price below 50-SMA (macro downtrend)", symbol);
-                } else if (!fastAboveSlow) {
-                    logger.debug("{}: No entry - SMA9 < SMA20 (bearish)", symbol);
-                } else if (percentAboveSMA >= maxAboveSmaPercent) {
-                    logger.debug("{}: No entry - Too far above SMA ({}%)", symbol, percentAboveSMA);
-                }
-            }
+            String gate = !gates.rsiInSweetSpot() ? "RSI range" : !rsiRising ? "RSI direction"
+                    : !gates.hasPositiveMomentum() ? "return" : !momentumConsistent ? "consistency"
+                    : !gates.priceAboveSMA20() || !priceAboveSMA50 || !gates.fastAboveSlow()
+                    ? "trend" : "extension";
+            return new TradingSignal.Hold("Momentum gate " + gate);
         }
 
         return new TradingSignal.Hold(String.format("Waiting: RSI=%.1f%s, Mom=%.2f%%", 
@@ -296,7 +260,7 @@ public final class MomentumStrategy implements TradingStrategy {
         
         for (int i = 0; i < bars; i++) {
             int endIdx = history.size() - i;
-            int startIdx = endIdx - MOMENTUM_PERIOD;
+            int startIdx = endIdx - 1 - MOMENTUM_PERIOD;
             if (startIdx < 0) return false;
             
             double current = history.get(endIdx - 1);
@@ -336,9 +300,9 @@ public final class MomentumStrategy implements TradingStrategy {
     }
 
     private double calculateMomentum(List<Double> history, int period) {
-        if (history.size() < period) return 0.0;
+        if (history.size() <= period) return 0.0;
         double current = history.get(history.size() - 1);
-        double past = history.get(history.size() - period);
+        double past = history.get(history.size() - 1 - period);
         return (current - past) / past;
     }
 

@@ -33,7 +33,7 @@ class MarketRegimeDetectorFreshnessTest {
         when(config.getRegimeVolumePeriod()).thenReturn(3);
         when(config.getRegimeUpdateIntervalMinutes()).thenReturn(15);
         when(client.getMarketHistory(anyString(), anyInt())).thenReturn(
-            List.of(bar(10, 500), bar(11, 400), bar(12, 300), bar(13, 200), bar(14, 100)));
+            java.util.stream.IntStream.range(0, 8).mapToObj(i -> bar(7+i, (8-i)*86400L)).toList());
         detector = new MarketRegimeDetector(client, config, null, sidecar);
         detector.setNowSupplier(() -> now);
     }
@@ -92,7 +92,7 @@ class MarketRegimeDetectorFreshnessTest {
         assertFalse(detector.getCurrentRegime().dataAvailable());
         now = now.plusSeconds(60);
         when(client.getMarketHistory("SPY", 14)).thenReturn(
-            List.of(bar(10, 500), bar(11, 400), bar(12, 300), bar(13, 200), bar(14, 100)));
+            java.util.stream.IntStream.range(0, 8).mapToObj(i -> bar(7+i, (8-i)*86400L)).toList());
         assertTrue(detector.getCurrentRegime().dataAvailable());
     }
 
@@ -169,6 +169,7 @@ class MarketRegimeDetectorFreshnessTest {
         when(config.getRegimeMALong()).thenReturn(14);
         when(config.getRegimeVolumePeriod()).thenReturn(3);
         when(config.getRegimeUpdateIntervalMinutes()).thenReturn(15);
+        when(client.getMarketHistory(anyString(), eq(8))).thenReturn(days.subList(7,15));
         when(client.getMarketHistory("SPY", 24)).thenReturn(days);
         detector = new MarketRegimeDetector(client, config, null, sidecar);
         detector.setNowSupplier(() -> now);

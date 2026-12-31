@@ -47,6 +47,18 @@ public final class StrategyManager {
     // one, which would just be adding an untested parameter dressed up as a signal.
     private double lastSignalConfidence = 0.5;
     private double latestVix = 20.0;
+    private final java.util.EnumSet<StrategyGate> gates = java.util.EnumSet.noneOf(StrategyGate.class);
+    public java.util.Set<StrategyGate> entryGates() { return java.util.Set.copyOf(gates); }
+    public java.util.Set<StrategyGate> shadowGates() {
+        return lastAudit == null || auditOnly == null || lastAudit.route() == MtfEntryAudit.Route.UNAVAILABLE
+                ? java.util.Set.of() : auditOnly.entryGates();
+    }
+
+    private TradingSignal trace(StrategyGate.Family family, TradingSignal signal) {
+        gates.add(StrategyGate.classify(family, signal));
+        return signal;
+    }
+
     private StrategyManager auditOnly;
     private MtfEntryAudit.Observation lastAudit;
     public MtfEntryAudit.Observation lastMtfAudit() { return lastAudit; }
@@ -122,6 +134,7 @@ public final class StrategyManager {
      */
     public TradingSignal evaluate(String symbol, double currentPrice, double positionQty,
                                  MarketRegime regime) {
+        gates.clear();
         lastAudit = null;
         if (auditOnly != null && (positionQty != 0 || regime != MarketRegime.WEAK_BULL))
             auditOnly.weakBullDeferral.remove(symbol);
@@ -149,7 +162,15 @@ public final class StrategyManager {
                     // A SELL must remain independent of daily data and volume checks.
                     if (orbSignal instanceof TradingSignal.Buy) {
                         var veto = breakoutVeto(symbol, currentPrice);
-                        if (veto != null) return veto;
+                        if (veto != null) {
+                            gates.add(switch (veto.reason()) {
+                                case "ORB: downtrend" -> StrategyGate.ORB_TREND;
+                                case "ORB: low volume" -> StrategyGate.ORB_VOLUME;
+                                case "ORB: intraday decline" -> StrategyGate.ORB_INTRADAY;
+                                default -> StrategyGate.ORB_OTHER;
+                            });
+                            return veto;
+                        }
                         if (!orbStrategy.isActiveWindow() || !orbStrategy.hasLevel(symbol))
                             return new TradingSignal.Hold("ORB: entry window expired");
                     }
@@ -319,6 +340,7 @@ public final class StrategyManager {
                 return;
             }
             if (auditOnly == null) auditOnly = new StrategyManager(null, null, config);
+            auditOnly.gates.clear();
             auditOnly.latestVix = latestVix;
             auditOnly.currentRegime = regime;
             auditOnly.activeStrategy = "None";
@@ -347,7 +369,10 @@ public final class StrategyManager {
                 : lastDaily.atZone(java.time.ZoneId.of("America/New_York")).toLocalDate().toEpochDay();
         var signal = evaluateWithHistory(symbol, currentPrice, positionQty, closes, regime, highMtfBuy, session);
 
-        if (signal instanceof TradingSignal.Buy && !isMeanReversion) {
+        // A MACD fallback on a range asset must still pass directional guards.
+        // Preserve the existing stricter guards on momentum names.
+        boolean rangeDip = isMeanReversion && activeStrategy.equals("Mean Reversion");
+        if (signal instanceof TradingSignal.Buy && !rangeDip) {
             // 1. Block if price is in a short-term or medium-term downtrend
             if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
                 logger.info("{}: Blocked {} BUY — downtrend detected", symbol, activeStrategy);
@@ -449,13 +474,13 @@ public final class StrategyManager {
                 if (isMomentumAsset) {
                     // Momentum assets in strong bull: Use Momentum Strategy (buy strength)
                     activeStrategy = "Momentum (Strong Bull)";
-                    var momSig = momentumStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history);
+                    var momSig = trace(StrategyGate.Family.MOMENTUM, momentumStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history));
                     if (!(momSig instanceof TradingSignal.Hold)) yield momSig;
                     // Momentum said HOLD — RSI is likely above 65 in an extended bull run.
                     // In STRONG_BULL, RSI 65-72 is normal continuation; fall back to MACD.
                     activeStrategy = "MACD Trend (Strong Bull, Mom Fallback)";
                     var macdFallback = rsiFilteredBuy(
-                        macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.0),
+                        trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.0)),
                         history, symbol, positionQty, 72.0);
                     if (!(macdFallback instanceof TradingSignal.Hold)) yield macdFallback;
                     // Last resort: high-confidence MTF with price above SMA-20 and RSI in range.
@@ -487,7 +512,7 @@ public final class StrategyManager {
                     // Regular assets: MACD Trend Following, gated by RSI to prevent extended entries
                     activeStrategy = "MACD Trend";
                     var macdSig = rsiFilteredBuy(
-                        macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history),
+                        trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history)),
                         history, symbol, positionQty);
                     if (!(macdSig instanceof TradingSignal.Hold)) yield macdSig;
 
@@ -520,7 +545,7 @@ public final class StrategyManager {
                 }
                 // Already holding: use MACD to find the best exit
                 activeStrategy = "MACD Exit (Strong Bear)";
-                yield macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history);
+                yield trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history));
             }
             case WEAK_BULL -> {
                 // In a weak bull market, Momentum strategy fires first for ALL symbols.
@@ -530,7 +555,7 @@ public final class StrategyManager {
                 // Momentum's RSI, SMA, and 3-bar consistency checks naturally filter bad setups;
                 // MACD is the fallback when Momentum says HOLD.
                 activeStrategy = "Momentum (Weak Bull)";
-                var momSignal = momentumStrategy.evaluateWeakBull(symbol, currentPrice, positionQty, history);
+                var momSignal = trace(StrategyGate.Family.MOMENTUM, momentumStrategy.evaluateWeakBull(symbol, currentPrice, positionQty, history));
                 if (!(momSignal instanceof TradingSignal.Hold)) {
                     weakBullDeferral.remove(symbol);
                     yield momSignal;
@@ -573,7 +598,7 @@ public final class StrategyManager {
                 if (!macdEntryDisabled) {
                     activeStrategy = isMomentumAsset ? "MACD Trend (Weak Bull, Mom Fallback)" : "MACD Trend (Weak Bull)";
                     var macdSignal = rsiFilteredBuy(
-                        macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.0),
+                        trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.0)),
                         history, symbol, positionQty, 70.0);
                     if (!(macdSignal instanceof TradingSignal.Hold)) yield macdSignal;
                 }
@@ -631,9 +656,10 @@ public final class StrategyManager {
                     double currentVix = latestVix > 0 ? latestVix : 20.0;
                     double inverseEtfThreshold = currentVix < 16.0 ? 0.10 : 0.20;
                     activeStrategy = "MACD (Inverse ETF, Weak Bear)";
-                    yield macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, inverseEtfThreshold);
+                    yield trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, inverseEtfThreshold));
                 }
                 if (config != null && config.isRegimeStrictRoutingEnabled() && positionQty == 0 && !isMomentumAsset) {
+                    gates.add(StrategyGate.WEAK_BEAR_STRICT);
                     activeStrategy = "Bear Block (Weak Bear, strict)";
                     yield new TradingSignal.Hold("WEAK_BEAR strict — no new longs on non-momentum asset");
                 }
@@ -650,7 +676,7 @@ public final class StrategyManager {
                 activeStrategy = useRelaxed
                     ? (isSafeHaven ? "MACD (Safe Haven, Weak Bear)" : "MACD (MTF-Confirmed, Weak Bear)")
                     : "MACD Trend (Weak Bear)";
-                yield macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, weakBearThreshold);
+                yield trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, weakBearThreshold));
             }
             case RANGE_BOUND -> {
                 // ── Strategy competition in RANGE_BOUND ─────────────────────────
@@ -663,7 +689,7 @@ public final class StrategyManager {
                     double rangeBoundThreshold = latestVix < 15.0 ? 0.12 : 0.20;
                     activeStrategy = "MACD Trend (Range, Momentum Asset)";
                     var macdSignal = rsiFilteredBuy(
-                        macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, rangeBoundThreshold),
+                        trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, rangeBoundThreshold)),
                         history, symbol, positionQty);
                     if (!(macdSignal instanceof TradingSignal.Hold)) yield macdSignal;
 
@@ -672,11 +698,11 @@ public final class StrategyManager {
                     // is tradeable even on a normally-trending name (NVDA/GLD/XLE all
                     // mean-revert within their longer-term uptrends during flat markets).
                     activeStrategy = "Mean Reversion (Range, Fallback)";
-                    yield meanReversionStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history);
+                    yield trace(StrategyGate.Family.MEAN, meanReversionStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history));
                 }
                 // Non-momentum assets: Mean Reversion first (sideways oscillation is their regime).
                 activeStrategy = "Mean Reversion";
-                var mrSignal = meanReversionStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history);
+                var mrSignal = trace(StrategyGate.Family.MEAN, meanReversionStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history));
                 if (!(mrSignal instanceof TradingSignal.Hold)) yield mrSignal;
 
                 // Mean reversion not at lower band — try MACD trend as second strategy.
@@ -685,7 +711,7 @@ public final class StrategyManager {
                 // but the 0.20 threshold is too strict in a calm low-VIX market.
                 activeStrategy = "MACD Trend (Range, Fallback)";
                 yield rsiFilteredBuy(
-                    macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.15),
+                    trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, 0.15)),
                     history, symbol, positionQty);
             }
             case HIGH_VOLATILITY -> {
@@ -694,7 +720,7 @@ public final class StrategyManager {
                 // If holding a position, use MACD to detect exits. Otherwise block new entries.
                 activeStrategy = "MACD Exit Only (HighVol)";
                 if (positionQty > 0) {
-                    yield macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history);
+                    yield trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history));
                 }
                 yield new TradingSignal.Hold("High volatility — no new entries");
             }

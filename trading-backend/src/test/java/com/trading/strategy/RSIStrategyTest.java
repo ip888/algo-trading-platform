@@ -56,10 +56,8 @@ class RSIStrategyTest {
         @DisplayName("returns 50.0 for flat prices (no change)")
         void flatPrices() {
             List<Double> prices = Collections.nCopies(30, 100.0);
-            // All changes are 0 → avgGain=0, avgLoss=0 → returns 100.0 (no losses)
             double rsi = RSIStrategy.calculateRSI(prices, 14);
-            // With 0 avgLoss, RS is infinite → RSI = 100
-            assertEquals(100.0, rsi);
+            assertEquals(50.0, rsi);
         }
     }
 

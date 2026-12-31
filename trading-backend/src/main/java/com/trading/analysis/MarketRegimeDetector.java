@@ -243,9 +243,14 @@ public class MarketRegimeDetector {
 
     private MarketRegimeAnalysis detectRegime(Instant now, boolean refreshDaily) {
         try {
-            TrendAnalysis trend = refreshDaily ? analyzeTrend("SPY") : cachedRegime.trend;
-            VolumeAnalysis volume = refreshDaily ? analyzeVolume("SPY") : cachedRegime.volume;
-            BreadthAnalysis breadth = refreshDaily ? analyzeBreadth() : cachedRegime.breadth;
+            // One completed SPY snapshot for all daily factors and the realized-risk screen.
+            List<Bar> daily = refreshDaily ? DecisionCycle.completed(client.getMarketHistory("SPY",
+                    Math.max(config.getRegimeMALong()+10, config.getRegimeVolumePeriod()+2)), "1Day", now)
+                    : List.of();
+            if (refreshDaily) spyDaily = SpyVolatility.completedHistory(daily, now);
+            TrendAnalysis trend = refreshDaily ? analyzeTrend(daily) : cachedRegime.trend;
+            VolumeAnalysis volume = refreshDaily ? analyzeVolume(daily) : cachedRegime.volume;
+            BreadthAnalysis breadth = refreshDaily ? analyzeBreadth(daily, now) : cachedRegime.breadth;
 
             VolatilitySource source = refreshVolatility(now);
             // Only the index can satisfy absolute VIX thresholds. The ETF price
@@ -310,16 +315,11 @@ public class MarketRegimeDetector {
     /**
      * Analyze trend using 50/200 day moving averages
      */
-    private TrendAnalysis analyzeTrend(String symbol) throws Exception {
+    private TrendAnalysis analyzeTrend(List<Bar> bars) {
         int shortPeriod = config.getRegimeMAShort();
         int longPeriod = config.getRegimeMALong();
-        
-        // Get historical bars (need enough for 200-day MA)
-        var bars = client.getMarketHistory(symbol, longPeriod + 10);
-        // Reuse the same as-of daily sample as the trend. No extra history fetch.
-        spyDaily = SpyVolatility.completedHistory(bars, nowSupplier.get());
-        
-        if (bars.size() < longPeriod) {
+        if (shortPeriod <= 0 || longPeriod <= shortPeriod || bars.size() < longPeriod
+                || bars.stream().anyMatch(b -> !Double.isFinite(b.close()) || b.close() <= 0)) {
             logger.warn("Insufficient bars for MA calculation: {} (need {})", bars.size(), longPeriod);
             return new TrendAnalysis(TrendDirection.NEUTRAL, 0.5, 0, 0, 0, false, false);
         }
@@ -333,8 +333,8 @@ public class MarketRegimeDetector {
         double prevMA50 = calculateMA(bars.subList(0, bars.size() - 1), shortPeriod);
         double prevMA200 = calculateMA(bars.subList(0, bars.size() - 1), longPeriod);
         
-        boolean goldenCross = ma50 > ma200 && prevMA50 <= prevMA200;
-        boolean deathCross = ma50 < ma200 && prevMA50 >= prevMA200;
+        boolean goldenCross = bars.size() > longPeriod && ma50 > ma200 && prevMA50 <= prevMA200;
+        boolean deathCross = bars.size() > longPeriod && ma50 < ma200 && prevMA50 >= prevMA200;
         
         // Determine trend direction and strength
         TrendDirection direction;
@@ -373,24 +373,17 @@ public class MarketRegimeDetector {
     /**
      * Analyze volume trends
      */
-    private VolumeAnalysis analyzeVolume(String symbol) throws Exception {
-        int volumePeriod = config.getRegimeVolumePeriod();
-        
-        // Get recent bars
-        var bars = client.getMarketHistory(symbol, volumePeriod + 5);
-        
-        if (bars.size() < volumePeriod) {
+    private VolumeAnalysis analyzeVolume(List<Bar> bars) {
+        int period = config.getRegimeVolumePeriod();
+        int last = bars.size()-1;
+        if (period < 1 || last < period || bars.get(last).volume() <= 0)
             return new VolumeAnalysis(VolumeTrend.STABLE, 0, 0, 1.0);
-        }
-        
-        // Calculate average volume
-        double avgVolume = bars.stream()
-            .limit(volumePeriod)
-            .mapToDouble(bar -> bar.volume())
-            .average()
-            .orElse(0);
-        
-        double currentVolume = bars.get(bars.size() - 1).volume();
+        // Compare the latest settled volume with the immediately preceding N sessions.
+        var window = bars.subList(last-period,last);
+        if (window.stream().anyMatch(b -> b.volume() <= 0))
+            return new VolumeAnalysis(VolumeTrend.STABLE, 0, 0, 1.0);
+        double avgVolume = window.stream().mapToDouble(Bar::volume).average().orElseThrow();
+        double currentVolume = bars.get(last).volume();
         double volumeRatio = currentVolume / avgVolume;
         
         // Determine trend
@@ -419,7 +412,9 @@ public class MarketRegimeDetector {
      * A symbol is "advancing" if it is up over the past week. This is a trend signal, not
      * a single-day noise check, and it's immune to stale intraday quotes from the IEX feed.
      */
-    private BreadthAnalysis analyzeBreadth() {
+    private BreadthAnalysis analyzeBreadth(List<Bar> daily, Instant now) {
+        if (daily.size() < 6) return new BreadthAnalysis(.5,0,0,.5);
+        var reference = daily.subList(daily.size()-6, daily.size());
         // 8 independent SPDR sector ETFs — truly cross-sector breadth.
         // SPY/QQQ/IWM/DIA removed: all are broad-market and move identically, so 4/8 "advancing"
         // when they all rise was guaranteed regardless of real sector divergence. With independent
@@ -428,23 +423,31 @@ public class MarketRegimeDetector {
         var symbols = List.of("XLK", "XLF", "XLE", "XLV", "XLI", "XLC", "XLU", "XLB");
         int advancing = 0;
         int declining = 0;
+        int unchanged = 0;
 
         for (String sym : symbols) {
             try {
-                var bars = client.getMarketHistory(sym, 6); // 6 daily bars
-                if (bars.size() < 2) continue;
-                double recent = bars.get(bars.size() - 1).close();
-                double older  = bars.get(0).close();
+                var bars = DecisionCycle.completed(client.getMarketHistory(sym, 8), "1Day", now);
+                if (bars.size() < 6) continue;
+                var window = bars.subList(bars.size()-6,bars.size());
+                boolean sameSessions = true;
+                for (int i=0;i<6;i++) {
+                    if (!window.get(i).timestamp().equals(reference.get(i).timestamp())) sameSessions = false;
+                }
+                if (!sameSessions) continue;
+                double recent = window.getLast().close();
+                double older = window.getFirst().close();
                 if (!Double.isFinite(recent) || !Double.isFinite(older) || recent <= 0 || older <= 0) continue;
                 if (recent > older) advancing++;
-                else declining++;
+                else if (recent < older) declining++;
+                else unchanged++;
             } catch (Exception e) {
                 logger.debug("Breadth fetch failed for {}: {}", sym, e.getMessage());
             }
         }
 
-        int total = advancing + declining;
-        double adRatio  = total > 0 ? (double) advancing / total : 0.5;
+        int total = advancing + declining + unchanged;
+        double adRatio  = total > 0 ? (advancing + 0.5 * unchanged) / total : 0.5;
         double strength = adRatio;
 
         logger.debug("Breadth: {}% (A/D: {}/{})", String.format("%.0f", strength * 100), advancing, declining);

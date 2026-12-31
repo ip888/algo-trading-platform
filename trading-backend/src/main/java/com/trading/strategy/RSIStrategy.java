@@ -115,7 +115,7 @@ public final class RSIStrategy implements TradingStrategy {
             avgLoss = (avgLoss * (period - 1) + loss) / period;
         }
 
-        if (avgLoss == 0.0) return 100.0;
+        if (avgLoss == 0.0) return avgGain == 0.0 ? 50.0 : 100.0;
         double rs = avgGain / avgLoss;
         return 100.0 - (100.0 / (1.0 + rs));
     }

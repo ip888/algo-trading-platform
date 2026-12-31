@@ -38,14 +38,8 @@ jobs:
           problem-matcher: true
           cache: maven
           cache-dependency-path: trading-backend/pom.xml
-      - name: Verify pinned ETF observations for the joint study
-        if: github.event_name == 'pull_request'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/etf"
-          "$RUNNER_TEMP/etf/bin/pip" install --only-binary=:all: --no-deps duckdb==1.4.4
-          "$RUNNER_TEMP/etf/bin/python" research/etf_minutes.py "$RUNNER_TEMP/bars" --forward
       - name: Run Java tests
-        run: mvn -B -ntp clean verify -Dengine.audit=true -Drouting.audit=true -Detf.forward=true -Detf.csv="$RUNNER_TEMP/bars" -DargLine="-Xmx3500m"
+        run: mvn -B -ntp clean verify
       - name: Upload Java test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

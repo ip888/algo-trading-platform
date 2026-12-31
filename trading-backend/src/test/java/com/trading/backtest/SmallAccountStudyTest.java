@@ -104,8 +104,18 @@ class SmallAccountStudyTest {
             }
             // Validation and test are always reported for the baseline. If selection
             // lacks support there is no replacement winner on those periods.
-            var policies = p==Period.FIT ? grid : chosen==null || chosen.equals(BASE)
-                    ? List.of(BASE) : List.of(BASE,chosen);
+            // Post-selection attribution only. Cross each locked leg with the baseline.
+            // These controls never participate in selection or the promotion decision.
+            var policies=new LinkedHashSet<Pair>();
+            if (p==Period.FIT) policies.addAll(grid);
+            else {
+                policies.add(BASE);
+                if (chosen!=null) {
+                    policies.add(chosen);
+                    policies.add(new Pair(BASE.entry(),chosen.exit()));
+                    policies.add(new Pair(chosen.entry(),BASE.exit()));
+                }
+            }
             for (int capital:CAPITALS) for (int bps:COSTS) for (Pair policy:policies) {
                 var book=results.book(p,capital,bps,policy);
                 var tier=CapitalTierManager.getParameters(book.cash);
@@ -130,6 +140,9 @@ class SmallAccountStudyTest {
             }
         }
         System.out.println("ETF23_DATA "+coverage);
+        boolean eligible=chosen!=null;
+        if (chosen!=null) for(var stage:Period.values()) eligible &= results.passes(stage,chosen);
+        System.out.println("ETF23_PROMOTION "+(eligible ? "REVIEW" : "RETAIN_BASELINE"));
         for (var e:results.books.entrySet()) {
             Key k=e.getKey();
             Book b=e.getValue();

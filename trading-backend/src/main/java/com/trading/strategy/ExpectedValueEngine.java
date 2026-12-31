@@ -12,8 +12,23 @@ public final class ExpectedValueEngine {
     private static final ZoneId ET = ZoneId.of("America/New_York");
     private static final Pattern MODE = Pattern.compile("(?:^|[|\\s])regime=([A-Z_]+)(?=\\s|\\||$)");
     private static final Set<String> E2 = Set.of("E2_MEAN_REVERSION","E2_MOMENTUM","E2_TREND","E2_ORB");
+    // Opening bracket from the immutable reason. The current DB stop can be a trailing amendment.
+    private static final Pattern LEVELS = Pattern.compile(
+            "(?:^|\\s)sl=([0-9]{1,9}[.,][0-9]{2})\\s+tp=([0-9]{1,9}[.,][0-9]{2})(?=\\s|$)");
+    private final Map<String,Stats> brackets;
     private final Map<String,Stats> groups;
-    private ExpectedValueEngine(Map<String,Stats> groups) { this.groups = Map.copyOf(groups); }
+    private ExpectedValueEngine(Map<String,Stats> groups,Map<String,Stats> brackets) {
+        this.groups = Map.copyOf(groups);
+        this.brackets = Map.copyOf(brackets);
+    }
+
+    /** Bucket each distance to the nearest ten basis points to absorb penny rounding. */
+    private static String bracket(String family, double price, double stop, double target) {
+        if (!(0<stop && stop<price && price<target && Double.isFinite(target))) return null;
+        long sl=Math.round((1-stop/price)*1000), tp=Math.round((target/price-1)*1000);
+        if (sl==0 || tp==0 || tp>1000) return null;
+        return family+" SL"+(10*sl)+" TP"+(10*tp);
+    }
 
     private static String family(String raw) {
         String tag = raw.strip().toUpperCase(Locale.ROOT).split(" +\\(",2)[0];
@@ -77,9 +92,18 @@ public final class ExpectedValueEngine {
 
     public static ExpectedValueEngine before(Collection<TradeRow> history, Instant exclusive) {
         Map<String,Stats> groups = new TreeMap<>();
-        for (var t:history) if (t.exitTime()!=null && t.exitTime().isBefore(exclusive))
-            groups.computeIfAbsent(group(t), k->new Stats()).record(t);
-        return new ExpectedValueEngine(groups);
+        Map<String,Stats> brackets = new TreeMap<>();
+        for (var t:history) if (t.exitTime()!=null && t.exitTime().isBefore(exclusive)) {
+            String family=group(t);
+            groups.computeIfAbsent(family, k->new Stats()).record(t);
+            var match=LEVELS.matcher(Objects.toString(t.entryReason(),""));
+            if (!family.contains("UNKNOWN") && match.find()) {
+                String key=bracket(family,t.entryPrice(),Double.parseDouble(match.group(1).replace(',','.')),
+                        Double.parseDouble(match.group(2).replace(',','.')));
+                if (key!=null) brackets.computeIfAbsent(key,k->new Stats()).record(t);
+            }
+        }
+        return new ExpectedValueEngine(groups,brackets);
     }
 
     public record Estimate(String group, int trades, int sessions, boolean supported,
@@ -87,7 +111,17 @@ public final class ExpectedValueEngine {
 
     public Optional<Estimate> estimate(String source, MarketRegime mode, double notional, double extraBps) {
         String group = key(source,mode);
-        Stats s = groups.get(group);
+        return estimate(group,groups.get(group),notional,extraBps);
+    }
+
+    public Optional<Estimate> matched(String source,MarketRegime mode,double price,double stop,double target,
+                                      double shares,double extraBps) {
+        String k=bracket(key(source,mode),price,stop,target);
+        if (k==null || !(shares>0 && Double.isFinite(shares))) return Optional.empty();
+        return estimate(k,brackets.get(k),price*shares,extraBps);
+    }
+
+    private static Optional<Estimate> estimate(String group,Stats s,double notional,double extraBps) {
         if (group.contains("UNKNOWN") || s==null || s.n==0 || !(notional>0 && Double.isFinite(notional)
                 && extraBps>=0 && extraBps<10000)) return Optional.empty();
         double net = s.net(extraBps);
@@ -114,6 +148,13 @@ public final class ExpectedValueEngine {
                 if (s.wins>0) row.put("meanWinBps",s.positive/s.wins);
                 if (s.losses>0) row.put("meanLossBps",s.negative/s.losses);
             }
+            var byBracket=new TreeMap<String,Object>();
+            brackets.forEach((name,sample)->{
+                if (name.startsWith(key+" ") && sample.n>0)
+                    byBracket.put(name.substring(key.length()+1),Map.of("trades",sample.n,
+                            "fillPnlUsd",sample.pnl,"meanAfter10Bps",sample.net(10),"meanAfter20Bps",sample.net(20)));
+            });
+            if (!byBracket.isEmpty()) row.put("openingBracketBps",byBracket);
             table.put(key,row);
         });
         return table;

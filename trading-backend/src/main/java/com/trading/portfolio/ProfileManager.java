@@ -462,10 +462,14 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private void observeExpectancy(String symbol, MarketRegime regime, double price, double quantity,
-                                   double stop, double target) {
+    private void observeExpectancy(String symbol, MarketRegime regime, double reference, Double limit, double quantity,
+                                   double rawStop, double rawTarget) {
         if (testSimulator!=null) return;
         try {
+            double price = limit==null ? reference : BigDecimal.valueOf(limit)
+                    .setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
+            double stop = BigDecimal.valueOf(rawStop).setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
+            double target = BigDecimal.valueOf(rawTarget).setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
             var pick = engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
             if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
                     && price>stop && stop>0 && target>price) {
@@ -476,9 +480,23 @@ public class ProfileManager implements Runnable {
                 logger.info("EXIT_COMPARISON symbol={} stop={} target={} range={} candidateStop={} candidateTarget={}",
                         symbol,stop,target,pick.rangeFraction(),alternative.stop(),alternative.target());
             }
-            if (expectancy==null) { observed("EV_UNAVAILABLE"); return; }
             String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
             double friction = config.getEngineFrictionBps();
+            var payoff = com.trading.strategy.SmallAccountEngine.payoff(price,stop,target,quantity,friction);
+            if (payoff.isPresent()) {
+                var x = payoff.get();
+                logger.info("ENTRY_BRACKET symbol={} group={} shares={} riskUsd={} rewardUsd={} breakEvenWinRate={}",
+                        symbol,ExpectedValueEngine.key(source,regime),quantity,
+                        x.riskUsd(),x.rewardUsd(),x.breakEvenWinRate());
+            } else observed("EV_NO_NET_TARGET");
+            if (expectancy==null) { observed("EV_UNAVAILABLE"); return; }
+            var comparable = expectancy.matched(source,regime,price,stop,target,quantity,friction);
+            if (comparable.isPresent()) {
+                var m=comparable.get();
+                logger.info("BRACKET_EV symbol={} group={} n={} days={} supported={} netBps={} usd={}",
+                        symbol,m.group(),m.trades(),m.sessions(),m.supported(),m.netBps(),m.dollars());
+                observed(m.supported() ? "EV_MATCHED" : "EV_MATCH_SPARSE");
+            } else observed("EV_NO_MATCH");
             var estimate = expectancy.estimate(source,regime,price*quantity,friction);
             if (estimate.isEmpty()) { observed("EV_NO_HISTORY"); return; }
             var e = estimate.get();
@@ -2687,8 +2705,8 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
-            observeExpectancy(symbol,regime,entryLimitPrice!=null ? entryLimitPrice : currentPrice,
-                    positionSize,stopLoss,takeProfit);
+            // Diagnostic values use the bracket's wire precision. Do not change quantity or levels.
+            observeExpectancy(symbol,regime,currentPrice,entryLimitPrice,positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");

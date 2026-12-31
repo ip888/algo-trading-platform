@@ -44,4 +44,24 @@ class ExpectedValueEngineTest {
         assertTrue(legacy.estimate("MACD",RANGE_BOUND,100,10).isEmpty());
         assertEquals(1,legacy.report().get("MACD@RANGE_BOUND").get("excluded"));
     }
+
+    @Test void matchesOnlyTheInitialBracketAndDoesNotBorrowResultsWhenMissing() {
+        var history=new ArrayList<TradeRow>();
+        int id=0;
+        for (var details:List.of(" sl=99.00 tp=101.50"," sl=99,01 tp=101,49"," sl=99.00 tp=101.00",
+                " sl=100.00 tp=101.50"," sl=bad tp=101.50","")) {
+            history.add(new TradeRow(++id,"X","MACD",CUT.minusSeconds(600),CUT.minusSeconds(1),
+                    100,101,1,1,"target","MACD | "+TAG+" | regime=RANGE_BOUND"+details));
+        }
+        var e=ExpectedValueEngine.before(history,CUT);
+        var a=e.matched(TAG,RANGE_BOUND,50,49.50,50.75,2,10).orElseThrow();
+        assertEquals(2,a.trades());
+        assertEquals(.8995,a.dollars(),1e-8);
+        assertFalse(a.supported());
+        assertEquals(1,e.matched(TAG,RANGE_BOUND,100,99,101,1,10).orElseThrow().trades());
+        assertEquals(6,e.estimate(TAG,RANGE_BOUND,100,10).orElseThrow().trades());
+        assertTrue(e.matched(TAG,RANGE_BOUND,100,99,102,1,10).isEmpty());
+        assertTrue(e.matched(TAG,WEAK_BEAR,100,99,101.5,1,10).isEmpty());
+        assertTrue(e.report().get(a.group().split(" SL")[0]).containsKey("openingBracketBps"));
+    }
 }

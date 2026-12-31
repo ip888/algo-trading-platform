@@ -27,6 +27,10 @@ def extract(db, out, tmp, month):
                     f"{BASE}/ohlcv_{month}.parquet"], check=True)
     with local.open("rb") as f:
         digest = hashlib.file_digest(f,"sha256").hexdigest()
+    expected = {m:h for h,m in (line.split() for line in
+                pathlib.Path(__file__).with_name("etf_months.sha256").read_text().splitlines())}
+    if digest != expected[month]:
+        raise ValueError("Archive hash mismatch for "+month)
     print("ETF23_INPUT", month, local.stat().st_size, digest, flush=True)
     # Cast to UTC wall clock first. No use of future high, low or close for filtering signals.
     rows = db.execute("""

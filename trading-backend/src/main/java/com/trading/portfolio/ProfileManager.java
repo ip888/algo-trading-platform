@@ -1915,7 +1915,7 @@ public class ProfileManager implements Runnable {
         var signal = entryCycle != null && currentPosition.isEmpty()
                 ? entryCycle.signal(() -> {
                     var base = strategyManager.evaluate(symbol, currentPrice, qty, regime);
-                    if (engineSnapshot == null || engineUniverse == null) return base;
+                    if (testSimulator != null || engineUniverse == null) return base;
                     var pick = engineUniverse.take(engineSnapshot,symbol,regime,entryCycle.through());
                     return strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
                 })

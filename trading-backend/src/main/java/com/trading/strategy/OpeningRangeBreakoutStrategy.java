@@ -151,9 +151,17 @@ public class OpeningRangeBreakoutStrategy {
         levels.clear();
     }
 
+    /** Explicit offline data contract. Live clients always require thirty valid one-minute bars. */
+    public interface FiveMinuteReplay {
+        boolean useFiveMinuteOpeningRange();
+    }
+
     private OrbLevel computeOrb(String symbol, LocalDate date, BrokerClient client, int depth) {
         try {
-            List<Bar> bars = DecisionCycle.history(client.getBars(symbol, "1Min", depth), "1Min");
+            int minutesPerBar = client instanceof FiveMinuteReplay replay
+                    && replay.useFiveMinuteOpeningRange() ? 5 : 1;
+            String frame = minutesPerBar + "Min";
+            List<Bar> bars = DecisionCycle.history(client.getBars(symbol, frame, depth), frame);
             if (bars == null || bars.isEmpty()) return null;
 
             Instant openInstant = date.atTime(9, 30).atZone(ET).toInstant();
@@ -167,7 +175,7 @@ public class OpeningRangeBreakoutStrategy {
                 if (!t.isBefore(openInstant) && t.isBefore(orbEndInstant)) {
                     // Missing or conflicting minutes can hide the true high or low.
                     // Never cache a partial range, even when the feed is sparse.
-                    if (t.getNano() != 0 || t.getEpochSecond() % 60 != 0 || !minutes.add(t)
+                    if (t.getNano() != 0 || t.getEpochSecond() % (60L * minutesPerBar) != 0 || !minutes.add(t)
                             || !Double.isFinite(bar.high()) || !Double.isFinite(bar.low())
                             || !Double.isFinite(bar.open()) || !Double.isFinite(bar.close())
                             || bar.low() <= 0 || bar.low() > Math.min(bar.open(), bar.close())
@@ -179,7 +187,7 @@ public class OpeningRangeBreakoutStrategy {
                 }
             }
 
-            if (minutes.size() != OPENING_MINUTES) {
+            if (minutes.size() != OPENING_MINUTES / minutesPerBar) {
                 logger.debug("ORB {} — insufficient bars in opening window ({} bars)", symbol, minutes.size());
                 return null;
             }

@@ -187,6 +187,8 @@ class HistoricalEngineAuditTest {
 
     @Test void compare() throws Exception {
         var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
+        // Six complete intervals give the opening high and low without invented minute ticks.
+        broker.useFiveMinuteOpening(true);
         var common = new TreeMap<LocalDate,Map<String,List<Bar>>>();
         for (var symbol : new TreeSet<>(PINS.keySet())) {
             var days = sessions(input(symbol));

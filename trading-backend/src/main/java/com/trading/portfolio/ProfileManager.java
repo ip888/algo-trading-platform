@@ -181,6 +181,7 @@ public class ProfileManager implements Runnable {
     private int historyReads;
     private final DecisionCycle.Cursor entryEvents = new DecisionCycle.Cursor(Instant.now());
     private DecisionCycle entryCycle;
+    private SessionBars sessionBars = SessionBars.EMPTY;
     private final com.trading.strategy.RankedUniverse engineUniverse = new com.trading.strategy.RankedUniverse();
     private com.trading.strategy.RankedUniverse.Snapshot engineSnapshot;
 
@@ -191,7 +192,13 @@ public class ProfileManager implements Runnable {
         }
         if (!entryCycle.ready()) return Optional.empty();
         // Read a bounded tail once. Keep the whole cycle on its original time frontier.
-        var bars = client.getBars(symbol, "1Min", 6);
+        var bars = sessionBars == null ? null : sessionBars.minutes().get(symbol);
+        if (bars == null || bars.isEmpty()
+                || LiveBarQuality.assess(bars.getLast(),Instant.now()) != LiveBarQuality.FRESH) {
+            // Keep the existing per-symbol read on a missing/stale batch. Never reuse a prior price.
+            bars = client.getBars(symbol, "1Min", 6);
+            if (sessionBars != null && sessionBars != SessionBars.EMPTY) observed("SCAN_SINGLE_READ");
+        }
         var event = entryCycle.next(symbol, bars, Instant.now(), entryEvents);
         observed("EVENT_" + event.outcome().name());
         switch (event.outcome()) {
@@ -788,6 +795,7 @@ public class ProfileManager implements Runnable {
     void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
         try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
             entryCycle = null;
+            sessionBars = SessionBars.EMPTY;
             historyReads = 0;
             buys = sells = attempts = 0;
             reasons.clear();
@@ -805,6 +813,7 @@ public class ProfileManager implements Runnable {
                 completed = true;
             } finally {
                 entryCycle = null;
+                sessionBars = SessionBars.EMPTY;
                 recordCycle(completed);
                 String result = coverUnknown || riskScanIncomplete || unverifiedSubmission ? "BLOCKED"
                         : evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
@@ -1213,11 +1222,21 @@ public class ProfileManager implements Runnable {
         var activeSymbols = portfolio.getActiveStoredSymbols();
         Set<String> symbolsToProcess = exitFirstOrder(entryCycle.ready() ? targetSymbols : List.of(), activeSymbols);
         engineSnapshot = null;
+        sessionBars = SessionBars.EMPTY;
+        if (entryCycle.ready() && testSimulator == null && client != null
+                && client.getDelegate() instanceof com.trading.api.AlpacaClient) {
+            sessionBars = SessionBars.read(targetSymbols,activeSymbols,entryCycle.through(),client::scanBars);
+            for (int i=0; i<sessionBars.failedReads(); i++) observed("SCAN_BATCH_FAILED");
+            for (String ignored : sessionBars.repaired()) observed("SCAN_FIVE_REPAIRED");
+        }
         if (entryCycle.ready() && testSimulator == null && engineUniverse != null
                 && Math.floorMod(entryCycle.through().getEpochSecond(),300) < 120) {
             try {
                 engineSnapshot = engineUniverse.scan(entryCycle,targetSymbols,activeSymbols,
-                        config.getInverseEtfSymbols(),regime,s -> client.getBars(s,"5Min",82));
+                        config.getInverseEtfSymbols(),regime,s -> {
+                            var series = sessionBars.five().get(s);
+                            return series == null || series.isEmpty() ? client.getBars(s,"5Min",82) : series;
+                        });
                 symbolsToProcess = engineSnapshot.order(symbolsToProcess,activeSymbols);
                 logger.debug("{} E2 market={} covered={} missing={}",profilePrefix,engineSnapshot.market(),
                         engineSnapshot.picks().size(),engineSnapshot.missing());
@@ -1225,13 +1244,25 @@ public class ProfileManager implements Runnable {
                 logger.warn("{} Intraday ranking unavailable, preserving existing order",profilePrefix);
             }
         }
-        if (testSimulator == null && rankingBars != null && !rankingBars.isEmpty()) {
+        if (testSimulator == null && entryCycle.ready()) {
             var now = Instant.now();
-            rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
+            var prices = new HashMap<>(sessionBars.prices(entryCycle.through(),now));
+            if (sessionBars == SessionBars.EMPTY && rankingBars != null) {
+                rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
+                prices.putAll(rankingBars);
+            }
             if (fractionalAt != null) fractionalAt.values().removeIf(t -> t.isBefore(now.minusSeconds(60)));
             try {
                 double ceiling = scanCeiling(account, equity, buyingPower);
-                symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, rankingBars,
+                for (String symbol : symbolsToProcess) {
+                    if (activeSymbols.contains(symbol)) continue;
+                    var candidate = prices.get(symbol);
+                    if (candidate == null || !Double.isFinite(ceiling) || ceiling < 0)
+                        observed("SCAN_PRICE_UNKNOWN");
+                    else if (candidate.close() > ceiling) observed("SCAN_ABOVE_CEILING");
+                    else observed("SCAN_WHOLE_POSSIBLE");
+                }
+                symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, prices,
                         fractionalAt == null ? Map.of() : fractionalAt, ceiling, now);
             } catch (RuntimeException unavailable) {
                 logger.debug("Scan priority unavailable, using original exit-first order");
@@ -1917,7 +1948,10 @@ public class ProfileManager implements Runnable {
                     var base = strategyManager.evaluate(symbol, currentPrice, qty, regime);
                     if (testSimulator != null || engineUniverse == null) return base;
                     var pick = engineUniverse.take(engineSnapshot,symbol,regime,entryCycle.through());
-                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
+                    // A sparse minute tail can be fresh yet predate the confirmation.
+                    boolean lagged = pick != null && bar.get().timestamp().plusSeconds(60).isBefore(pick.end());
+                    if (lagged) observed("SCAN_LAGGED_MINUTE");
+                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,lagged ? null : pick);
                     if (pick == null && engineSnapshot != null && engineSnapshot.picks().containsKey(symbol))
                         strategyManager.repeatedSlot();
                     return routed;

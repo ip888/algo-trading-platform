@@ -118,4 +118,29 @@ class SignalMathRegressionTest {
         assertTrue(manager.entryGates().containsAll(Set.of(StrategyGate.MACD_BUY,
                 StrategyGate.MACD_RSI_HIGH,StrategyGate.MEAN_WAIT)),manager.entryGates().toString());
     }
+
+    @Test void multiTimeframeTrendMeasuresTenChangesAcrossElevenCloses() {
+        var at = java.time.Instant.parse("2026-12-30T18:00:00Z");
+        var broker = new com.trading.backtest.HistoricalReplayBrokerClient(at);
+        for (var frame : com.trading.analysis.MultiTimeframeAnalyzer.Timeframe.values()) {
+            var bars = IntStream.range(0,100).mapToObj(i -> {
+                double price = i < 80 ? 90 : i < 90 ? 97 : i < 99 ? 99 : 100;
+                var time = at.minusSeconds((101L-i)*frame.getMinutes()*60L);
+                return new com.trading.api.model.Bar(time,price,price,price,price,1000);
+            }).toList();
+            broker.loadBars("TEST",frame.getAlpacaFormat(),bars);
+        }
+        var analyzer = new com.trading.analysis.MultiTimeframeAnalyzer(broker,new Config());
+        var cycle = new com.trading.analysis.DecisionCycle(at,com.trading.analysis.DecisionCycle.Phase.READY);
+        var analysis = cycle.signal(() -> analyzer.analyze("TEST"));
+        assertFalse(analysis.signals().isEmpty());
+        for (var frame : analysis.signals())
+            assertEquals(com.trading.analysis.MultiTimeframeAnalyzer.TrendDirection.STRONG_UP,frame.trend());
+    }
+
+    @Test void completeFiftyBarWindowIsSufficientForMacroTrendGuard() {
+        var manager = new StrategyManager(null,null,new Config());
+        assertTrue(manager.isShortTermDowntrend(Collections.nCopies(50,100.),99.));
+        assertFalse(manager.isShortTermDowntrend(Collections.nCopies(50,100.),101.));
+    }
 }

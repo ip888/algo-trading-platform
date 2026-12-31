@@ -158,7 +158,7 @@ class MtfReplayTest {
     }
 
     @Test void compare() throws Exception {
-        boolean historical = true || Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
+        boolean historical = Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
         var config = new Config();
         assertTrue(config.isMtfDirectBuyDisabled());
         var logs = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("com.trading");

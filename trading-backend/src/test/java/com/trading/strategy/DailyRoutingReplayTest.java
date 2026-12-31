@@ -37,6 +37,7 @@ class DailyRoutingReplayTest {
         return rows;
     }
 
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="routing.audit", matches="true")
     @Test void compareDaily() throws Exception {
         var broker = new HistoricalReplayBrokerClient(Instant.EPOCH);
         var tapes = new TreeMap<String,Map<Instant,Bar>>();

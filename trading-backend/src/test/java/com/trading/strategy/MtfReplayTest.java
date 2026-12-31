@@ -118,6 +118,45 @@ class MtfReplayTest {
         return days;
     }
 
+    // Research only. All features use observations completed before the next open.
+    private static void compareEntries(Map<String,Stats> out, HistoricalReplayBrokerClient broker,
+            Config config, MarketRegime regime, String symbol, String split, LocalDate date,
+            double price, double gross, boolean incumbent) {
+        if (regime != MarketRegime.RANGE_BOUND && regime != MarketRegime.WEAK_BEAR) return;
+        var daily = broker.getMarketHistory(symbol,100);
+        var q = broker.getBars(symbol,"15Min",50);
+        var hour = broker.getBars(symbol,"1Hour",50);
+        var closes = daily.stream().map(Bar::close).toList();
+        var line = MACDStrategy.lines(closes);
+        var last = daily.getLast();
+        double avgVol = daily.subList(daily.size()-21,daily.size()-1).stream()
+                .mapToLong(Bar::volume).average().orElseThrow();
+        boolean eligible = regime != MarketRegime.WEAK_BEAR || !config.isRegimeStrictRoutingEnabled()
+                || config.getMomentumAssets().contains(symbol);
+        boolean dailyOk = eligible && price >= last.close()*.995 && last.volume() >= .7*avgVol
+                && price >= average(daily,50,0)
+                && (price >= average(daily,20,0) || average(daily,20,0) >= average(daily,20,1));
+        boolean aligned = price > average(q,20,0) && price < 1.03*average(q,20,0)
+                && hour.getLast().close() >= average(hour,20,0);
+        double hist = line.current()-line.signal(), previous = line.previous()-line.previousSignal();
+        double rsi = RSIStrategy.calculateRSI(closes,14);
+        boolean scaled = dailyOk && aligned && previous > 0 && hist > previous && hist/last.close() > .001
+                && rsi >= 35 && rsi <= 65;
+        boolean recovery = dailyOk && aligned && q.get(q.size()-2).close() <= average(q,20,1)
+                && price > q.get(q.size()-2).high() && rsi >= 35 && rsi <= 65;
+        boolean retest = dailyOk && aligned && hist > 0 && previous > 0
+                && q.getLast().low() <= average(q,20,0) && q.getLast().close() > q.getLast().open();
+        var arms = Map.of("alignedLive",incumbent && aligned, "scaled",scaled, "recovery",recovery,
+                "retest",retest, "extra",!incumbent && (scaled || recovery || retest));
+        arms.forEach((name,buy) -> out.computeIfAbsent(regime+" "+split+" "+name,
+                k -> new Stats()).add(symbol+date,buy,gross));
+    }
+
+    private static double average(List<Bar> bars, int n, int offset) {
+        int end = bars.size()-offset;
+        return bars.subList(end-n,end).stream().mapToDouble(Bar::close).average().orElseThrow();
+    }
+
     @Test void compare() throws Exception {
         boolean historical = Boolean.getBoolean("mtf.audit") || System.getProperty("mtf.csv") != null;
         var config = new Config();
@@ -139,7 +178,8 @@ class MtfReplayTest {
                 broker.loadBars(symbol,"1Hour",aggregate(days,12));
                 broker.loadBars(symbol,"1Day",aggregate(days,78));
                 for (var regime : List.of(MarketRegime.RANGE_BOUND, MarketRegime.WEAK_BULL,
-                        MarketRegime.STRONG_BULL, MarketRegime.WEAK_BEAR)) {
+                        MarketRegime.STRONG_BULL, MarketRegime.WEAK_BEAR,
+                        MarketRegime.STRONG_BEAR, MarketRegime.HIGH_VOLATILITY)) {
                     var mtf = new MultiTimeframeAnalyzer(broker,config);
                     var base = new StrategyManager(broker,mtf,config);
                     var free = new StrategyManager(broker,null,config);
@@ -153,6 +193,15 @@ class MtfReplayTest {
                             var a = cycle.signal(() -> base.evaluate(symbol,price,0,regime));
                             var b = cycle.signal(() -> free.evaluate(symbol,price,0,regime));
                             var audit = base.lastMtfAudit();
+                            if (regime == MarketRegime.STRONG_BEAR || regime == MarketRegime.HIGH_VOLATILITY) {
+                                assertNull(audit);
+                                for (var result : List.of(a,b)) {
+                                    assertNotEquals("DEC_ERROR", StrategyManager.decisionCode(result));
+                                    assertNotEquals("DEC_BUY", StrategyManager.decisionCode(result));
+                                }
+                                counts.merge(regime + " " + StrategyManager.decisionCode(a),1,Integer::sum);
+                                continue;
+                            }
                             assertNotNull(audit);
                             assertNotEquals(MtfEntryAudit.Outcome.ERROR,audit.outcome());
                             assertNotEquals(MtfEntryAudit.Route.UNAVAILABLE,audit.route());
@@ -172,6 +221,7 @@ class MtfReplayTest {
                             double gross = (day.get(i+11).close()/day.get(i).open()-1)*10000;
                             var date = time.atZone(ET).toLocalDate();
                             String split = date.isBefore(LocalDate.of(2026,8,1)) ? "early" : "late";
+                            compareEntries(results,broker,config,regime,symbol,split,date,price,gross,live);
                             var arms = Map.of("live",live,"candidate",next,"free",unfiltered,
                                     "added",next && !live,"removed",live && !next,
                                     "blocked",unfiltered && !live);
@@ -185,7 +235,7 @@ class MtfReplayTest {
             logs.setLevel(level);
         }
         if (!historical) {
-            assertEquals(20 * 13 * 4, counts.entrySet().stream().filter(e -> e.getKey().split(" ")[1].startsWith("DEC_"))
+            assertEquals(20 * 13 * 6, counts.entrySet().stream().filter(e -> e.getKey().split(" ")[1].startsWith("DEC_"))
                     .mapToInt(Map.Entry::getValue).sum());
             return;
         }

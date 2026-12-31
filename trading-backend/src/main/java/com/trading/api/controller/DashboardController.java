@@ -671,9 +671,7 @@ public final class DashboardController {
         advanced.put("regimeDetectionEnabled", config.isRegimeDetectionEnabled());
         advanced.put("multiTimeframeEnabled", config.isMultiTimeframeEnabled());
         advanced.put("multiProfileEnabled", config.isMultiProfileEnabled());
-        var quote = volatilityFilter != null ? volatilityFilter.currentObservation() : null;
-        advanced.put("currentRegime", quote != null && quote.hasIndex()
-            ? (quote.vix() > config.getVixThreshold() ? "BEARISH" : "BULLISH") : "UNKNOWN");
+        advanced.put("currentRegime", regimeSnapshot());
         configData.put("advancedFeatures", advanced);
         
         // VIX Settings
@@ -1003,6 +1001,18 @@ public final class DashboardController {
         return Double.isFinite(value) && value > 0 ? value : 0.0;
     }
 
+    // Use the same effective regime as the last profile scan. An independent
+    // portfolio trend or a missing index cannot identify the strategy route.
+    private String regimeSnapshot() {
+        return executionRegime(profileManager == null ? null : profileManager.getLatestRegimeSnapshot());
+    }
+
+    static String executionRegime(String value) {
+        if (value == null) return "UNKNOWN";
+        for (var regime : MarketRegime.values()) if (regime.name().equals(value)) return value;
+        return "UNKNOWN";
+    }
+
     private void getVIX(Context ctx) {
         double vix = vixSnapshot();
         String level = vix == 0 ? "UNKNOWN"
@@ -1020,7 +1030,7 @@ public final class DashboardController {
                 ? java.util.List.of("SPY", "QQQ", "VIX") 
                 : portfolio.getSymbols();
             
-            String regime = "UNKNOWN";
+            String regime = regimeSnapshot();
             double vix = vixSnapshot();
             double strength = 50.0;
             String trend = "NEUTRAL";
@@ -1028,7 +1038,6 @@ public final class DashboardController {
             try {
                 var analysis = marketAnalyzer.analyze(symbols);
                 if (analysis != null) {
-                    regime = analysis.trend().toString();
                     strength = analysis.marketStrength();
                     trend = analysis.trend().toString();
                 }
@@ -1045,7 +1054,7 @@ public final class DashboardController {
             ));
         } catch (Exception e) {
             // Ultimate fallback
-            ctx.json(createMap("regime", "UNKNOWN", "vix", 0.0, "marketStrength", 50.0, "trend", "NEUTRAL", "timestamp", System.currentTimeMillis()));
+            ctx.json(createMap("regime", regimeSnapshot(), "vix", 0.0, "marketStrength", 50.0, "trend", "NEUTRAL", "timestamp", System.currentTimeMillis()));
         }
     }
     
@@ -1381,10 +1390,10 @@ public final class DashboardController {
             boolean vixElevated = vixLevel > 0 && vixLevel >= vixThreshold;
             String vixStatus = vixLevel == 0 ? "YELLOW" : vixElevated ? "YELLOW" : "GREEN";
             String vixDetail = vixLevel == 0
-                ? "VIX not yet fetched"
+                ? "VIX index unavailable, strategy regime " + regimeSnapshot()
                 : String.format("VIX %.1f (threshold %.0f) — %s mode — targets: %s",
                     vixLevel, vixThreshold,
-                    vixElevated ? "BEARISH" : "BULLISH",
+                    regimeSnapshot(),
                     targetSyms.isEmpty() ? "none" : targetSyms);
             checks.add(Map.of("name", "VIX / Market Regime", "status", vixStatus, "detail", vixDetail));
             response.put("vixLevel", vixLevel);

@@ -82,8 +82,65 @@ class SignalMathRegressionTest {
         manager.setNowSupplier(() -> clock.atZone(java.time.ZoneId.of("America/New_York")));
         var blocked = manager.evaluate("SPY",105,0,MarketRegime.RANGE_BOUND);
         assertEquals("DEC_VOLUME_VETO",StrategyManager.decisionCode(blocked));
-        assertEquals(Set.of(StrategyGate.MEAN_WAIT,StrategyGate.MACD_BUY),manager.entryGates());
+        assertEquals(Set.of(StrategyGate.MEAN_WAIT,StrategyGate.MACD_BUY,StrategyGate.VOLUME_LOW),manager.entryGates());
         manager.evaluate("SPY",105,0,MarketRegime.WEAK_BEAR);
         assertEquals(Set.of(StrategyGate.WEAK_BEAR_STRICT),manager.entryGates());
+    }
+
+    @Test void alternateEntryPathsRespectRegimeAndResetBetweenCalls() {
+        var manager = new StrategyManager(null,null,new Config());
+        for (var regime : MarketRegime.values()) {
+            for (var candidate : List.<TradingSignal>of(new TradingSignal.Buy("test"),
+                    new TradingSignal.ScalpBuy("test",1,2))) {
+                var result = manager.enforceEntryRules(candidate,"SPY",regime);
+                if (regime == MarketRegime.WEAK_BEAR || regime == MarketRegime.STRONG_BEAR
+                        || regime == MarketRegime.HIGH_VOLATILITY)
+                    assertInstanceOf(TradingSignal.Hold.class,result);
+                if (regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.STRONG_BEAR)
+                    assertInstanceOf(TradingSignal.Hold.class,manager.enforceEntryRules(candidate,"SH",regime));
+                assertSame(candidate,manager.enforceEntryRules(candidate,"NVDA",MarketRegime.WEAK_BEAR));
+                assertSame(candidate,manager.enforceEntryRules(candidate,"SH",MarketRegime.WEAK_BEAR));
+                assertInstanceOf(TradingSignal.Hold.class,manager.enforceEntryRules(candidate,"NVDA",null));
+            }
+            var exit = new TradingSignal.Sell("exit");
+            assertSame(exit,manager.enforceEntryRules(exit,"SPY",regime));
+        }
+        var x = vector();
+        manager.evaluateWithHistory("SPY",100,0,x,MarketRegime.WEAK_BEAR);
+        manager.evaluateWithHistory("SH",100,0,x,MarketRegime.WEAK_BEAR);
+        assertEquals(Set.of(StrategyGate.MACD_NONPOSITIVE),manager.entryGates());
+    }
+
+    @Test void rsiVetoRemainsVisibleWhenMeanReversionFollowsMacd() {
+        var manager = new StrategyManager(null,null,new Config());
+        var closes = IntStream.range(0,100).mapToObj(i -> 100.0 + i*.02 + .01*Math.pow(Math.max(0,i-88),3)).toList();
+        manager.evaluateWithHistory("NVDA",closes.getLast(),0,closes,MarketRegime.RANGE_BOUND);
+        assertTrue(manager.entryGates().containsAll(Set.of(StrategyGate.MACD_BUY,
+                StrategyGate.MACD_RSI_HIGH,StrategyGate.MEAN_WAIT)),manager.entryGates().toString());
+    }
+
+    @Test void multiTimeframeTrendMeasuresTenChangesAcrossElevenCloses() {
+        var at = java.time.Instant.parse("2026-12-30T18:00:00Z");
+        var broker = new com.trading.backtest.HistoricalReplayBrokerClient(at);
+        for (var frame : com.trading.analysis.MultiTimeframeAnalyzer.Timeframe.values()) {
+            var bars = IntStream.range(0,100).mapToObj(i -> {
+                double price = i < 80 ? 90 : i < 90 ? 97 : i < 99 ? 99 : 100;
+                var time = at.minusSeconds((101L-i)*frame.getMinutes()*60L);
+                return new com.trading.api.model.Bar(time,price,price,price,price,1000);
+            }).toList();
+            broker.loadBars("TEST",frame.getAlpacaFormat(),bars);
+        }
+        var analyzer = new com.trading.analysis.MultiTimeframeAnalyzer(broker,new Config());
+        var cycle = new com.trading.analysis.DecisionCycle(at,com.trading.analysis.DecisionCycle.Phase.READY);
+        var analysis = cycle.signal(() -> analyzer.analyze("TEST"));
+        assertFalse(analysis.signals().isEmpty());
+        for (var frame : analysis.signals())
+            assertEquals(com.trading.analysis.MultiTimeframeAnalyzer.TrendDirection.STRONG_UP,frame.trend());
+    }
+
+    @Test void completeFiftyBarWindowIsSufficientForMacroTrendGuard() {
+        var manager = new StrategyManager(null,null,new Config());
+        assertTrue(manager.isShortTermDowntrend(Collections.nCopies(50,100.),99.));
+        assertFalse(manager.isShortTermDowntrend(Collections.nCopies(50,100.),101.));
     }
 }

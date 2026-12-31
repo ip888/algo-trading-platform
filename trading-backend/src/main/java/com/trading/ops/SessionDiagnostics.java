@@ -116,6 +116,8 @@ public final class SessionDiagnostics {
         var buySources = new TreeMap<String,Integer>();
         var detailsByCause = new TreeMap<String,Integer>();
         var modes = new TreeMap<String,Integer>();
+        var transitions = new TreeMap<String,Integer>();
+        var byMode = new TreeMap<String,Map<String,Integer>>();
         Instant lastUnknownBuy = null;
         int unknownBuyCycles = 0, openingUnknownBlocks = 0;
         String lastSource = null;
@@ -127,7 +129,28 @@ public final class SessionDiagnostics {
             lastPhase = null;
             int sourceCount = 0, unknownBlocks = 0;
             String source = null;
-            for (String code : (row.reasons() == null ? "" : row.reasons()).split(",")) {
+            String[] codes = (row.reasons() == null ? "" : row.reasons()).split(",");
+            String mode = null, raw = null;
+            int modeCount = 0, rawCount = 0;
+            for (String code : codes) {
+                if (MODES.contains(code)) {
+                    mode = code.substring(5);
+                    modeCount++;
+                } else if (code.startsWith("RAW_") && MODES.contains("MODE_" + code.substring(4))) {
+                    raw = code.substring(4);
+                    rawCount++;
+                }
+            }
+            // Old rows lack raw observations. Never infer a transition on an ambiguous row.
+            if (modeCount == 1 && rawCount == 1)
+                transitions.merge(raw + "_TO_" + mode, 1, Integer::sum);
+            for (String code : codes) {
+                if (code.startsWith("RAW_")) continue;
+                if (modeCount == 1 && (DECISIONS.contains(code)
+                        || (code.startsWith("RULE_") || code.startsWith("PROBE_"))
+                            && RULES.contains(code.substring(code.indexOf('_')+1)))) {
+                    byMode.computeIfAbsent(mode, unused -> new TreeMap<>()).merge(code,1,Integer::sum);
+                }
                 if (SOURCES.contains(code)) {
                     source = code.substring("SOURCE_".length());
                     sourceCount++;
@@ -237,6 +260,8 @@ public final class SessionDiagnostics {
         result.put("lastScanSource", lastSource);
         result.put("volatilityDetails", detailsByCause);
         result.put("recordedRegimes", modes);
+        result.put("regimeRouting", transitions);
+        result.put("decisionsByRegime", byMode);
         result.put("unknownBuyCycles", unknownBuyCycles);
         result.put("unknownBuyBlocksFirst11Minutes", openingUnknownBlocks);
         result.put("lastUnknownBuyCycle", lastUnknownBuy == null ? null : lastUnknownBuy.toString());

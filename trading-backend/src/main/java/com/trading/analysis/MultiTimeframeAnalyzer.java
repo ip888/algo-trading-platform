@@ -273,11 +273,11 @@ public class MultiTimeframeAnalyzer {
         boolean priceAbove50 = price > sma50;
         boolean sma20Above50 = sma20 > sma50;
         
-        // Calculate momentum (last 10 bars)
+        // Ten completed price changes span eleven closes
         double momentum = 0;
-        if (closes.size() >= 10) {
+        if (closes.size() >= 11) {
             double recent = closes.get(closes.size() - 1);
-            double past = closes.get(closes.size() - 10);
+            double past = closes.get(closes.size() - 11);
             momentum = (recent - past) / past;
         }
         

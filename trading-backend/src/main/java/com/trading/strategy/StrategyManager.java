@@ -140,7 +140,37 @@ public final class StrategyManager {
             auditOnly.weakBullDeferral.remove(symbol);
         currentRegime = regime == null ? MarketRegime.HIGH_VOLATILITY : regime;
         var candidate = evaluateCandidate(symbol, currentPrice, positionQty, currentRegime);
-        return EntryRegimePolicy.filter(candidate, regime);
+        return enforceEntryRules(candidate, symbol, regime);
+    }
+
+    private boolean weakBearRestricted(String symbol) {
+        return config != null && config.isRegimeStrictRoutingEnabled()
+                && !inverseEtfAssets.contains(symbol) && !momentumAssets.contains(symbol);
+    }
+
+    // Early ORB, direct MTF and scalp decisions do not necessarily traverse
+    // evaluateWithHistory. Apply the same exposure restrictions at the boundary.
+    TradingSignal enforceEntryRules(TradingSignal candidate, String symbol, MarketRegime regime) {
+        var signal = EntryRegimePolicy.filter(candidate, regime);
+        if (!(signal instanceof TradingSignal.Buy || signal instanceof TradingSignal.ScalpBuy)) return signal;
+        if (regime == MarketRegime.WEAK_BEAR && weakBearRestricted(symbol)) {
+            gates.add(StrategyGate.WEAK_BEAR_STRICT);
+            return new TradingSignal.Hold("WEAK_BEAR strict — no new longs on non-momentum asset");
+        }
+        if (regime == MarketRegime.STRONG_BEAR && !inverseEtfAssets.contains(symbol)) {
+            gates.add(StrategyGate.STRONG_BEAR_BLOCK);
+            return new TradingSignal.Hold("STRONG_BEAR — no new long entries");
+        }
+        if (inverseEtfAssets.contains(symbol) && regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.STRONG_BEAR) {
+            gates.add(StrategyGate.INVERSE_OUTSIDE_BEAR);
+            return new TradingSignal.Hold("Inverse asset outside bearish regime");
+        }
+        if (signal instanceof TradingSignal.ScalpBuy && (regime == MarketRegime.STRONG_BEAR
+                || (regime == MarketRegime.RANGE_BOUND && config != null && config.isScalpRangeBoundDisabled()))) {
+            gates.add(StrategyGate.SCALP_BLOCK);
+            return new TradingSignal.Hold("Scalp disabled for regime");
+        }
+        return signal;
     }
 
     private TradingSignal evaluateCandidate(String symbol, double currentPrice, double positionQty,
@@ -185,6 +215,11 @@ public final class StrategyManager {
             var closes = bars.stream().map(Bar::close).toList();
             var volumes = bars.stream().mapToLong(Bar::volume).boxed().toList();
 
+            if (positionQty == 0 && (!Double.isFinite(currentPrice) || currentPrice <= 0
+                    || closes.stream().anyMatch(c -> !Double.isFinite(c) || c <= 0))) {
+                gates.add(StrategyGate.DAILY_INVALID);
+                return new TradingSignal.Hold("Invalid daily prices");
+            }
             if (closes.size() < 50) {
                 logger.warn("Insufficient history: {} bars (need 50+)", closes.size());
                 return new TradingSignal.Hold("Insufficient history");
@@ -375,11 +410,14 @@ public final class StrategyManager {
         if (signal instanceof TradingSignal.Buy && !rangeDip) {
             // 1. Block if price is in a short-term or medium-term downtrend
             if (isShortTermDowntrend(closes, currentPrice, bars.getLast().timestamp())) {
+                gates.add(fallingBelow20(closes, currentPrice)
+                        ? StrategyGate.TREND_SMA20_DOWN : StrategyGate.TREND_BELOW_SMA50);
                 logger.info("{}: Blocked {} BUY — downtrend detected", symbol, activeStrategy);
                 return new TradingSignal.Hold("Downtrend — blocking BUY");
             }
             // 2. Block if volume is too low to support the move
             if (!isVolumeConfirming(volumes)) {
+                gates.add(validVolumeWindow(volumes) ? StrategyGate.VOLUME_LOW : StrategyGate.VOLUME_INVALID);
                 logger.info("{}: Blocked {} BUY — low volume", symbol, activeStrategy);
                 return new TradingSignal.Hold("Low volume — BUY not confirmed");
             }
@@ -395,6 +433,7 @@ public final class StrategyManager {
                 if (yesterdayClose > 0) {
                     double intradayPct = (currentPrice - yesterdayClose) / yesterdayClose * 100.0;
                     if (intradayPct < -0.50) {
+                        gates.add(StrategyGate.INTRADAY_DOWN);
                         logger.info("{}: Blocked {} BUY — down {}% on the day vs yesterday close",
                             symbol, activeStrategy, String.format("%.2f", intradayPct));
                         return new TradingSignal.Hold(
@@ -410,6 +449,7 @@ public final class StrategyManager {
                 double conf = latestMtfAnalysis.confidence();
                 if (conf >= 0.6 && conf <= 0.7
                         && latestMtfAnalysis.recommendation() != MultiTimeframeAnalyzer.SignalType.BUY) {
+                    gates.add(StrategyGate.MTF_GRADIENT);
                     logger.info("{}: MTF gradient veto — strategy BUY blocked by MTF {} at {}% confidence",
                         symbol, latestMtfAnalysis.recommendation(), (int)(conf * 100));
                     return new TradingSignal.Hold(
@@ -419,13 +459,15 @@ public final class StrategyManager {
             }
         }
 
+        if (signal instanceof TradingSignal.Buy) gates.add(StrategyGate.DAILY_CONFIRMED);
+
         // Scalp overlay — check intraday conditions AFTER regime signal.
         // Fires only when: positionQty==0, scalp window active, and not in a crash regime.
         // ScalpBuy overrides a HOLD from the regime strategy, allowing fast intraday entries
         // the daily-bar strategies miss. Does NOT override an existing SELL signal.
         if (scalpStrategy != null
                 && positionQty == 0
-                && !(signal instanceof TradingSignal.Sell)
+                && signal instanceof TradingSignal.Hold
                 && regime != MarketRegime.STRONG_BEAR
                 && regime != MarketRegime.HIGH_VOLATILITY
                 && !(config != null && config.isScalpRangeBoundDisabled()
@@ -455,6 +497,9 @@ public final class StrategyManager {
     public TradingSignal evaluateWithHistory(String symbol, double currentPrice, double positionQty,
                                             List<Double> history, MarketRegime regime,
                                             boolean highMtfConfidence) {
+        gates.clear();
+        lastAudit = null;
+        if (positionQty != 0 || regime != MarketRegime.WEAK_BULL) weakBullDeferral.remove(symbol);
         // Compatibility for callers with undated, growing histories.
         return evaluateWithHistory(symbol, currentPrice, positionQty, history, regime, highMtfConfidence, history.size());
     }
@@ -658,7 +703,7 @@ public final class StrategyManager {
                     activeStrategy = "MACD (Inverse ETF, Weak Bear)";
                     yield trace(StrategyGate.Family.MACD, macdStrategy.evaluateWithHistory(symbol, currentPrice, positionQty, history, inverseEtfThreshold));
                 }
-                if (config != null && config.isRegimeStrictRoutingEnabled() && positionQty == 0 && !isMomentumAsset) {
+                if (positionQty == 0 && weakBearRestricted(symbol)) {
                     gates.add(StrategyGate.WEAK_BEAR_STRICT);
                     activeStrategy = "Bear Block (Weak Bear, strict)";
                     yield new TradingSignal.Hold("WEAK_BEAR strict — no new longs on non-momentum asset");
@@ -729,7 +774,7 @@ public final class StrategyManager {
         logger.info("strategy_candidate regime={} strategy={} action={}",
             regime, activeStrategy, signal.toAction());
 
-        return EntryRegimePolicy.filter(signal, regime);
+        return enforceEntryRules(signal, symbol, regime);
     }
 
     /**
@@ -784,11 +829,13 @@ public final class StrategyManager {
         if (!(signal instanceof TradingSignal.Buy) || positionQty > 0) return signal;
         double rsi = RSIStrategy.calculateRSI(history, 14);
         if (rsi > rsiUpperBound) {
+            gates.add(StrategyGate.MACD_RSI_HIGH);
             logger.info("{}: MACD BUY blocked — RSI extended ({} > {}, don't chase)",
                 symbol, String.format("%.1f", rsi), String.format("%.0f", rsiUpperBound));
             return new TradingSignal.Hold(String.format("MACD BUY filtered: RSI extended (%.1f > %.0f)", rsi, rsiUpperBound));
         }
         if (rsi < 35.0) {
+            gates.add(StrategyGate.MACD_RSI_LOW);
             logger.info("{}: MACD BUY blocked — RSI weak ({} < 35, momentum not confirmed)",
                 symbol, String.format("%.1f", rsi));
             return new TradingSignal.Hold(String.format("MACD BUY filtered: RSI too weak (%.1f < 35)", rsi));
@@ -801,6 +848,7 @@ public final class StrategyManager {
         if (history.size() >= 16 && currentRegime == com.trading.analysis.MarketRegimeDetector.MarketRegime.RANGE_BOUND) {
             double prevRsi = RSIStrategy.calculateRSI(history.subList(0, history.size() - 1), 14);
             if (rsi < prevRsi - 3.0) {
+                gates.add(StrategyGate.MACD_RSI_FADING);
                 logger.info("{}: MACD BUY blocked — RSI fading in RANGE_BOUND ({} < prev {} − 3)",
                     symbol, String.format("%.1f", rsi), String.format("%.1f", prevRsi));
                 return new TradingSignal.Hold(
@@ -851,6 +899,12 @@ public final class StrategyManager {
         return null;
     }
 
+    private boolean fallingBelow20(List<Double> closes, double price) {
+        int n = closes.size();
+        double current = smaOf(closes,n-20,n);
+        return price < current && current < smaOf(closes,n-21,n-1);
+    }
+
     private boolean isShortTermDowntrend(List<Double> closes, double livePrice, java.time.Instant historyThrough) {
         if (closes.size() < 22) {
             return false;
@@ -865,7 +919,7 @@ public final class StrategyManager {
         // removed because it false-fires on 2-week pullbacks and blocks valid post-earnings bounces.
         double sma20Current = smaOf(closes, size - 20, size);
         double sma20Previous = smaOf(closes, size - 21, size - 1);
-        boolean mediumTermDown = livePrice < sma20Current && sma20Current < sma20Previous;
+        boolean mediumTermDown = fallingBelow20(closes,livePrice);
 
         if (mediumTermDown) {
             logger.info("trend_veto=BELOW_DECLINING_SMA20 price={} sma={} previous_sma={} history_through={} bars={}",
@@ -875,7 +929,7 @@ public final class StrategyManager {
 
         // ---- 50-bar SMA check (macro trend) ----
         // Any stock trading below its 50-bar SMA is in a macro downtrend regardless of short-term bounces.
-        if (size >= 52) {
+        if (size >= 50) {
             double sma50 = smaOf(closes, size - 50, size);
             if (livePrice < sma50) {
                 logger.info("trend_veto=BELOW_SMA50 price={} sma={} history_through={} bars={}",
@@ -892,16 +946,21 @@ public final class StrategyManager {
      * Low-volume breakouts and rallies frequently fail — require last bar ≥ 70% of
      * the 20-bar average (excluding last bar to avoid partial-day skew).
      */
+    private boolean validVolumeWindow(List<Long> volumes) {
+        int n = volumes.size();
+        return n >= 21 && volumes.subList(n-21,n).stream().allMatch(v -> v != null && v > 0);
+    }
+
     private boolean isVolumeConfirming(List<Long> volumes) {
-        if (volumes.size() < 22) return true; // insufficient data — don't block
+        if (!validVolumeWindow(volumes)) return false;
 
         int last = volumes.size() - 1;
         int avgStart = Math.max(0, last - 20);
-        long sum = 0;
+        double sum = 0;
         for (int i = avgStart; i < last; i++) sum += volumes.get(i);
         double avgVolume = (double) sum / (last - avgStart);
 
-        if (avgVolume <= 0) return true;
+        if (avgVolume <= 0) return false;
 
         long lastVolume = volumes.get(last);
         boolean confirming = lastVolume >= avgVolume * 0.70;
@@ -945,7 +1004,9 @@ public final class StrategyManager {
     }
 
     public TradingSignal evaluateScalpOnly(String symbol, double currentPrice, double positionQty, MarketRegime regime) {
+        gates.clear();
+        lastAudit = null;
         if (scalpStrategy == null) return new TradingSignal.Hold("Scalp disabled");
-        return EntryRegimePolicy.filter(scalpStrategy.evaluate(symbol, currentPrice, positionQty), regime);
+        return enforceEntryRules(scalpStrategy.evaluate(symbol, currentPrice, positionQty), symbol, regime);
     }
 }

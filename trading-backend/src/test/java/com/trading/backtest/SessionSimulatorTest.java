@@ -130,4 +130,24 @@ class SessionSimulatorTest {
         assertEquals(100.5,p.target(),.00001);
         assertThrows(IllegalArgumentException.class,()->p.afterClose(101,5));
     }
+
+    @Test void sampledExcursionsCannotLeakAcrossPartialFillsOrReentries() {
+        var a = AdaptiveExitEngine.Excursion.observe(null,OPEN,100,2,101);
+        var b = AdaptiveExitEngine.Excursion.observe(a,OPEN,100,2,99);
+        assertEquals(100,b.peakBps(),1e-8);
+        assertEquals(-100,b.troughBps(),1e-8);
+        assertEquals(0,AdaptiveExitEngine.Excursion.observe(b,OPEN,100,1,99).peakBps());
+        assertEquals(0,AdaptiveExitEngine.Excursion.observe(b,at(1),100,2,99).peakBps());
+        assertNull(AdaptiveExitEngine.Excursion.observe(b,OPEN,100,2,Double.NaN));
+    }
+
+    @Test void protectedStopDefersFlatHourAndDelayedBreakEvenAltersOnlyFutureBars() {
+        var p = AdaptiveExitEngine.open(Policy.PROTECTED20,100,.01,.014,.003);
+        assertFalse(p.afterClose(100,60).closeNextOpen());
+        assertTrue(p.afterClose(99.9,240).closeNextOpen());
+        assertEquals(100,p.afterClose(100.3,15).stop());
+        var d = AdaptiveExitEngine.open(Policy.DELAYED20,100,.01,.014,.003);
+        assertTrue(d.afterClose(100.3,15).stop()<100);
+        assertEquals(100,d.afterClose(100.6,20).stop());
+    }
 }

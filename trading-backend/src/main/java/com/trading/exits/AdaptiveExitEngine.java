@@ -4,13 +4,28 @@ package com.trading.exits;
 public final class AdaptiveExitEngine {
     private AdaptiveExitEngine() {}
 
-    public enum Policy { FIXED, TIGHT_STOP, SHORT_TARGET, FLAT_HOUR, BREAK_EVEN, VIX12, VIX20, ADAPTIVE }
+    public enum Policy { FIXED, TIGHT_STOP, SHORT_TARGET, FLAT_HOUR, BREAK_EVEN, VIX12, VIX20, PROTECTED12, PROTECTED20, DELAYED20, ADAPTIVE }
 
     /** A raised local floor may never be above the mark that triggered the change. */
     public static double bearishFloor(double previous, double entry, double mark) {
         if (!(mark > entry && entry > 0 && Double.isFinite(mark))) return previous;
         double preferred = entry * 1.001;
         return Math.max(previous, mark >= preferred + .01 ? preferred : entry);
+    }
+
+    /** Broker marks sampled by risk scans. No assumed prices across restarts or partial fills. */
+    public record Excursion(java.time.Instant entered, double entry, double quantity,
+                            double peakBps, double troughBps, double lastBps) {
+        public static Excursion observe(Excursion prior, java.time.Instant entered, double entry,
+                                        double quantity, double mark) {
+            double bps = (mark / entry - 1)*10000;
+            if (!(entered!=null && entry>0 && Double.isFinite(entry) && quantity>0 && Double.isFinite(quantity)
+                    && mark>0 && Double.isFinite(bps))) return null;
+            if (prior==null || !entered.equals(prior.entered) || entry!=prior.entry || quantity!=prior.quantity)
+                return new Excursion(entered,entry,quantity,Math.max(0,bps),Math.min(0,bps),bps);
+            return new Excursion(entered,entry,quantity,Math.max(prior.peakBps,bps),
+                    Math.min(prior.troughBps,bps),bps);
+        }
     }
 
     public record Plan(Policy policy, double entry, double stop, double target,
@@ -26,6 +41,15 @@ public final class AdaptiveExitEngine {
             double floor = stop;
             if ((proxy || policy == Policy.BREAK_EVEN) && close >= entry * 1.002)
                 floor = Math.max(stop, entry);
+            // Sensitivity to a working protective order deferring the one-hour release.
+            // Keep a hard target and the four-hour losing-position limit.
+            if (policy == Policy.PROTECTED12 || policy == Policy.PROTECTED20 || policy == Policy.DELAYED20) {
+                timed = minutes>=240 && move<=0;
+                double trigger = policy==Policy.DELAYED20 ? .005 : .002;
+                if (close>=entry*(1+trigger)) floor = Math.max(floor,entry);
+                double trail = close>=entry*1.01 ? .005 : .012;
+                floor = Math.max(floor,close*(1-trail));
+            }
             if (policy == Policy.ADAPTIVE) {
                 // Delay trailing until the close clears ordinary five-minute noise.
                 if (move >= Math.max(.004, 2 * range))
@@ -46,8 +70,8 @@ public final class AdaptiveExitEngine {
         switch (policy) {
             case TIGHT_STOP -> risk = Math.min(risk,.0075);
             case SHORT_TARGET -> reward = .01;
-            case VIX12 -> { risk = .0078; reward = .009; }
-            case VIX20 -> { risk = .01; reward = .015; }
+            case VIX12, PROTECTED12 -> { risk = .0078; reward = .009; }
+            case VIX20, PROTECTED20, DELAYED20 -> { risk = .01; reward = .015; }
             case ADAPTIVE -> {
                 risk = Math.min(risk, Math.max(.006, 2.5 * noise));
                 reward = Math.min(reward, Math.max(.008, 3.5 * noise));

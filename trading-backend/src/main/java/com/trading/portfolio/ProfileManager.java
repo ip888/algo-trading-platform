@@ -462,13 +462,24 @@ public class ProfileManager implements Runnable {
         }
     }
 
-    private void observeExpectancy(String symbol, MarketRegime regime, double notional) {
+    private void observeExpectancy(String symbol, MarketRegime regime, double price, double quantity,
+                                   double stop, double target) {
         if (testSimulator!=null) return;
         try {
+            var pick = engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
+            if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
+                    && price>stop && stop>0 && target>price) {
+                // Diagnostic only. Do not replace an order or a broker-protected floor.
+                var alternative = com.trading.exits.AdaptiveExitEngine.open(
+                        com.trading.exits.AdaptiveExitEngine.Policy.ADAPTIVE,price,1-stop/price,
+                        target/price-1,pick.rangeFraction());
+                logger.info("EXIT_COMPARISON symbol={} stop={} target={} range={} candidateStop={} candidateTarget={}",
+                        symbol,stop,target,pick.rangeFraction(),alternative.stop(),alternative.target());
+            }
             if (expectancy==null) { observed("EV_UNAVAILABLE"); return; }
             String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
             double friction = config.getEngineFrictionBps();
-            var estimate = expectancy.estimate(source,regime,notional,friction);
+            var estimate = expectancy.estimate(source,regime,price*quantity,friction);
             if (estimate.isEmpty()) { observed("EV_NO_HISTORY"); return; }
             var e = estimate.get();
             observed(!e.supported() ? "EV_SPARSE" : e.netBps()>0 ? "EV_POSITIVE" : "EV_NONPOSITIVE");
@@ -2676,7 +2687,8 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
-            observeExpectancy(symbol,regime,positionSize*(entryLimitPrice!=null ? entryLimitPrice : currentPrice));
+            observeExpectancy(symbol,regime,entryLimitPrice!=null ? entryLimitPrice : currentPrice,
+                    positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");

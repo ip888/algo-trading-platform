@@ -234,6 +234,7 @@ class HistoricalEngineAuditTest {
                 var date = session.getKey();
                 var day = session.getValue();
                 var proxy = basket(day);
+                var picks = new TreeMap<Instant,Map<String,RankedUniverse.Pick>>();
                 var regimes = new TreeMap<Instant,MarketRegime>();
                 var signals = new EnumMap<Arm,Map<Instant,List<Candidate>>>(Arm.class);
                 for (var arm : Arm.values()) signals.put(arm,new TreeMap<>());
@@ -279,6 +280,10 @@ class HistoricalEngineAuditTest {
                         var selected = cycle.signal(() -> combined(symbol,now,regime,bars,benchmark,
                                 broker,base,confidence,proposals,manager));
                         signals.get(Arm.COMBINED).computeIfAbsent(now,k->new ArrayList<>()).addAll(selected);
+                        if (!selected.isEmpty()) {
+                            var pick = RankedUniverse.pick(symbol,bars,benchmark,regime,false,now);
+                            if (pick!=null) picks.computeIfAbsent(now,k->new TreeMap<>()).put(symbol,pick);
+                        }
                         if (!selected.isEmpty()) funnel.merge(key+"combined.BUY",1,Integer::sum);
                     }
                 }
@@ -297,7 +302,7 @@ class HistoricalEngineAuditTest {
                                         +" fraction="+fraction+" slots="+tier.maxPositions());
                             var funded = replay(date,day,signals.get(arm),capStats.cash,configured);
                             if (arm==Arm.COMBINED) exits.observe(date,split,day,signals.get(arm),
-                                    funded,configured,regimes,capital);
+                                    funded,configured,regimes,capital,picks);
                             capStats.add(funded,regimes);
                             // Sensitivity case only. Hold the allocation constant within each model.
                             var small = new Rules(3,.20*(1-.03),.01,.014,.015,bps,LocalTime.of(15,45));
@@ -310,7 +315,7 @@ class HistoricalEngineAuditTest {
                             var stats = results.computeIfAbsent(key,k->new Stats(capital));
                             var result = replay(date,day,signals.get(arm),stats.cash,rules);
                             if (period.equals("continuous") && arm==Arm.COMBINED && capital==10000)
-                                exits.observe(date,split,day,signals.get(arm),result,rules,regimes,capital);
+                                exits.observe(date,split,day,signals.get(arm),result,rules,regimes,capital,picks);
                             stats.add(result,regimes);
                         }
                     }

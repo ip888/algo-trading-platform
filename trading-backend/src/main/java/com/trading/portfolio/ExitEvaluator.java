@@ -9,6 +9,7 @@ import com.trading.exits.ExitStrategyManager;
 import com.trading.exits.Phase2ExitStrategies;
 import com.trading.exits.TimeDecayExitManager;
 import com.trading.exits.TrailingTargetManager;
+import com.trading.exits.AdaptiveExitEngine.Excursion;
 import com.trading.execution.SmartOrderTypeSelector;
 import com.trading.execution.SmartOrderTypeSelector.OrderContext;
 import com.trading.monitoring.PositionProtectionAuditor;
@@ -77,6 +78,19 @@ final class ExitEvaluator {
     private final Phase2ExitStrategies phase2ExitStrategies;
     private final TimeDecayExitManager timeDecayExitManager;
     private final TrailingTargetManager trailingTargetManager;
+    private final java.util.concurrent.ConcurrentMap<String,Excursion> excursions =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private void sampleExitPath(TradePosition lot, double entry, double quantity, double price) {
+        if (lot.entryTime()==null || lot.entryPrice()!=entry || lot.quantity()!=quantity) return;
+        var point = excursions.compute(lot.symbol(),(s,prior)->
+                Excursion.observe(prior,lot.entryTime(),entry,quantity,price));
+        if (point!=null) {
+            logger.info("EXIT_PATH symbol={} entered={} peakBps={} troughBps={} markBps={} givebackBps={} stop={} target={}",
+                    lot.symbol(),point.entered(),point.peakBps(),point.troughBps(),point.lastBps(),
+                    point.peakBps()-point.lastBps(),lot.stopLoss(),lot.takeProfit());
+        }
+    }
     private final SmartOrderTypeSelector orderTypeSelector;
     private final TestModeSimulator testSimulator;
     private final ConfigSelfHealer configSelfHealer;
@@ -423,6 +437,7 @@ final class ExitEvaluator {
      * (TP, SL, time-based, EOD, reconciliation, regime flip, cleanup).
      */
     void clearPositionTracking(String symbol) {
+        excursions.remove(symbol);
         riskGate.globalHeldSymbols().remove(symbol);
         riskGate.scalpHeldSymbols().remove(symbol);
         trailingTargetManager.removePosition(symbol);
@@ -932,6 +947,8 @@ final class ExitEvaluator {
                     boolean stopHit = durable && breached(position, currentPrice, config.getMaxLossPercent());
                     if (lossOnly && !stopHit) continue;
                     if (stopHit) handledLosses.add(symbol);
+                    // Read-only evidence. Never add work ahead of an urgent exit.
+                    if (durable && !stopHit && !lossOnly) sampleExitPath(position,entryPrice,qty,currentPrice);
 
                     // Calculate current volatility (simplified - using price movement)
                     double volatility = Math.abs(currentPrice - entryPrice) / entryPrice;

@@ -71,6 +71,13 @@ public final class SessionSimulator {
     public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
                                 Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
                                 Policy policy, Controls limits) {
+        return replayWithExits(date,tape,decisions,openingCash,rules,c -> policy,limits);
+    }
+
+    /** Select a plan from the signal only. Once opened, a lot retains its original policy. */
+    static Result replayWithExits(LocalDate date, Map<String,List<Bar>> tape,
+                                  Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
+                                  java.util.function.Function<Candidate,Policy> exits, Controls limits) {
         Map<String,Instant> resume = new HashMap<>();
         if (!(openingCash > 0 && Double.isFinite(openingCash)) || tape.isEmpty())
             throw new IllegalArgumentException("Invalid cash or empty universe");
@@ -116,7 +123,7 @@ public final class SessionSimulator {
                         if (limits!=null && shares*price < limits.minimum()) shares=0;
                         if (shares > 0) {
                             cash -= shares*unit;
-                            positions.put(c.symbol(), new Lot(c,shares,price,bracket(policy,price,rules,tape.get(c.symbol()),i)));
+                            positions.put(c.symbol(), new Lot(c,shares,price,bracket(exits.apply(c),price,rules,tape.get(c.symbol()),i)));
                             continue;
                         }
                         why = Reject.CASH;

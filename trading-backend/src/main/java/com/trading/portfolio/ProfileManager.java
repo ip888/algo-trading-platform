@@ -29,6 +29,7 @@ import com.trading.analysis.DecisionCycle;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.strategy.StrategyManager;
 import com.trading.strategy.ExpectedValueEngine;
+import com.trading.strategy.EtfEconomics;
 import com.trading.strategy.RankedUniverse;
 import com.trading.strategy.SymbolSelector;
 import com.trading.strategy.TradingProfile;
@@ -482,6 +483,13 @@ public class ProfileManager implements Runnable {
             }
             String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
             double friction = config.getEngineFrictionBps();
+            if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
+                    && config.getMainBullishSymbols().contains(symbol) && pick.rangeFraction()>0) {
+                var shadow = EtfEconomics.assess(pick);
+                logger.info("ETF24_SHADOW symbol={} band={} bearConfirmed={} bandConfirmed={} exit={} minGrossBps={}",
+                        symbol,shadow.band(),shadow.bearConfirmed(),shadow.bandConfirmed(),shadow.exit(),
+                        EtfEconomics.minimumGrossBps(friction));
+            }
             var payoff = com.trading.strategy.SmallAccountEngine.payoff(price,stop,target,quantity,friction);
             if (payoff.isPresent()) {
                 var x = payoff.get();

@@ -173,6 +173,7 @@ public final class DailyCloseJob {
                     database.updateTradeFills(c.tradeId(), c.newEntry(), c.newExit(), c.newPnl());
                     var row = new LinkedHashMap<String, Object>();
                     row.put("symbol", c.symbol());
+                    row.put("tradeId", c.tradeId());
                     row.put("pnlBefore", round2(c.oldPnl()));
                     row.put("pnlAfter", round2(c.newPnl()));
                     applied.add(row);
@@ -205,20 +206,25 @@ public final class DailyCloseJob {
             // re-run for a PAST date (e.g. a fill-repricing backfill) has no broker figure to compare with.
             digest.put("historical", historical);
             int openPositions = 0;
-            double gap = 0;
+            double gap = Double.NaN;
             if (!historical) {
                 var account = client.getAccount();
-                double equity = account.path("equity").asDouble();
-                double lastEquity = account.has("last_equity") ? account.path("last_equity").asDouble() : equity;
+                double equity = account == null ? Double.NaN : account.path("equity").asDouble(Double.NaN);
+                double lastEquity = account == null ? Double.NaN : account.path("last_equity").asDouble(Double.NaN);
                 openPositions = client.getPositions().size();
-                double brokerDelta = equity - lastEquity;
-                gap = net - brokerDelta;
-                digest.put("equity", round2(equity));
-                digest.put("lastEquity", round2(lastEquity));
-                digest.put("brokerEquityDelta", round2(brokerDelta));
-                digest.put("gap", round2(gap));
                 digest.put("openPositions", openPositions);
-                digest.put("comparable", openPositions == 0);
+                if (Double.isFinite(equity)) digest.put("equity", round2(equity));
+                if (Double.isFinite(lastEquity)) digest.put("lastEquity", round2(lastEquity));
+                if (Double.isFinite(equity) && Double.isFinite(lastEquity)) {
+                    double brokerDelta = equity - lastEquity;
+                    gap = net - brokerDelta;
+                    digest.put("brokerEquityDelta", round2(brokerDelta));
+                    digest.put("gap", round2(gap));
+                    digest.put("comparable", openPositions == 0);
+                } else {
+                    digest.put("comparable", false);
+                    alerts.add("Incomplete broker equity snapshot. Daily equity comparison unavailable.");
+                }
             }
 
             // 4) What the bot declined to do (ET-day window)
@@ -247,7 +253,7 @@ public final class DailyCloseJob {
             // 6) Alerts
             double limit = config.getDigestGapAlertUsd();
             digest.put("gapAlertLimitUsd", limit);
-            if (!historical && openPositions == 0 && Math.abs(gap) > limit) {
+            if (Double.isFinite(gap) && openPositions == 0 && Math.abs(gap) > limit) {
                 alerts.add(DigestLedger.gapAlert(gap, limit));
             }
             if (openPositions > 0) {

@@ -274,4 +274,16 @@ class DailyCloseJobTest {
         job.tick(ZonedDateTime.of(saturday.atTime(17, 0), ET));
         assertNull(job.loadDigest(saturday.toString()));
     }
+
+    @Test void missingPriorEquityDoesNotFabricateAFlatDay() throws Exception {
+        when(client.getOrderHistory(null, 500)).thenReturn(M.readTree("[]"));
+        when(client.getAccount()).thenReturn(M.readTree("{\"equity\":\"1000.0\"}"));
+        var digest = job.runFor(DAY);
+        assertEquals(false, digest.get("comparable"));
+        assertEquals(1000.0, digest.get("equity"));
+        assertFalse(digest.containsKey("lastEquity"));
+        assertFalse(digest.containsKey("brokerEquityDelta"));
+        assertFalse(digest.containsKey("gap"));
+        assertTrue(digest.get("alerts").toString().contains("Incomplete broker equity snapshot"));
+    }
 }

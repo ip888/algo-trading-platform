@@ -136,11 +136,89 @@ public final class StrategyManager {
                                  MarketRegime regime) {
         gates.clear();
         lastAudit = null;
+        settled = List.of();
+        rankedScore = 0;
+        flatContext = positionQty == 0 ? new EntryContext(symbol,currentPrice,regime,DecisionCycle.frontier()) : null;
         if (auditOnly != null && (positionQty != 0 || regime != MarketRegime.WEAK_BULL))
             auditOnly.weakBullDeferral.remove(symbol);
         currentRegime = regime == null ? MarketRegime.HIGH_VOLATILITY : regime;
         var candidate = evaluateCandidate(symbol, currentPrice, positionQty, currentRegime);
         return enforceEntryRules(candidate, symbol, regime);
+    }
+
+    private record EntryContext(String symbol, double price, MarketRegime regime, java.time.Instant cut) {}
+    private EntryContext flatContext;
+    private List<Bar> settled = List.of();
+    private double rankedScore;
+    public double rankedScore() { return rankedScore; }
+
+    /** One decision for the same flat symbol, price and completed-bar frontier.
+     * A ranking score never increases position size or confidence. */
+    public TradingSignal routeRanked(String symbol, double price, MarketRegime regime,
+                                     TradingSignal incumbent, RankedUniverse.Pick pick) {
+        var cut = DecisionCycle.frontier();
+        var context = flatContext;
+        flatContext = null;
+        rankedScore = getLastSignalConfidence();
+        if (cut == null || !new EntryContext(symbol,price,regime,cut).equals(context)
+                || pick == null || !pick.current(symbol,regime,cut)) {
+            gates.add(StrategyGate.E2_NO_DATA);
+            return incumbent;
+        }
+        gates.add(switch(pick.market()) {
+            case "UP" -> StrategyGate.E2_MARKET_UP;
+            case "DOWN" -> StrategyGate.E2_MARKET_DOWN;
+            case "RANGE" -> StrategyGate.E2_MARKET_RANGE;
+            case "HIGH_VOLATILITY" -> StrategyGate.E2_MARKET_HIGH_VOLATILITY;
+            default -> StrategyGate.E2_MARKET_UNKNOWN;
+        });
+        for (var p : pick.proposals()) if (p.eligible()) {
+            switch (p.source()) {
+                case "ORB" -> gates.add(StrategyGate.E2_ORB);
+                case "TREND" -> gates.add(StrategyGate.E2_TREND);
+                case "MOMENTUM" -> gates.add(StrategyGate.E2_MOMENTUM);
+                case "MEAN_REVERSION" -> gates.add(StrategyGate.E2_MEAN_REVERSION);
+            }
+        }
+        var best = pick.best();
+        if (best.isEmpty()) {
+            gates.add(StrategyGate.E2_NO_SETUP);
+            return incumbent;
+        }
+        if (!(Double.isFinite(price) && price > 0 && Double.isFinite(pick.reference())
+                && pick.reference() > 0 && Math.abs(price / pick.reference() - 1) <= .002)) {
+            gates.add(StrategyGate.E2_PRICE);
+            return incumbent;
+        }
+        if (incumbent instanceof TradingSignal.Buy) {
+            rankedScore = best.get().score();
+            gates.add(StrategyGate.E2_CONFIRMED);
+            return incumbent;
+        }
+        if (!(incumbent instanceof TradingSignal.Hold)
+                || !java.util.Set.of("DEC_STRATEGY_HOLD","DEC_MTF_HOLD","DEC_MTF_ALIGNMENT").contains(decisionCode(incumbent))
+                || lastAudit == null || !MtfEntryAudit.admits(lastAudit.route())
+                || lastAudit.outcome() == MtfEntryAudit.Outcome.ERROR
+                || inverseEtfAssets.contains(symbol) || regime == null
+                || regime == MarketRegime.HIGH_VOLATILITY || regime == MarketRegime.STRONG_BEAR
+                || !("UP".equals(pick.market()) || "RANGE".equals(pick.market()))) {
+            gates.add(StrategyGate.E2_VETO);
+            return incumbent;
+        }
+        boolean daily = lastAudit.outcome() == MtfEntryAudit.Outcome.BUY;
+        long votes = pick.proposals().stream().filter(IntradayEngine.Proposal::eligible)
+                .map(IntradayEngine.Proposal::source).distinct().count();
+        if ((!daily && votes < 2) || breakoutVeto(settled,price) != null) {
+            gates.add(StrategyGate.E2_DAILY);
+            return incumbent;
+        }
+        var signal = enforceEntryRules(new TradingSignal.Buy("Confirmed intraday " + best.get().source()),symbol,regime);
+        if (signal instanceof TradingSignal.Buy) {
+            rankedScore = best.get().score();
+            activeStrategy = "E2_" + best.get().source();
+            gates.add(StrategyGate.E2_SELECTED);
+        }
+        return signal;
     }
 
     private boolean weakBearRestricted(String symbol) {
@@ -212,6 +290,7 @@ public final class StrategyManager {
             }
 
             var bars = DecisionCycle.history(client.getMarketHistory(symbol, 100), "1Day");
+            settled = bars;
             var closes = bars.stream().map(Bar::close).toList();
             var volumes = bars.stream().mapToLong(Bar::volume).boxed().toList();
 
@@ -879,6 +958,9 @@ public final class StrategyManager {
     private TradingSignal.Hold breakoutVeto(String symbol, double price) throws Exception {
         // Use settled daily history, not the still-forming volume of the breakout minute.
         var history = DecisionCycle.history(client.getMarketHistory(symbol, 100), "1Day");
+        return breakoutVeto(history,price);
+    }
+    private TradingSignal.Hold breakoutVeto(List<Bar> history, double price) {
         if (history == null || history.size() < 52) return new TradingSignal.Hold("ORB: missing trend evidence");
         var window = history.subList(history.size() - 52, history.size());
         java.time.Instant last = null;

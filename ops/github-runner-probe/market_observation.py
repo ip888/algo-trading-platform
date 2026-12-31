@@ -659,6 +659,126 @@ def sqlite_observation(path,session_info,now):
     return output
 
 
+def execution_costs(fetch, result, feed, configured_bps):
+    """Private, order-linked price shortfall. Never add this to fill-based P&L."""
+    orders = value(result, 'session_orders', list)
+    if orders is None or not result.get('activities_complete'):
+        return {'status': 'incomplete_sources'}
+    if feed not in ('iex', 'sip'):
+        return {'status': 'unsupported_feed'}
+    try:
+        bps = number(configured_bps)
+        if not 0 <= bps < 10000:
+            raise ValueError()
+    except (ValueError, TypeError, OverflowError):
+        return {'status': 'invalid_model'}
+    grouped = {}
+    seen = set()
+    for fill in result['fills']:
+        ident, key = fill.get('id'), fill.get('order_id')
+        if (not isinstance(ident, str) or not ident.strip() or ident in seen
+                or not isinstance(key, str) or not key.strip()):
+            return {'status': 'invalid_fill_identity'}
+        grouped.setdefault(key, []).append(fill)
+        seen.add(ident)
+    by_id = {o['id']: o for o in orders}
+    if len(by_id) != len(orders):
+        return {'status': 'invalid_order_identity'}
+    report = {'status': 'no_fills', 'feed': feed,
+              'model_round_trip_bps': bps, 'fees': 'not_reconciled', 'fill_count': len(seen),
+              'orders': [], 'by_reference': {}}
+    requests = 0
+    for key, fills in grouped.items():
+        row = {'order_id': key, 'fills': len(fills), 'status': 'unmatched_order'}
+        report['orders'].append(row)
+        order = by_id.get(key)
+        if not order:
+            continue
+        kind = order.get('type')
+        if kind not in ('market', 'limit', 'stop') or (kind == 'stop' and order.get('side') != 'sell'):
+            row['status'] = 'unsupported_order'
+            continue
+        try:
+            row['status'] = 'unverified_execution'
+            symbol, side = order['symbol'], order['side']
+            submitted = instant(order['submitted_at'])
+            if (not isinstance(symbol, str) or not symbol.isascii() or not symbol.isalpha()
+                    or not symbol.isupper() or side not in ('buy', 'sell')):
+                continue
+            qty = paid = Decimal(0)
+            for f in fills:
+                if (f.get('activity_type') != 'FILL' or f['side'] != side or f['symbol'] != symbol
+                        or instant(f['transaction_time']) < submitted):
+                    raise ValueError()
+                q, p = Decimal(str(f['qty'])), Decimal(str(f['price']))
+                if not (1e-12 <= q < 1e10 and .000001 <= p < 1e10):
+                    raise ValueError()
+                qty += q
+                paid += p*q
+            if (qty != Decimal(str(order['filled_qty'])) or
+                    abs(number(order['filled_avg_price']) - float(paid/qty)) > .0001):
+                continue
+            row['status'] = 'missing_reference'
+            if side == 'sell' and kind in ('limit', 'stop'):
+                # Resting exits may be submitted hours before their trigger. Keep
+                # gap/limit deviations separate from arrival-midpoint shortfall.
+                benchmark = kind + '_price'
+                reference = number(order[benchmark])
+                if not .000001 <= reference < 1e10:
+                    continue
+            else:
+                if requests >= 12:
+                    row['status'] = 'sample_limit'
+                    continue
+                requests += 1
+                benchmark = 'pre_submission_midpoint'
+                query = urllib.parse.urlencode({
+                    'symbols': symbol, 'feed': feed, 'sort': 'desc', 'limit': 1, 'asof': '-',
+                    'start': stamp(submitted - dt.timedelta(seconds=5)),
+                    'end': stamp(submitted - dt.timedelta(microseconds=1))})
+                page = attempt(fetch, DATA + '/v2/stocks/quotes?' + query)
+                if page['status'] != 'ok':
+                    continue
+                quote, = page['value']['quotes'][symbol]
+                age = (submitted - instant(quote['t'])).total_seconds()
+                bid, ask = number(quote['bp']), number(quote['ap'])
+                if not (0 < age <= 5 and .000001 <= bid <= ask < 1e10):
+                    continue
+                reference = (bid+ask)/2
+                row.update(quote_age_seconds=age, spread_bps=(ask-bid)/reference*10000)
+            notional = reference * float(qty)
+            signed = (1 if side == 'buy' else -1) * (float(paid)-notional)
+            model = notional * bps / 20000
+            row.update(status='matched', symbol=symbol, side=side, quantity=float(qty),
+                       fill_vwap=float(paid/qty), benchmark=benchmark, reference=reference,
+                       order_type=kind, price_cost_usd=signed,
+                       model_usd=model, excess_usd=signed-model, price_cost_bps=signed/notional*10000)
+            group = f'{side}/{kind}/{benchmark}'
+            bucket = report['by_reference'].setdefault(group, dict(orders=0, notional=0, price_cost_usd=0, model_usd=0))
+            bucket['orders'] += 1
+            bucket['notional'] += notional
+            bucket['price_cost_usd'] += signed
+            bucket['model_usd'] += model
+            bucket['weighted_bps'] = 10000 * bucket['price_cost_usd'] / bucket['notional']
+            bucket['excess_bps'] = bucket['weighted_bps'] - bps/2
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            continue
+    # The activities and orders queries are independent snapshots. A newly
+    # reported execution may be missing on one side of the join.
+    for key, order in by_id.items():
+        if key not in grouped:
+            try:
+                if number(order['filled_qty']) == 0:
+                    continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+            report['orders'].append({'order_id': key, 'fills': 0, 'status': 'missing_fill_evidence'})
+    matched = sum(b['orders'] for b in report['by_reference'].values())
+    if report['orders']:
+        report['status'] = ('complete' if matched == len(report['orders']) else 'partial' if matched else 'unavailable')
+    return report
+
+
 def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False):
     clock_now = (lambda: dt.datetime.now(UTC)) if now is None else (lambda: now)
     now=clock_now().astimezone(UTC)
@@ -726,6 +846,14 @@ def collect(fetch,settings,now=None,db_path='/data/trades.db',only_session=False
                       'db_integrity_ok':result['database'].get('integrity_ok') is True,
                       'clock_consistent':type(clock.get('is_open')) is bool and clock['is_open']==regular,
                       'full_signal_order_correlation_available':False}
+    # Last, so quote failures cannot displace the health and protection checks.
+    try:
+        execution = execution_costs(fetch, result, feed, settings.get('ENGINE_FRICTION_BPS', 10))
+        result['costs']['execution'] = execution
+        if execution['status'] in ('complete', 'partial'):
+            result['costs']['slippage'] = 'see_execution_by_reference_decision_price_unknown'
+    except Exception:
+        result['costs']['execution'] = {'status': 'incomplete'}
     result['capture_finished_at']=stamp(clock_now())
     result['completed']=True
     return result

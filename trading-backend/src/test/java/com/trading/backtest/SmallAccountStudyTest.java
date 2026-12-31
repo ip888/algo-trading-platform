@@ -21,14 +21,12 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Predefined chronological ETF comparison. Runs without any broker connection. */
 @EnabledIfSystemProperty(named="etf.csv",matches=".+")
 class SmallAccountStudyTest {
-    private static final Set<String> LONGS=Set.of("XLF","XLE","XLP","XOP","URA","OIH","QQQ","GLD","SPY");
     private static final LocalDate FIRST=LocalDate.of(2024,10,1);
     private final JointBooks results=new JointBooks();
     private final Map<String,Integer> coverage=new TreeMap<>();
     private final Config config = new Config();
     private final LocalTime flatten = LocalTime.parse(config.getEodExitTime());
     private final LocalTime cutoff = flatten.minusMinutes(config.getMainEodEntryCutoffMinutes());
-    private record Observation(RankedUniverse.Pick pick, boolean routed, String route) {}
     private boolean forward;
     private Period period(LocalDate date) {
         if (forward) return date.isBefore(LocalDate.of(2025,10,1)) ? Period.FIT :
@@ -58,14 +56,7 @@ class SmallAccountStudyTest {
     private void run(EtfMinutes data) throws Exception {
         data.history.forEach((s,days)->System.out.println("ETF23_SERIES "+s+" sessions="+days.size()
                 +" incomplete="+data.rejected.getOrDefault(s,0)));
-        var names=new TreeSet<>(config.getMainBullishSymbols());
-        names.retainAll(LONGS);
-        assertTrue(names.containsAll(List.of("XLE","XLF","XLP","SPY")));
-        var broker=data.broker();
-        var detector=new MarketRegimeDetector(broker,config,null);
-        detector.setNowSupplier(broker::getSimulatedNow);
-        var manager=new StrategyManager(broker,new MultiTimeframeAnalyzer(broker,config),config);
-        manager.setNowSupplier(()->broker.getSimulatedNow().atZone(ET));
+        var scanner=new EtfSignalTape(data,config,cutoff);
         var grid=new ArrayList<Pair>();
         for (var entry:Entry.values()) for(var exit:SmallAccountEngine.EXITS) grid.add(new Pair(entry,exit));
         // The extension is fully prespecified. All three periods are forward checks.
@@ -82,41 +73,12 @@ class SmallAccountStudyTest {
                 System.out.println("ETF23_LOCK "+chosen);
             }
             var day=new TreeMap<>(session.getValue());
-            day.keySet().retainAll(names);
+            day.keySet().retainAll(scanner.names);
             if (!day.containsKey("SPY")) { count(p+" noSPY"); continue; }
             for (String s:day.keySet()) count(p+" session "+s);
-            var modes=new TreeMap<Instant,String>();
-            List<Observation> tape=new ArrayList<>();
-            var spy=day.get("SPY");
-            for (int i=7;i<75;i++) {
-                var now=spy.get(i).timestamp();
-                if (!now.atZone(ET).toLocalTime().isBefore(cutoff)) break;
-                broker.advanceTo(now);
-                var reading=detector.getCurrentRegime();
-                var decision=EntryRegimePolicy.resolve(reading,config.getMinRegimeConfidence());
-                var mode=decision.regime();
-                count(p+" "+reading.volatilitySource());
-                // Use only actual proxy observations, never synthesize availability or
-                // treat one-share realized fallback scans as ordinary long admissions.
-                if (!decision.admits(mode) || reading.volatilitySource()!=VolatilitySource.VIXY_PROXY) {
-                    count(p+" excluded"); continue;
-                }
-                count(p+" "+mode);
-                modes.put(now,mode.name());
-                manager.setLatestVix(reading.vix());
-                var cycle=new DecisionCycle(now,DecisionCycle.Phase.READY);
-                var benchmark=List.copyOf(spy.subList(0,i));
-                for (String symbol:day.keySet()) {
-                    var bars=List.copyOf(day.get(symbol).subList(0,i));
-                    double mark=bars.getLast().close();
-                    var pick=RankedUniverse.pick(symbol,bars,benchmark,mode,false,now);
-                    var signal=cycle.signal(()->manager.routeRanked(symbol,mark,mode,
-                            manager.evaluate(symbol,mark,0,mode),pick));
-                    assertNotEquals("DEC_ERROR",StrategyManager.decisionCode(signal));
-                    if (pick!=null && pick.best().isPresent())
-                        tape.add(new Observation(pick,signal instanceof TradingSignal.Buy,manager.getActiveStrategy()));
-                }
-            }
+            var observed=scanner.scan(day,n->count(p+" "+n));
+            var modes=observed.modes();
+            var tape=observed.tape();
             // Validation and test are always reported for the baseline. If selection
             // lacks support there is no replacement winner on those periods.
             // Post-selection attribution only. Cross each locked leg with the baseline.

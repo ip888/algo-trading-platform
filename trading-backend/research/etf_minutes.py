@@ -65,7 +65,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=pathlib.Path)
     parser.add_argument("--sample", action="store_true")
-    parser.add_argument("--forward", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--forward", action="store_true")
+    mode.add_argument("--cycles", action="store_true", help="2.4 warmup and evaluation windows")
     args = parser.parse_args()
     extra = [f"2025-{i:02d}" for i in range(6,13)] + [f"2026-{i:02d}" for i in range(1,4)]
     args.out.mkdir(parents=True,exist_ok=True)
@@ -74,5 +76,9 @@ if __name__ == "__main__":
         db.execute("SET memory_limit='1700MB'")
         db.execute("SET TimeZone='UTC'")
         months = MONTHS+extra if args.forward else MONTHS
+        if args.cycles:
+            # Include 2.3 for the regression run. Each overlapping month is fetched once.
+            months = [m for _,m in (line.split() for line in
+                      pathlib.Path(__file__).with_name("etf_months.sha256").read_text().splitlines())]
         for month in (months[:1] if args.sample else months):
             extract(db,args.out,pathlib.Path(scratch),month,EXTENSION if month in extra else BASE)

@@ -22,7 +22,7 @@ public final class RankedUniverse {
                     .sorted(Comparator.comparingDouble(IntradayEngine.Proposal::score).reversed()
                             .thenComparing(IntradayEngine.Proposal::source)).findFirst();
         }
-        private boolean eligible(String source) {
+        boolean eligible(String source) {
             return proposals.stream().anyMatch(p -> source.equals(p.source()) && p.eligible()
                     && Double.isFinite(p.score()) && p.score()>0 && p.score()<=1);
         }

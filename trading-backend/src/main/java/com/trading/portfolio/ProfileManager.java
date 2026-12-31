@@ -1920,6 +1920,9 @@ public class ProfileManager implements Runnable {
         }
         evaluatedSymbols++;
         observed(StrategyManager.decisionCode(signal));
+        var audit = strategyManager.lastMtfAudit();
+        if (audit != null && currentPosition.isEmpty() && entryCycle != null)
+            observed(audit.code() + (signal instanceof TradingSignal.Buy ? "_LIVE_BUY" : "_LIVE_OTHER"));
         if (signal instanceof TradingSignal.Hold) holdDecisions++;
         else if (signal instanceof TradingSignal.Sell) sells++;
         else buys++;

@@ -42,13 +42,16 @@ public final class FillReconciler {
     private FillReconciler() {}
 
     public static Result reconcile(List<TradeRow> trades, JsonNode orders, double qtyTolerance) {
+        if (!Double.isFinite(qtyTolerance) || qtyTolerance < 0 || qtyTolerance >= 1) {
+            throw new IllegalArgumentException("Invalid relative quantity tolerance");
+        }
         var fills = new ArrayList<Fill>();
         if (orders != null && orders.isArray()) {
             for (JsonNode o : orders) {
                 double q = o.path("filled_qty").asDouble(0);
                 double p = o.path("filled_avg_price").asDouble(0);
                 String at = o.path("filled_at").asText("");
-                if (q <= 0 || p <= 0 || at.isEmpty() || "null".equals(at)) continue;
+                if (!Double.isFinite(q) || !Double.isFinite(p) || q <= 0 || p <= 0 || at.isEmpty() || "null".equals(at)) continue;
                 try {
                     fills.add(new Fill(o.path("symbol").asText(), o.path("side").asText(), q, p, Instant.parse(at)));
                 } catch (Exception ignored) { /* malformed timestamp: skip this order */ }
@@ -62,6 +65,14 @@ public final class FillReconciler {
 
         for (int i = 0; i < sorted.size(); i++) {
             TradeRow t = sorted.get(i);
+            if (!Double.isFinite(t.quantity()) || t.quantity() <= 0 || t.exitTime().isBefore(t.entryTime())) {
+                skipped.add(t.symbol() + "#" + t.id() + ": invalid recorded quantity or timestamps");
+                continue;
+            }
+            Instant previousEntry = Instant.MIN;
+            for (int j = i - 1; j >= 0; j--) {
+                if (sorted.get(j).symbol().equals(t.symbol())) { previousEntry = sorted.get(j).entryTime(); break; }
+            }
             Instant nextEntry = Instant.MAX;
             for (int j = i + 1; j < sorted.size(); j++) {
                 if (sorted.get(j).symbol().equals(t.symbol())) { nextEntry = sorted.get(j).entryTime(); break; }
@@ -69,25 +80,42 @@ public final class FillReconciler {
             Instant sellEnd = t.exitTime().plus(EXIT_GRACE);
             if (nextEntry.isBefore(sellEnd)) sellEnd = nextEntry;
 
+            boolean ambiguous = false;
             double buyQty = 0, buyVal = 0, sellQty = 0, sellVal = 0;
             for (Fill f : fills) {
                 if (!f.symbol().equals(t.symbol())) continue;
                 if ("buy".equals(f.side())
                         && !f.at().isBefore(t.entryTime().minus(ENTRY_WINDOW))
                         && !f.at().isAfter(t.entryTime().plus(ENTRY_WINDOW))) {
+                    // Either adjacent trade could claim this buy. Never re-use it
+                    // even if its quantity would satisfy each trade individually.
+                    if (!f.at().isAfter(previousEntry.plus(ENTRY_WINDOW))
+                            || !f.at().isBefore(nextEntry.minus(ENTRY_WINDOW))) {
+                        ambiguous = true;
+                        break;
+                    }
                     buyQty += f.qty(); buyVal += f.qty() * f.price();
                 } else if ("sell".equals(f.side())
                         && !f.at().isBefore(t.entryTime())
                         && !f.at().isAfter(sellEnd)) {
+                    if (f.at().equals(nextEntry) || (f.at().equals(t.entryTime()) && !previousEntry.equals(Instant.MIN))) {
+                        ambiguous = true;
+                        break;
+                    }
                     sellQty += f.qty(); sellVal += f.qty() * f.price();
                 }
+            }
+            if (ambiguous) {
+                skipped.add(t.symbol() + "#" + t.id() + ": ambiguous same-symbol fill window");
+                continue;
             }
             if (buyQty <= 0 || sellQty <= 0) {
                 skipped.add(t.symbol() + "#" + t.id() + ": no matching fills (buy=" + buyQty + ", sell=" + sellQty + ")");
                 continue;
             }
             if (Math.abs(sellQty - buyQty) / buyQty > qtyTolerance
-                    || Math.abs(buyQty - t.quantity()) / t.quantity() > qtyTolerance) {
+                    || Math.abs(buyQty - t.quantity()) / t.quantity() > qtyTolerance
+                    || Math.abs(sellQty - t.quantity()) / t.quantity() > qtyTolerance) {
                 skipped.add(String.format("%s#%d: qty mismatch (db=%.4f buy=%.4f sell=%.4f)",
                     t.symbol(), t.id(), t.quantity(), buyQty, sellQty));
                 continue;
@@ -95,6 +123,10 @@ public final class FillReconciler {
             double newEntry = buyVal / buyQty;
             double newExit = sellVal / sellQty;
             double newPnl = sellQty * (newExit - newEntry);
+            if (!Double.isFinite(newEntry) || !Double.isFinite(newExit) || !Double.isFinite(newPnl)) {
+                skipped.add(t.symbol() + "#" + t.id() + ": non-finite fill totals");
+                continue;
+            }
             if (Math.abs(newPnl - t.pnl()) < 0.005
                     && Math.abs(newEntry - t.entryPrice()) < 0.0005 && Math.abs(newExit - t.exitPrice()) < 0.0005) {
                 continue; // already exact

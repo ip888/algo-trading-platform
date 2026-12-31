@@ -35,7 +35,11 @@ import java.util.Optional;
  * data with a timestamp strictly before that point, exactly like the live bot never seeing the
  * future.
  */
-public final class HistoricalReplayBrokerClient implements BrokerClient {
+public final class HistoricalReplayBrokerClient implements BrokerClient, com.trading.strategy.OpeningRangeBreakoutStrategy.FiveMinuteReplay {
+    private boolean fiveMinuteOpening;
+    public void useFiveMinuteOpening(boolean enabled) { fiveMinuteOpening = enabled; }
+    @Override public boolean useFiveMinuteOpeningRange() { return fiveMinuteOpening; }
+
 
     private final Map<String, Map<String, List<Bar>>> barsBySymbolAndTimeframe;
     private final ObjectMapper objectMapper = new ObjectMapper();

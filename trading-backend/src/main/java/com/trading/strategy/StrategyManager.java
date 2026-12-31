@@ -136,11 +136,83 @@ public final class StrategyManager {
                                  MarketRegime regime) {
         gates.clear();
         lastAudit = null;
+        rankedScore = 0;
+        flatContext = positionQty == 0 ? new EntryContext(symbol,currentPrice,regime,DecisionCycle.frontier()) : null;
         if (auditOnly != null && (positionQty != 0 || regime != MarketRegime.WEAK_BULL))
             auditOnly.weakBullDeferral.remove(symbol);
         currentRegime = regime == null ? MarketRegime.HIGH_VOLATILITY : regime;
         var candidate = evaluateCandidate(symbol, currentPrice, positionQty, currentRegime);
         return enforceEntryRules(candidate, symbol, regime);
+    }
+
+    private record EntryContext(String symbol, double price, MarketRegime regime, java.time.Instant cut) {}
+    private EntryContext flatContext;
+    private double rankedScore;
+    public double rankedScore() { return rankedScore; }
+
+    public void repeatedSlot() {
+        gates.remove(StrategyGate.E2_NO_DATA);
+        gates.add(StrategyGate.E2_REPEATED);
+    }
+
+    /** One decision for the same flat symbol, price and completed-bar frontier.
+     * A ranking score never increases position size or confidence. */
+    public TradingSignal routeRanked(String symbol, double price, MarketRegime regime,
+                                     TradingSignal incumbent, RankedUniverse.Pick pick) {
+        var cut = DecisionCycle.frontier();
+        var context = flatContext;
+        flatContext = null;
+        rankedScore = getLastSignalConfidence();
+        boolean needsConfirmation = incumbent instanceof TradingSignal.Buy && !inverseEtfAssets.contains(symbol);
+        if (cut == null || !new EntryContext(symbol,price,regime,cut).equals(context)) {
+            gates.add(StrategyGate.E2_NO_DATA);
+            return needsConfirmation ? new TradingSignal.Hold("E2: invalid evaluation context") : incumbent;
+        }
+        if (pick == null || !pick.current(symbol,regime,cut)) {
+            gates.add(Math.floorMod(cut.getEpochSecond(),300) >= 120 ? StrategyGate.E2_WAIT_SLOT
+                    : pick == null ? StrategyGate.E2_NO_DATA : StrategyGate.E2_REPEATED);
+            return needsConfirmation ? new TradingSignal.Hold("E2: waiting for fresh closed bars") : incumbent;
+        }
+        gates.add(switch(pick.market()) {
+            case "UP" -> StrategyGate.E2_MARKET_UP;
+            case "DOWN" -> StrategyGate.E2_MARKET_DOWN;
+            case "RANGE" -> StrategyGate.E2_MARKET_RANGE;
+            case "HIGH_VOLATILITY" -> StrategyGate.E2_MARKET_HIGH_VOLATILITY;
+            default -> StrategyGate.E2_MARKET_UNKNOWN;
+        });
+        for (var p : pick.proposals()) if (p.eligible()) {
+            switch (p.source()) {
+                case "ORB" -> gates.add(StrategyGate.E2_ORB);
+                case "TREND" -> gates.add(StrategyGate.E2_TREND);
+                case "MOMENTUM" -> gates.add(StrategyGate.E2_MOMENTUM);
+                case "MEAN_REVERSION" -> gates.add(StrategyGate.E2_MEAN_REVERSION);
+            }
+        }
+        // Never replace a SELL, a quality/risk veto, a hedge or a dedicated scalp.
+        if (!needsConfirmation) {
+            gates.add(pick.best().isPresent() ? StrategyGate.E2_VETO : StrategyGate.E2_NO_SETUP);
+            return incumbent;
+        }
+        boolean opening = "ORB".equals(activeStrategy);
+        var best = opening ? pick.proposals().stream()
+                .filter(p -> "ORB".equals(p.source()) && p.eligible() && p.score()>0 && p.score()<=1)
+                .findFirst() : pick.best();
+        if (best.isEmpty() || !("UP".equals(pick.market()) || "RANGE".equals(pick.market()))) {
+            gates.add(StrategyGate.E2_NO_SETUP);
+            return new TradingSignal.Hold("E2: no intraday confirmation");
+        }
+        if (!(Double.isFinite(price) && price > 0 && Double.isFinite(pick.reference())
+                && pick.reference() > 0 && Math.abs(price / pick.reference() - 1) <= .002)) {
+            gates.add(StrategyGate.E2_PRICE);
+            return new TradingSignal.Hold("E2: price moved");
+        }
+        var signal = enforceEntryRules(incumbent,symbol,regime);
+        if (signal instanceof TradingSignal.Buy) {
+            rankedScore = best.get().score();
+            activeStrategy = "E2_" + best.get().source() + " / " + activeStrategy;
+            gates.add(StrategyGate.E2_SELECTED);
+        }
+        return signal;
     }
 
     private boolean weakBearRestricted(String symbol) {
@@ -796,6 +868,7 @@ public final class StrategyManager {
         if (r.equals("MTF data unavailable")) return "DEC_MTF_UNAVAILABLE";
         if (r.equals("Timeframes not aligned")) return "DEC_MTF_ALIGNMENT";
         if (r.startsWith("MTF gradient veto")) return "DEC_MTF_VETO";
+        if (r.startsWith("E2:")) return "DEC_INTRADAY_CONFIRMATION";
         if (r.startsWith("ORB:")) return "DEC_ORB_VETO";
         if (r.startsWith("Downtrend")) return "DEC_TREND_VETO";
         if (r.startsWith("Low volume")) return "DEC_VOLUME_VETO";

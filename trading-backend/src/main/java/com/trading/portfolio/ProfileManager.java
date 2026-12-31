@@ -181,6 +181,8 @@ public class ProfileManager implements Runnable {
     private int historyReads;
     private final DecisionCycle.Cursor entryEvents = new DecisionCycle.Cursor(Instant.now());
     private DecisionCycle entryCycle;
+    private final com.trading.strategy.RankedUniverse engineUniverse = new com.trading.strategy.RankedUniverse();
+    private com.trading.strategy.RankedUniverse.Snapshot engineSnapshot;
 
     private Optional<Bar> entryBar(String symbol, String stage) {
         if (entryCycle == null) {
@@ -1210,6 +1212,19 @@ public class ProfileManager implements Runnable {
         // candidates on a holding that may be closed later in this same scan.
         var activeSymbols = portfolio.getActiveStoredSymbols();
         Set<String> symbolsToProcess = exitFirstOrder(entryCycle.ready() ? targetSymbols : List.of(), activeSymbols);
+        engineSnapshot = null;
+        if (entryCycle.ready() && testSimulator == null && engineUniverse != null
+                && Math.floorMod(entryCycle.through().getEpochSecond(),300) < 120) {
+            try {
+                engineSnapshot = engineUniverse.scan(entryCycle,targetSymbols,activeSymbols,
+                        config.getInverseEtfSymbols(),regime,s -> client.getBars(s,"5Min",82));
+                symbolsToProcess = engineSnapshot.order(symbolsToProcess,activeSymbols);
+                logger.debug("{} E2 market={} covered={} missing={}",profilePrefix,engineSnapshot.market(),
+                        engineSnapshot.picks().size(),engineSnapshot.missing());
+            } catch (RuntimeException missing) {
+                logger.warn("{} Intraday ranking unavailable, preserving existing order",profilePrefix);
+            }
+        }
         if (testSimulator == null && rankingBars != null && !rankingBars.isEmpty()) {
             var now = Instant.now();
             rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
@@ -1898,7 +1913,15 @@ public class ProfileManager implements Runnable {
 
         // Evaluate strategy using regime
         var signal = entryCycle != null && currentPosition.isEmpty()
-                ? entryCycle.signal(() -> strategyManager.evaluate(symbol, currentPrice, qty, regime))
+                ? entryCycle.signal(() -> {
+                    var base = strategyManager.evaluate(symbol, currentPrice, qty, regime);
+                    if (testSimulator != null || engineUniverse == null) return base;
+                    var pick = engineUniverse.take(engineSnapshot,symbol,regime,entryCycle.through());
+                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
+                    if (pick == null && engineSnapshot != null && engineSnapshot.picks().containsKey(symbol))
+                        strategyManager.repeatedSlot();
+                    return routed;
+                })
                 : strategyManager.evaluate(symbol, currentPrice, qty, regime);
         // Held symbols still receive every risk and strategy exit. A possible add
         // must be a distinct closed event and cannot use an unknown regime.

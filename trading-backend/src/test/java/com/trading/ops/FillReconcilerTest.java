@@ -84,4 +84,34 @@ class FillReconcilerTest {
             order("IWM", "sell", 2.0, 101.0, T0.plusSeconds(600)));
         assertTrue(FillReconciler.reconcile(List.of(t), o, 0.03).corrections().isEmpty());
     }
+
+    @Test void overlappingEntryWindowsCannotReuseASingleBrokerBuy() throws Exception {
+        var first = trade(1, "ORCL", T0, T0.plusSeconds(20), 100, 101, 1, 1);
+        var second = trade(2, "ORCL", T0.plusSeconds(45), T0.plusSeconds(90), 100, 102, 1, 2);
+        var fills = orders(order("ORCL", "buy", 1, 100.1, T0.plusSeconds(1)),
+                order("ORCL", "sell", 1, 101, T0.plusSeconds(20)),
+                order("ORCL", "sell", 1, 102, T0.plusSeconds(90)));
+        var result = FillReconciler.reconcile(List.of(second, first), fills, 0.03);
+        assertTrue(result.corrections().isEmpty());
+        assertEquals(2, result.skipped().size());
+        assertTrue(result.skipped().stream().allMatch(s -> s.contains("ambiguous")));
+    }
+
+    @Test void toleranceCannotCompoundAcrossBuyAndSellQuantities() throws Exception {
+        var trade = trade(1, "XLE", T0, T0.plusSeconds(600), 100, 101, 1, 1);
+        var fills = orders(order("XLE", "buy", 1.02, 100, T0),
+                order("XLE", "sell", 1.04, 101, T0.plusSeconds(600)));
+        var result = FillReconciler.reconcile(List.of(trade), fills, 0.03);
+        assertTrue(result.corrections().isEmpty());
+        assertTrue(result.skipped().getFirst().contains("qty mismatch"));
+    }
+
+    @Test void invalidOrderPriceNeverBecomesACorrection() throws Exception {
+        var trade = trade(1, "XLE", T0, T0.plusSeconds(600), 100, 101, 1, 1);
+        var fills = orders(order("XLE", "buy", 1, Double.NaN, T0),
+                order("XLE", "sell", 1, 101, T0.plusSeconds(600)));
+        var result = FillReconciler.reconcile(List.of(trade), fills, 0.03);
+        assertTrue(result.corrections().isEmpty());
+        assertTrue(result.skipped().getFirst().contains("no matching fills"));
+    }
 }

@@ -3299,33 +3299,35 @@ public class TradeDatabase implements AutoCloseable {
                            double entryPrice, double exitPrice, double quantity, double pnl,
                            String exitReason, String entryReason) {}
 
-    /** Closed trades of {@code broker} whose exit_time falls in [from, to). */
+    /** Closed trades of {@code broker} whose exit_time falls in [from, to). Never return a partial ledger. */
     public java.util.List<TradeRow> getClosedTradesBetween(String broker, Instant from, Instant to) {
         // exit_time is Instant.toString() (variable fractional digits), so narrow by date prefix in SQL
         // and do the exact comparison in Java rather than trusting string order at second boundaries.
         String sql = "SELECT id, symbol, strategy, entry_time, exit_time, entry_price, exit_price, quantity, pnl, " +
                      "exit_reason, entry_reason FROM trades WHERE broker = ? AND status = 'CLOSED' " +
-                     "AND exit_time >= ? ORDER BY exit_time";
+                     "AND exit_time >= ? AND exit_time < ? ORDER BY exit_time, id";
         var out = new java.util.ArrayList<TradeRow>();
         long stamp = lock.readLock();
         try (var ps = connection.prepareStatement(sql)) {
             ps.setString(1, broker);
-            ps.setString(2, from.minus(java.time.Duration.ofDays(1)).toString().substring(0, 10));
+            ps.setString(2, from.toString().substring(0, 10));
+            ps.setString(3, to.plus(java.time.Duration.ofDays(1)).toString().substring(0, 10));
             try (var rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String et = rs.getString("exit_time");
-                    if (et == null) continue;
-                    Instant exit;
-                    try { exit = Instant.parse(et); } catch (Exception e) { continue; }
+                    Instant exit = Instant.parse(rs.getString("exit_time"));
                     if (exit.isBefore(from) || !exit.isBefore(to)) continue;
+                    double pnl = rs.getDouble("pnl");
+                    if (rs.wasNull() || !Double.isFinite(pnl)) {
+                        throw new IllegalStateException("Invalid P&L for closed trade " + rs.getInt("id"));
+                    }
                     out.add(new TradeRow(rs.getInt("id"), rs.getString("symbol"), rs.getString("strategy"),
                         Instant.parse(rs.getString("entry_time")), exit,
                         rs.getDouble("entry_price"), rs.getDouble("exit_price"), rs.getDouble("quantity"),
-                        rs.getDouble("pnl"), rs.getString("exit_reason"), rs.getString("entry_reason")));
+                        pnl, rs.getString("exit_reason"), rs.getString("entry_reason")));
                 }
             }
         } catch (Exception e) {
-            logger.warn("getClosedTradesBetween failed: {}", e.getMessage());
+            throw new IllegalStateException("Cannot read complete closed trade ledger", e);
         } finally {
             lock.unlockRead(stamp);
         }
@@ -3341,9 +3343,9 @@ public class TradeDatabase implements AutoCloseable {
             ps.setDouble(2, exitPrice);
             ps.setDouble(3, pnl);
             ps.setInt(4, id);
-            ps.executeUpdate();
+            if (ps.executeUpdate() != 1) throw new IllegalStateException("Missing closed trade " + id);
         } catch (SQLException e) {
-            logger.error("updateTradeFills failed for trade {}: {}", id, e.getMessage());
+            throw new IllegalStateException("Cannot update fills for trade " + id, e);
         } finally {
             lock.unlockWrite(stamp);
         }

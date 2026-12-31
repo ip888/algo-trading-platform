@@ -43,9 +43,9 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/etf"
           "$RUNNER_TEMP/etf/bin/pip" install --only-binary=:all: --no-deps duckdb==1.4.4
-          "$RUNNER_TEMP/etf/bin/python" research/etf_minutes.py "$RUNNER_TEMP/bars" --sample
+          "$RUNNER_TEMP/etf/bin/python" research/etf_minutes.py "$RUNNER_TEMP/bars"
       - name: Run Java tests
-        run: mvn -B -ntp clean verify
+        run: mvn -B -ntp clean verify -Detf.csv="$RUNNER_TEMP/bars" -DargLine="-Xmx3500m"
       - name: Upload Java test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

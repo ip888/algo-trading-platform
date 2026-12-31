@@ -5,13 +5,18 @@ import hashlib
 import pathlib
 import subprocess
 import tempfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from collections import defaultdict
 
 import duckdb
 
 REV = "ef1551b11d8ee3e35c7521cf36deee155b43e77d"
 BASE = f"https://huggingface.co/datasets/ggaddam/OHLCV-1m/resolve/{REV}/data"
-SYMBOLS = ("SPY", "XLF", "XLE", "XLP", "XOP", "URA", "OIH", "QQQ", "GLD", "VIXY")
-MONTHS = [f"2024-{i:02d}" for i in range(6,13)] + [f"2025-{i:02d}" for i in range(1,6)]
+ET = ZoneInfo("America/New_York")
+SYMBOLS = ("SPY", "XLF", "XLE", "XLP", "XOP", "URA", "OIH", "QQQ", "GLD", "VIXY",
+           "XLK", "XLV", "XLI", "XLC", "XLU", "XLB")
+MONTHS = ["2023-11", "2023-12"] + [f"2024-{i:02d}" for i in range(1,13)] + [f"2025-{i:02d}" for i in range(1,6)]
 
 
 def extract(db, out, tmp, month):
@@ -29,15 +34,21 @@ def extract(db, out, tmp, month):
         FROM read_parquet(?) WHERE ticker IN (SELECT unnest(?)) ORDER BY ticker,ms
     """, [str(local), list(SYMBOLS)]).fetchall()
     local.unlink()
-    counts = {}
+    counts = defaultdict(int)
     with (out / (month+".csv")).open("w", newline="") as f:
         writer = csv.writer(f)
         for symbol, *values in rows:
             if symbol not in SYMBOLS or any(not isinstance(x,(int,float)) for x in values):
                 raise ValueError("Invalid numeric row")
-            counts[symbol] = counts.get(symbol,0)+1
+            ms = values[0]
+            if ms % 60000:
+                raise ValueError("Timestamp not minute aligned")
+            stamp = datetime.fromtimestamp(ms/1000,ET)
+            if not 570 <= 60*stamp.hour+stamp.minute < 960 or stamp.weekday()>=5:
+                continue
+            counts[symbol] += 1
             writer.writerow([symbol,*values])
-    print("ETF23_COVERAGE", month, counts, flush=True)
+    print("ETF23_COVERAGE", month, dict(counts), flush=True)
     if not counts.get("SPY") or len(counts)<4:
         raise ValueError("Missing benchmark or insufficient ETF coverage")
 

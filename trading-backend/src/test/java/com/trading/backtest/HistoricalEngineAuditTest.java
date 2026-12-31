@@ -80,7 +80,7 @@ class HistoricalEngineAuditTest {
         return List.copyOf(days.values());
     }
 
-    private static List<Bar> aggregate(List<List<Bar>> days, int n) {
+    static List<Bar> aggregate(List<List<Bar>> days, int n) {
         var out = new ArrayList<Bar>();
         for (var day : days) {
             for (int i=0;i<day.size();) {

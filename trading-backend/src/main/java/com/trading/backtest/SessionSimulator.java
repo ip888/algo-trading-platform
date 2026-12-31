@@ -31,7 +31,7 @@ public final class SessionSimulator {
 
     public record Candidate(String symbol, String source, double score, Instant asOf) {}
     public enum Exit { STOP, TARGET, DAILY_LOSS, EOD, TIME }
-    public enum Reject { STALE, INVALID, HELD, FULL, CASH }
+    public enum Reject { STALE, INVALID, HELD, FULL, CASH, COOLDOWN, CUTOFF }
     public record Trade(Candidate signal, int shares, double entry, double exit,
                         Instant exitBar, Exit reason, double costs, double net) {}
     public record Result(double cash, List<Double> equity, List<Trade> trades,
@@ -55,6 +55,23 @@ public final class SessionSimulator {
     public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
                                 Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
                                 Policy policy) {
+        return replay(date,tape,decisions,openingCash,rules,policy,null);
+    }
+
+    /** Additional controls for the small-account comparison. Percentages are fractions. */
+    public record Controls(double reserve, double minimum, LocalTime lastEntryExclusive,
+                           Duration lossPause, Duration winPause) {
+        public Controls {
+            if (!(reserve>=0 && reserve<1 && minimum>=0 && Double.isFinite(minimum))
+                    || lastEntryExclusive==null || lossPause.isNegative() || winPause.isNegative())
+                throw new IllegalArgumentException("Invalid execution controls");
+        }
+    }
+
+    public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
+                                Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
+                                Policy policy, Controls limits) {
+        Map<String,Instant> resume = new HashMap<>();
         if (!(openingCash > 0 && Double.isFinite(openingCash)) || tape.isEmpty())
             throw new IllegalArgumentException("Invalid cash or empty universe");
         Instant start = date.atTime(9,30).atZone(ET).toInstant();
@@ -81,11 +98,22 @@ public final class SessionSimulator {
                     if (!now.equals(c.asOf())) why = Reject.STALE;
                     else if (!tape.containsKey(c.symbol()) || !Double.isFinite(c.score())) why = Reject.INVALID;
                     else if (positions.containsKey(c.symbol())) why = Reject.HELD;
+                    else if (limits!=null && !now.atZone(ET).toLocalTime().isBefore(limits.lastEntryExclusive()))
+                        why = Reject.CUTOFF;
+                    else if (now.isBefore(resume.getOrDefault(c.symbol(),Instant.MIN))) why = Reject.COOLDOWN;
                     else if (positions.size() >= rules.slots()) why = Reject.FULL;
                     else {
                         double price = tape.get(c.symbol()).get(i).open();
                         double unit = price * (1 + rate);
-                        int shares = (int) Math.floor(Math.min(cash,equity*rules.allocation()) / unit);
+                        double budget = Math.min(cash,equity*rules.allocation());
+                        double sizingUnit = unit;
+                        if (limits!=null) {
+                            budget = Math.min(budget,Math.max(0,cash-equity*limits.reserve()));
+                            // Never increase the proposed size after a favorable gap.
+                            sizingUnit = Math.max(unit,tape.get(c.symbol()).get(i-1).close()*(1+rate));
+                        }
+                        int shares = (int) Math.floor(budget / sizingUnit);
+                        if (limits!=null && shares*price < limits.minimum()) shares=0;
                         if (shares > 0) {
                             cash -= shares*unit;
                             positions.put(c.symbol(), new Lot(c,shares,price,bracket(policy,price,rules,tape.get(c.symbol()),i)));
@@ -134,6 +162,11 @@ public final class SessionSimulator {
                 double costs = (fill+lot.price())*n*rate;
                 trades.add(new Trade(lot.signal(),n,lot.price(),fill,now,reason,costs,
                         (fill-lot.price())*n-costs));
+                if (limits!=null) {
+                    // Conservative start at the end of the fill interval.
+                    var pause = trades.getLast().net()<=0 ? limits.lossPause() : limits.winPause();
+                    resume.put(lot.signal().symbol(),now.plusSeconds(300).plus(pause));
+                }
                 cash += fill*n*(1-rate);
                 it.remove();
             }

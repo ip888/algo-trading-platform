@@ -1917,7 +1917,10 @@ public class ProfileManager implements Runnable {
                     var base = strategyManager.evaluate(symbol, currentPrice, qty, regime);
                     if (testSimulator != null || engineUniverse == null) return base;
                     var pick = engineUniverse.take(engineSnapshot,symbol,regime,entryCycle.through());
-                    return strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
+                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
+                    if (pick == null && engineSnapshot != null && engineSnapshot.picks().containsKey(symbol))
+                        strategyManager.repeatedSlot();
+                    return routed;
                 })
                 : strategyManager.evaluate(symbol, currentPrice, qty, regime);
         // Held symbols still receive every risk and strategy exit. A possible add

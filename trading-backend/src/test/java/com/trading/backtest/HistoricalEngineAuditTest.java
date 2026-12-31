@@ -257,9 +257,11 @@ class HistoricalEngineAuditTest {
                 for (int bps : List.of(10,20)) {
                     var rules = new Rules(4,.25,.01,.014,.015,bps,LocalTime.of(15,45));
                     for (int capital : List.of(1000,10000)) for (var arm : Arm.values()) {
-                        String key = split+" "+arm+" capital="+capital+" bps="+bps;
-                        var stats = results.computeIfAbsent(key,k->new Stats(capital));
-                        stats.add(replay(date,day,signals.get(arm),stats.cash,rules),regimes);
+                        for (String period : List.of(split,"continuous")) {
+                            String key = period+" "+arm+" capital="+capital+" bps="+bps;
+                            var stats = results.computeIfAbsent(key,k->new Stats(capital));
+                            stats.add(replay(date,day,signals.get(arm),stats.cash,rules),regimes);
+                        }
                     }
                 }
             }
@@ -268,6 +270,8 @@ class HistoricalEngineAuditTest {
         }
         results.forEach((k,s) -> s.report(k));
         funnel.forEach((k,n) -> System.out.println("ENGINE_FUNNEL "+k+" "+n));
-        assertEquals(24,results.size());
+        assertEquals(36,results.size());
+        assertTrue(results.get("continuous COMBINED capital=10000 bps=10").trades > 0);
+        for (var r : results.values()) assertTrue(Double.isFinite(r.cash) && r.days > 0);
     }
 }

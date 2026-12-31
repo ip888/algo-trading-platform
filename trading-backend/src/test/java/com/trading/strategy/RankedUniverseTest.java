@@ -1,8 +1,6 @@
 package com.trading.strategy;
 
-import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.api.model.Bar;
-import com.trading.strategy.IntradayEngine.Proposal;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -86,5 +84,64 @@ class RankedUniverseTest {
         broker.useFiveMinuteOpening(true);
         assertInstanceOf(TradingSignal.Buy.class, strategy.evaluate("A",100.8,0,broker));
         assertInstanceOf(TradingSignal.Sell.class, strategy.evaluate("A",99,1,broker));
+    }
+
+    private static StrategyManager fixture() {
+        var broker = new HistoricalReplayBrokerClient(CUT);
+        broker.useFiveMinuteOpening(true);
+        broker.loadBars("A","5Min",breakout(7));
+        var days = new ArrayList<Bar>();
+        for (int i=60;i>0;i--)
+            days.add(new Bar(OPEN.minusSeconds(86400L*i),99,100,98,99,1000));
+        broker.loadBars("A","1Day",days);
+        var manager = new StrategyManager(broker);
+        manager.setNowSupplier(() -> CUT.atZone(java.time.ZoneId.of("America/New_York")));
+        return manager;
+    }
+
+    @Test void matchingBreakoutCanEnterWithoutChangingSizing() {
+        for (var mode : List.of(RANGE_BOUND,WEAK_BEAR,STRONG_BULL)) {
+            var manager = fixture();
+            var pick = RankedUniverse.pick("A",breakout(7),flat(7),mode,false,CUT);
+            var signal = CYCLE.signal(() -> {
+                var base = manager.evaluate("A",100.8,0,mode);
+                return manager.routeRanked("A",100.8,mode,base,pick);
+            });
+            assertInstanceOf(TradingSignal.Buy.class,signal);
+            assertEquals("E2_ORB / ORB",manager.getActiveStrategy());
+            assertEquals(.5,manager.getLastSignalConfidence());
+            assertTrue(manager.entryGates().contains(StrategyGate.E2_SELECTED));
+        }
+    }
+
+    @Test void vetoAndExitSurvivePositiveIntradayScores() {
+        var manager = fixture();
+        var pick = RankedUniverse.pick("A",breakout(7),flat(7),RANGE_BOUND,false,CUT);
+        for (TradingSignal original : List.of(new TradingSignal.Sell("risk"),new TradingSignal.Hold("veto"))) {
+            var signal = CYCLE.signal(() -> {
+                manager.evaluate("A",100.8,0,RANGE_BOUND);
+                return manager.routeRanked("A",100.8,RANGE_BOUND,original,pick);
+            });
+            assertSame(original,signal);
+        }
+        var bear = CYCLE.signal(() -> {
+            var base = manager.evaluate("A",100.8,0,STRONG_BEAR);
+            return manager.routeRanked("A",100.8,STRONG_BEAR,base,pick);
+        });
+        assertInstanceOf(TradingSignal.Hold.class,bear);
+    }
+
+    @Test void incompleteOrDivergentDataCannotAuthorizeBreakout() {
+        var manager = fixture();
+        var pick = RankedUniverse.pick("A",breakout(7),flat(7),RANGE_BOUND,false,CUT);
+        var none = RankedUniverse.pick("A",flat(7),flat(7),RANGE_BOUND,false,CUT);
+        for (var candidate : Arrays.asList(null,none,pick)) {
+            var signal = CYCLE.signal(() -> {
+                var base = manager.evaluate("A",101.5,0,RANGE_BOUND);
+                assertInstanceOf(TradingSignal.Buy.class,base);
+                return manager.routeRanked("A",101.5,RANGE_BOUND,base,candidate);
+            });
+            assertInstanceOf(TradingSignal.Hold.class,signal);
+        }
     }
 }

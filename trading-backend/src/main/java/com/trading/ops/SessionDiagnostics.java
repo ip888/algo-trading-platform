@@ -37,7 +37,7 @@ public final class SessionDiagnostics {
     private static final Set<String> DECISIONS = Set.of("DEC_MTF_SELL", "DEC_STRATEGY_SELL", "DEC_BUY",
             "DEC_MTF_HOLD", "DEC_MTF_UNAVAILABLE", "DEC_MTF_ALIGNMENT", "DEC_MTF_VETO", "DEC_ORB_VETO",
             "DEC_TREND_VETO", "DEC_VOLUME_VETO", "DEC_INTRADAY_VETO", "DEC_RSI_VETO", "DEC_MOMENTUM_WAIT",
-            "DEC_HISTORY", "DEC_ERROR", "DEC_STRATEGY_HOLD");
+            "DEC_INTRADAY_CONFIRMATION", "DEC_HISTORY", "DEC_ERROR", "DEC_STRATEGY_HOLD");
     private static final Set<String> EVENTS = Set.of("EVENT_NEW_BAR", "EVENT_WAIT_BAR", "EVENT_REPEATED",
             "EVENT_STALE_BAR", "EVENT_INVALID_BAR");
     private static final Set<String> VOL_DETAILS = Set.of("VOL_HISTORY_UNAVAILABLE", "VOL_INPUT_INVALID",

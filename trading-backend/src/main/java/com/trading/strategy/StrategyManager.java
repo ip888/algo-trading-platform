@@ -150,6 +150,11 @@ public final class StrategyManager {
     private double rankedScore;
     public double rankedScore() { return rankedScore; }
 
+    public void repeatedSlot() {
+        gates.remove(StrategyGate.E2_NO_DATA);
+        gates.add(StrategyGate.E2_REPEATED);
+    }
+
     /** One decision for the same flat symbol, price and completed-bar frontier.
      * A ranking score never increases position size or confidence. */
     public TradingSignal routeRanked(String symbol, double price, MarketRegime regime,
@@ -158,10 +163,14 @@ public final class StrategyManager {
         var context = flatContext;
         flatContext = null;
         rankedScore = getLastSignalConfidence();
-        if (cut == null || !new EntryContext(symbol,price,regime,cut).equals(context)) return incumbent;
         boolean needsConfirmation = incumbent instanceof TradingSignal.Buy && !inverseEtfAssets.contains(symbol);
-        if (pick == null || !pick.current(symbol,regime,cut)) {
+        if (cut == null || !new EntryContext(symbol,price,regime,cut).equals(context)) {
             gates.add(StrategyGate.E2_NO_DATA);
+            return needsConfirmation ? new TradingSignal.Hold("E2: invalid evaluation context") : incumbent;
+        }
+        if (pick == null || !pick.current(symbol,regime,cut)) {
+            gates.add(Math.floorMod(cut.getEpochSecond(),300) >= 120 ? StrategyGate.E2_WAIT_SLOT
+                    : pick == null ? StrategyGate.E2_NO_DATA : StrategyGate.E2_REPEATED);
             return needsConfirmation ? new TradingSignal.Hold("E2: waiting for fresh closed bars") : incumbent;
         }
         gates.add(switch(pick.market()) {
@@ -859,6 +868,7 @@ public final class StrategyManager {
         if (r.equals("MTF data unavailable")) return "DEC_MTF_UNAVAILABLE";
         if (r.equals("Timeframes not aligned")) return "DEC_MTF_ALIGNMENT";
         if (r.startsWith("MTF gradient veto")) return "DEC_MTF_VETO";
+        if (r.startsWith("E2:")) return "DEC_INTRADAY_CONFIRMATION";
         if (r.startsWith("ORB:")) return "DEC_ORB_VETO";
         if (r.startsWith("Downtrend")) return "DEC_TREND_VETO";
         if (r.startsWith("Low volume")) return "DEC_VOLUME_VETO";

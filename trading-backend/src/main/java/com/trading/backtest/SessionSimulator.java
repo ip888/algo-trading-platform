@@ -1,5 +1,7 @@
 package com.trading.backtest;
 
+import com.trading.exits.AdaptiveExitEngine;
+import com.trading.exits.AdaptiveExitEngine.*;
 import com.trading.api.model.Bar;
 
 import java.time.*;
@@ -28,19 +30,55 @@ public final class SessionSimulator {
     }
 
     public record Candidate(String symbol, String source, double score, Instant asOf) {}
-    public enum Exit { STOP, TARGET, DAILY_LOSS, EOD }
-    public enum Reject { STALE, INVALID, HELD, FULL, CASH }
+    public enum Exit { STOP, TARGET, DAILY_LOSS, EOD, TIME }
+    public enum Reject { STALE, INVALID, HELD, FULL, CASH, COOLDOWN, CUTOFF }
     public record Trade(Candidate signal, int shares, double entry, double exit,
                         Instant exitBar, Exit reason, double costs, double net) {}
     public record Result(double cash, List<Double> equity, List<Trade> trades,
                          Map<Reject,Integer> rejected, boolean halted) {}
 
-    private record Lot(Candidate signal, int shares, double price) {}
+    private record Lot(Candidate signal, int shares, double price, Plan plan) {}
     private SessionSimulator() {}
 
     /** Accepts a decision tape keyed by next-open time. No limit/stop fill in the signal bar. */
     public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
                                 Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules) {
+        return replay(date,tape,decisions,openingCash,rules,Policy.FIXED);
+    }
+
+    static Plan bracket(Policy policy, double price, Rules rules, List<Bar> bars, int i) {
+        double range = bars.subList(Math.max(0,i-6),i).stream()
+                .mapToDouble(b -> (b.high()-b.low())/b.close()).average().orElse(0);
+        return AdaptiveExitEngine.open(policy,price,rules.stop(),rules.target(),range);
+    }
+
+    public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
+                                Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
+                                Policy policy) {
+        return replay(date,tape,decisions,openingCash,rules,policy,null);
+    }
+
+    /** Additional controls for the small-account comparison. Percentages are fractions. */
+    public record Controls(double reserve, double minimum, LocalTime lastEntryExclusive,
+                           Duration lossPause, Duration winPause) {
+        public Controls {
+            if (!(reserve>=0 && reserve<1 && minimum>=0 && Double.isFinite(minimum))
+                    || lastEntryExclusive==null || lossPause.isNegative() || winPause.isNegative())
+                throw new IllegalArgumentException("Invalid execution controls");
+        }
+    }
+
+    public static Result replay(LocalDate date, Map<String,List<Bar>> tape,
+                                Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
+                                Policy policy, Controls limits) {
+        return replayWithExits(date,tape,decisions,openingCash,rules,c -> policy,limits);
+    }
+
+    /** Select a plan from the signal only. Once opened, a lot retains its original policy. */
+    static Result replayWithExits(LocalDate date, Map<String,List<Bar>> tape,
+                                  Map<Instant,List<Candidate>> decisions, double openingCash, Rules rules,
+                                  java.util.function.Function<Candidate,Policy> exits, Controls limits) {
+        Map<String,Instant> resume = new HashMap<>();
         if (!(openingCash > 0 && Double.isFinite(openingCash)) || tape.isEmpty())
             throw new IllegalArgumentException("Invalid cash or empty universe");
         Instant start = date.atTime(9,30).atZone(ET).toInstant();
@@ -67,14 +105,25 @@ public final class SessionSimulator {
                     if (!now.equals(c.asOf())) why = Reject.STALE;
                     else if (!tape.containsKey(c.symbol()) || !Double.isFinite(c.score())) why = Reject.INVALID;
                     else if (positions.containsKey(c.symbol())) why = Reject.HELD;
+                    else if (limits!=null && !now.atZone(ET).toLocalTime().isBefore(limits.lastEntryExclusive()))
+                        why = Reject.CUTOFF;
+                    else if (now.isBefore(resume.getOrDefault(c.symbol(),Instant.MIN))) why = Reject.COOLDOWN;
                     else if (positions.size() >= rules.slots()) why = Reject.FULL;
                     else {
                         double price = tape.get(c.symbol()).get(i).open();
                         double unit = price * (1 + rate);
-                        int shares = (int) Math.floor(Math.min(cash,equity*rules.allocation()) / unit);
+                        double budget = Math.min(cash,equity*rules.allocation());
+                        double sizingUnit = unit;
+                        if (limits!=null) {
+                            budget = Math.min(budget,Math.max(0,cash-equity*limits.reserve()));
+                            // Never increase the proposed size after a favorable gap.
+                            sizingUnit = Math.max(unit,tape.get(c.symbol()).get(i-1).close()*(1+rate));
+                        }
+                        int shares = (int) Math.floor(budget / sizingUnit);
+                        if (limits!=null && shares*price < limits.minimum()) shares=0;
                         if (shares > 0) {
                             cash -= shares*unit;
-                            positions.put(c.symbol(), new Lot(c,shares,price));
+                            positions.put(c.symbol(), new Lot(c,shares,price,bracket(exits.apply(c),price,rules,tape.get(c.symbol()),i)));
                             continue;
                         }
                         why = Reject.CASH;
@@ -84,16 +133,20 @@ public final class SessionSimulator {
             }
 
             double marked = 0;
-            for (var it = positions.values().iterator(); it.hasNext();) {
-                Lot lot = it.next();
+            for (var it = positions.entrySet().iterator(); it.hasNext();) {
+                var item = it.next();
+                Lot lot = item.getValue();
                 Bar bar = tape.get(lot.signal().symbol()).get(i);
-                double stop = lot.price()*(1-rules.stop());
-                double target = lot.price()*(1+rules.target());
+                double stop = lot.plan().stop();
+                double target = lot.plan().target();
                 Exit reason;
                 double fill;
                 if (halted || eod) {
                     reason = halted ? Exit.DAILY_LOSS : Exit.EOD;
                     fill = bar.open();
+                } else if (lot.plan().closeNextOpen()) {
+                    reason = Exit.TIME;
+                    fill = Math.min(bar.open(),target);
                 } else if (bar.open() <= stop) {
                     reason = Exit.STOP;
                     fill = bar.open(); // adverse gaps go through the stop
@@ -107,6 +160,8 @@ public final class SessionSimulator {
                     reason = Exit.TARGET;
                     fill = target;
                 } else {
+                    long age = Duration.between(lot.signal().asOf(),now).toMinutes()+5;
+                    item.setValue(new Lot(lot.signal(),lot.shares(),lot.price(),lot.plan().afterClose(bar.close(),age)));
                     marked += lot.shares()*bar.close()*(1-rate);
                     continue;
                 }
@@ -114,6 +169,11 @@ public final class SessionSimulator {
                 double costs = (fill+lot.price())*n*rate;
                 trades.add(new Trade(lot.signal(),n,lot.price(),fill,now,reason,costs,
                         (fill-lot.price())*n-costs));
+                if (limits!=null) {
+                    // Conservative start at the end of the fill interval.
+                    var pause = trades.getLast().net()<=0 ? limits.lossPause() : limits.winPause();
+                    resume.put(lot.signal().symbol(),now.plusSeconds(300).plus(pause));
+                }
                 cash += fill*n*(1-rate);
                 it.remove();
             }

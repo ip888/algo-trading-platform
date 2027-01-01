@@ -422,6 +422,9 @@ public final class DashboardController {
             if (isHealthy) {
                 ctx.status(200).json(Map.of(
                     "status", "healthy",
+                    "tradingEngine", "2.4",
+                    "strictExpectancy", false,
+                    "calibration", profileManager == null ? "PENDING" : profileManager.calibrationStatus(),
                     "releaseEntryState", profileManager == null ? "BLOCKED" : profileManager.releaseEntryState(),
                     "timestamp", java.time.Instant.now().toString(),
                     "components", details

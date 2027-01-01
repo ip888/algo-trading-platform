@@ -28,6 +28,9 @@ import com.trading.analysis.EntryRegimePolicy;
 import com.trading.analysis.DecisionCycle;
 import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.strategy.StrategyManager;
+import com.trading.strategy.ExpectedValueEngine;
+import com.trading.strategy.EtfEconomics;
+import com.trading.strategy.RankedUniverse;
 import com.trading.strategy.SymbolSelector;
 import com.trading.strategy.TradingProfile;
 import com.trading.strategy.TradingSignal;
@@ -181,6 +184,7 @@ public class ProfileManager implements Runnable {
     private int historyReads;
     private final DecisionCycle.Cursor entryEvents = new DecisionCycle.Cursor(Instant.now());
     private DecisionCycle entryCycle;
+    private SessionBars sessionBars = SessionBars.EMPTY;
     private final com.trading.strategy.RankedUniverse engineUniverse = new com.trading.strategy.RankedUniverse();
     private com.trading.strategy.RankedUniverse.Snapshot engineSnapshot;
 
@@ -191,7 +195,13 @@ public class ProfileManager implements Runnable {
         }
         if (!entryCycle.ready()) return Optional.empty();
         // Read a bounded tail once. Keep the whole cycle on its original time frontier.
-        var bars = client.getBars(symbol, "1Min", 6);
+        var bars = sessionBars == null ? null : sessionBars.minutes().get(symbol);
+        if (bars == null || bars.isEmpty()
+                || LiveBarQuality.assess(bars.getLast(),Instant.now()) != LiveBarQuality.FRESH) {
+            // Keep the existing per-symbol read on a missing/stale batch. Never reuse a prior price.
+            bars = client.getBars(symbol, "1Min", 6);
+            if (sessionBars != null && sessionBars != SessionBars.EMPTY) observed("SCAN_SINGLE_READ");
+        }
         var event = entryCycle.next(symbol, bars, Instant.now(), entryEvents);
         observed("EVENT_" + event.outcome().name());
         switch (event.outcome()) {
@@ -433,6 +443,86 @@ public class ProfileManager implements Runnable {
             else return false;
         }
         return stop && target;
+    }
+
+    private final com.trading.ops.ExecutionCalibration executionCosts =
+            new com.trading.ops.ExecutionCalibration();
+
+    public void startExecutionCalibration(com.trading.api.AlpacaClient reader) {
+        if (testSimulator==null && "alpaca".equalsIgnoreCase(brokerName) && profile.isMainProfile()
+                && "https://api.alpaca.markets".equals(config.baseUrl().replaceAll("/+$","")))
+            executionCosts.start(reader,database,config.getEngineFrictionBps());
+    }
+
+    public String calibrationStatus() { return executionCosts.status(); }
+
+    private double economicCost(String symbol) {
+        double configured=config.getEngineFrictionBps();
+        return EtfEconomics.inUniverse(symbol) ? executionCosts.friction(configured) : configured;
+    }
+
+    // Read at most once per five-minute bucket, on the BUY path only, before funds refresh.
+    private ExpectedValueEngine expectancy;
+    private Instant expectancyCut;
+
+    private void refreshExpectancy(Instant now) {
+        if (testSimulator!=null) return;
+        var cut = Instant.ofEpochSecond(Math.floorDiv(now.getEpochSecond(),300)*300);
+        if (cut.equals(expectancyCut)) return;
+        expectancyCut = cut;
+        expectancy = null;
+        try {
+            var rows = database.getClosedTradesBetween(brokerName,cut.minus(Duration.ofDays(90)),cut);
+            expectancy = ExpectedValueEngine.before(rows,cut);
+        } catch (RuntimeException unavailable) {
+            logger.warn("Entry expectancy history unavailable for {}",brokerName);
+        }
+    }
+
+    private void observeExpectancy(String symbol, MarketRegime regime, double reference, Double limit, double quantity,
+                                   double rawStop, double rawTarget) {
+        if (testSimulator!=null) return;
+        try {
+            double price = limit==null ? reference : BigDecimal.valueOf(limit)
+                    .setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
+            double stop = BigDecimal.valueOf(rawStop).setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
+            double target = BigDecimal.valueOf(rawTarget).setScale(2,java.math.RoundingMode.HALF_UP).doubleValue();
+            var pick = engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
+            if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
+                    && price>stop && stop>0 && target>price) {
+                // Diagnostic only. Do not replace an order or a broker-protected floor.
+                var alternative = com.trading.exits.AdaptiveExitEngine.open(
+                        com.trading.exits.AdaptiveExitEngine.Policy.ADAPTIVE,price,1-stop/price,
+                        target/price-1,pick.rangeFraction());
+                logger.info("EXIT_COMPARISON symbol={} stop={} target={} range={} candidateStop={} candidateTarget={}",
+                        symbol,stop,target,pick.rangeFraction(),alternative.stop(),alternative.target());
+            }
+            String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
+            double friction = economicCost(symbol);
+            var payoff = com.trading.strategy.SmallAccountEngine.payoff(price,stop,target,quantity,friction);
+            if (payoff.isPresent()) {
+                var x = payoff.get();
+                logger.info("ENTRY_BRACKET symbol={} group={} shares={} riskUsd={} rewardUsd={} breakEvenWinRate={}",
+                        symbol,ExpectedValueEngine.key(source,regime),quantity,
+                        x.riskUsd(),x.rewardUsd(),x.breakEvenWinRate());
+            } else observed("EV_NO_NET_TARGET");
+            if (expectancy==null) { observed("EV_UNAVAILABLE"); return; }
+            var comparable = expectancy.matched(source,regime,price,stop,target,quantity,friction);
+            if (comparable.isPresent()) {
+                var m=comparable.get();
+                logger.info("BRACKET_EV symbol={} group={} n={} days={} supported={} netBps={} usd={}",
+                        symbol,m.group(),m.trades(),m.sessions(),m.supported(),m.netBps(),m.dollars());
+                observed(m.supported() ? "EV_MATCHED" : "EV_MATCH_SPARSE");
+            } else observed("EV_NO_MATCH");
+            var estimate = expectancy.estimate(source,regime,price*quantity,friction);
+            if (estimate.isEmpty()) { observed("EV_NO_HISTORY"); return; }
+            var e = estimate.get();
+            observed(!e.supported() ? "EV_SPARSE" : e.netBps()>0 ? "EV_POSITIVE" : "EV_NONPOSITIVE");
+            logger.info("ENTRY_EV symbol={} group={} cut={} n={} days={} supported={} extraBps={} netBps={} usd={}",
+                    symbol,e.group(),expectancyCut,e.trades(),e.sessions(),e.supported(),friction,e.netBps(),e.dollars());
+        } catch (RuntimeException unavailable) {
+            observed("EV_UNAVAILABLE");
+        }
     }
 
     private void observed(String reason) {
@@ -788,6 +878,7 @@ public class ProfileManager implements Runnable {
     void runObservedCycleWithMutationScope(ObservedCycle cycle) throws Exception {
         try (var scope = Objects.requireNonNull(client.beginMutationScope(), "Missing profile mutation scope")) {
             entryCycle = null;
+            sessionBars = SessionBars.EMPTY;
             historyReads = 0;
             buys = sells = attempts = 0;
             reasons.clear();
@@ -805,6 +896,7 @@ public class ProfileManager implements Runnable {
                 completed = true;
             } finally {
                 entryCycle = null;
+                sessionBars = SessionBars.EMPTY;
                 recordCycle(completed);
                 String result = coverUnknown || riskScanIncomplete || unverifiedSubmission ? "BLOCKED"
                         : evaluatedSymbols > 0 && "SCANNED".equals(cycleOutcome) ? "EVALUATING" : releaseCandidate;
@@ -1213,11 +1305,21 @@ public class ProfileManager implements Runnable {
         var activeSymbols = portfolio.getActiveStoredSymbols();
         Set<String> symbolsToProcess = exitFirstOrder(entryCycle.ready() ? targetSymbols : List.of(), activeSymbols);
         engineSnapshot = null;
+        sessionBars = SessionBars.EMPTY;
+        if (entryCycle.ready() && testSimulator == null && client != null
+                && client.getDelegate() instanceof com.trading.api.AlpacaClient) {
+            sessionBars = SessionBars.read(targetSymbols,activeSymbols,entryCycle.through(),client::scanBars);
+            for (int i=0; i<sessionBars.failedReads(); i++) observed("SCAN_BATCH_FAILED");
+            for (String ignored : sessionBars.repaired()) observed("SCAN_FIVE_REPAIRED");
+        }
         if (entryCycle.ready() && testSimulator == null && engineUniverse != null
                 && Math.floorMod(entryCycle.through().getEpochSecond(),300) < 120) {
             try {
                 engineSnapshot = engineUniverse.scan(entryCycle,targetSymbols,activeSymbols,
-                        config.getInverseEtfSymbols(),regime,s -> client.getBars(s,"5Min",82));
+                        config.getInverseEtfSymbols(),regime,s -> {
+                            var series = sessionBars.five().get(s);
+                            return series == null || series.isEmpty() ? client.getBars(s,"5Min",82) : series;
+                        });
                 symbolsToProcess = engineSnapshot.order(symbolsToProcess,activeSymbols);
                 logger.debug("{} E2 market={} covered={} missing={}",profilePrefix,engineSnapshot.market(),
                         engineSnapshot.picks().size(),engineSnapshot.missing());
@@ -1225,14 +1327,27 @@ public class ProfileManager implements Runnable {
                 logger.warn("{} Intraday ranking unavailable, preserving existing order",profilePrefix);
             }
         }
-        if (testSimulator == null && rankingBars != null && !rankingBars.isEmpty()) {
+        if (testSimulator == null && entryCycle.ready()) {
             var now = Instant.now();
-            rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
+            var prices = new HashMap<>(sessionBars.prices(entryCycle.through(),now));
+            if (sessionBars == SessionBars.EMPTY && rankingBars != null) {
+                rankingBars.entrySet().removeIf(e -> LiveBarQuality.assess(e.getValue(), now) != LiveBarQuality.FRESH);
+                prices.putAll(rankingBars);
+            }
             if (fractionalAt != null) fractionalAt.values().removeIf(t -> t.isBefore(now.minusSeconds(60)));
             try {
                 double ceiling = scanCeiling(account, equity, buyingPower);
-                symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, rankingBars,
-                        fractionalAt == null ? Map.of() : fractionalAt, ceiling, now);
+                for (String symbol : symbolsToProcess) {
+                    if (activeSymbols.contains(symbol)) continue;
+                    var candidate = prices.get(symbol);
+                    if (candidate == null || !Double.isFinite(ceiling) || ceiling < 0)
+                        observed("SCAN_PRICE_UNKNOWN");
+                    else if (candidate.close() > ceiling) observed("SCAN_ABOVE_CEILING");
+                    else observed("SCAN_WHOLE_POSSIBLE");
+                }
+                symbolsToProcess = wholeShareOrder(symbolsToProcess, activeSymbols, prices,
+                        fractionalAt == null ? Map.of() : fractionalAt, ceiling, now,
+                        engineSnapshot,regime,config.getEngineFrictionBps());
             } catch (RuntimeException unavailable) {
                 logger.debug("Scan priority unavailable, using original exit-first order");
             }
@@ -1565,22 +1680,20 @@ public class ProfileManager implements Runnable {
     // Optimistic upper bound only. No extra account calls, no model runs and no
     // approval to buy. Per-signal sizing and the final fresh-funds gate remain authoritative.
     double scanCeiling(JsonNode account, double equity, double buyingPower) {
-        double reserve = config.getSmartCapitalReservePercent();
-        double cashLimit = com.trading.risk.CapitalAllocation.maxCashFundedShares(
-                1.0, equity, accountAmount(account, "cash"),
-                Math.min(buyingPower, accountAmount(account, "non_marginable_buying_power")), reserve);
-        double tierLimit = equity * com.trading.risk.CapitalTierManager.getParameters(equity).maxPositionPercent();
-        double fraction = config.getPositionSizingMaxPercent();
-        if ("FIXED".equals(config.getPositionSizingMethod()))
-            fraction = Math.min(fraction, config.getPositionSizingFixedPercent());
-        double configured = com.trading.risk.CapitalAllocation.deployableEquity(equity, reserve) * fraction;
-        return Math.min(cashLimit, Math.min(tierLimit, configured));
+        return com.trading.risk.WholeShareBudget.scanCeiling(config,equity,accountAmount(account,"cash"),
+                Math.min(buyingPower,accountAmount(account,"non_marginable_buying_power")));
     }
 
     // Stable buckets preserve exit priority and strategy order within each bucket.
     // Keep every candidate: funds, risk or price can change before its turn.
     static Set<String> wholeShareOrder(Set<String> exitFirst, Collection<String> held,
             Map<String, Bar> prices, Map<String, Instant> fractional, double ceiling, Instant now) {
+        return wholeShareOrder(exitFirst,held,prices,fractional,ceiling,now,null,null,0);
+    }
+
+    static Set<String> wholeShareOrder(Set<String> exitFirst, Collection<String> held,
+            Map<String, Bar> prices, Map<String, Instant> fractional, double ceiling, Instant now,
+            RankedUniverse.Snapshot snapshot, MarketRegime mode, double frictionBps) {
         if (!(ceiling > 0) || !Double.isFinite(ceiling)) return exitFirst;
         Set<String> ordered = new LinkedHashSet<>();
         List<String> possible = new ArrayList<>(), unknown = new ArrayList<>(), deferred = new ArrayList<>();
@@ -1596,6 +1709,7 @@ public class ProfileManager implements Runnable {
                     && !rejected.isBefore(now.minusSeconds(60)))) deferred.add(symbol);
             else possible.add(symbol);
         }
+        if (snapshot!=null) snapshot.prioritize(possible,prices,ceiling,frictionBps,mode,now);
         ordered.addAll(possible);
         ordered.addAll(unknown);
         ordered.addAll(deferred);
@@ -1917,7 +2031,10 @@ public class ProfileManager implements Runnable {
                     var base = strategyManager.evaluate(symbol, currentPrice, qty, regime);
                     if (testSimulator != null || engineUniverse == null) return base;
                     var pick = engineUniverse.take(engineSnapshot,symbol,regime,entryCycle.through());
-                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,pick);
+                    // A sparse minute tail can be fresh yet predate the confirmation.
+                    boolean lagged = pick != null && bar.get().timestamp().plusSeconds(60).isBefore(pick.end());
+                    if (lagged) observed("SCAN_LAGGED_MINUTE");
+                    var routed = strategyManager.routeRanked(symbol,currentPrice,regime,base,lagged ? null : pick);
                     if (pick == null && engineSnapshot != null && engineSnapshot.picks().containsKey(symbol))
                         strategyManager.repeatedSlot();
                     return routed;
@@ -1932,6 +2049,19 @@ public class ProfileManager implements Runnable {
                 observed("EVENT_" + add.outcome().name());
                 signal = new TradingSignal.Hold("No new eligible add event");
             }
+        }
+        // Only a routed first long in the researched main ETF universe may be narrowed.
+        // Historical EXPECTANCY is diagnostic. It can neither originate nor veto a trade.
+        EtfEconomics.Assessment model=null;
+        if (signal instanceof TradingSignal.Buy && qty==0 && currentPosition.isEmpty()
+                && testSimulator==null && entryCycle!=null && profile.isMainProfile()
+                && "alpaca".equalsIgnoreCase(brokerName) && EtfEconomics.inUniverse(symbol)
+                && profile.bullishSymbols().contains(symbol) && !config.getInverseEtfSymbols().contains(symbol)) {
+            var pick=engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
+            var decision=EtfEconomics.admit(pick,symbol,regime,Instant.now());
+            observed(decision.code());
+            model=decision.model();
+            if (model==null) signal=new TradingSignal.Hold(decision.code());
         }
         evaluatedSymbols++;
         observed(StrategyManager.decisionCode(signal));
@@ -2000,7 +2130,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
+                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix, model);
             } else if (isTarget && buyingPower > 1.0) {
                 // Guard: don't add to position if it already exceeds tier max
                 double currentPositionValue = qty * currentPrice;
@@ -2384,6 +2514,12 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        handleBuy(symbol,referenceBar,equity,buyingPower,currentVix,regime,profilePrefix,null);
+    }
+
+    private void handleBuy(String symbol, Bar referenceBar, double equity, double buyingPower,
+                           double currentVix, MarketRegime regime, String profilePrefix,
+                           EtfEconomics.Assessment model) throws Exception {
         if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
             observed(entryRegimeUnknown || regime == null ? "BUY_REGIME_UNKNOWN" : "BUY_REGIME_EXIT_ONLY");
             return;
@@ -2418,6 +2554,7 @@ public class ProfileManager implements Runnable {
             return;
         }
 
+        refreshExpectancy(Instant.now());
         // ========== DOUBLE-ENTRY RACE GUARD (cross-profile safe) ==========
         // putIfAbsent is atomic: whichever profile wins the CAS owns the entry, the other returns.
         // This closes the race where MAIN and EXPERIMENTAL both pass a containsKey check at the
@@ -2487,6 +2624,11 @@ public class ProfileManager implements Runnable {
         double positionSize = riskSizedShares;
         double stopLoss = sized.stopLoss();
         double takeProfit = sized.takeProfit();
+        if (model!=null) {
+            // Keep tighter risk/ATR limits. Never increase approved shares or widen the stop.
+            stopLoss=Math.max(stopLoss,currentPrice*.99);
+            takeProfit=EtfEconomics.target(model,currentPrice,takeProfit);
+        }
 
         // P0 safety: Alpaca's fractional entry is a simple order without native
         // bracket protection. The legacy path tried a native stop before the BUY
@@ -2578,6 +2720,11 @@ public class ProfileManager implements Runnable {
             );
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
+            if (model!=null && !EtfEconomics.targetCoversCosts(currentPrice,entryLimitPrice,
+                    takeProfit,economicCost(symbol))) {
+                observed("ETF24_TARGET_COST");
+                return;
+            }
 
             // Refresh actual affordability after sizing and after choosing the entry price.
             // Never raise the proposed quantity or rely on the possibly stale cycle BUYING_POWER.
@@ -2604,6 +2751,15 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
+            if (model!=null) {
+                var evidence=engineSnapshot.picks().get(symbol);
+                if (!evidence.current(symbol,regime,Instant.now())) {
+                    observed("ETF24_STALE");
+                    return;
+                }
+            }
+            // Diagnostic values use the bracket's wire precision. Do not change quantity or levels.
+            observeExpectancy(symbol,regime,currentPrice,entryLimitPrice,positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
@@ -2771,6 +2927,7 @@ public class ProfileManager implements Runnable {
         String signalSource = scalpOverrides != null ? "SCALP" : strategyManager.getActiveStrategy();
         String entryReason = String.format("%s | %s | regime=%s vix=%.1f sl=%.2f tp=%.2f",
             entryStrategyTag, signalSource, regime != null ? regime.name() : "UNKNOWN", currentVix, stopLoss, takeProfit);
+        if (model!=null) entryReason += " etf24=" + model.band().name();
         database.setEntryReason(symbol, brokerName, entryReason);
         logger.info("[TRADE_OPEN] {} {} qty={} entry=${} sl=${} tp=${} reason={}",
             profile.name(), symbol, String.format("%.3f", positionSize),

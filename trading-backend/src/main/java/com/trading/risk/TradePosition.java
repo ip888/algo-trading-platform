@@ -153,6 +153,12 @@ public record TradePosition(
      * @return true if hold time exceeded
      */
     public boolean isHoldTimeLimitExceeded(int maxHoldHours) {
-        return getHoursHeld() > maxHoldHours;
+        return isHoldTimeLimitExceeded(maxHoldHours, Instant.now());
+    }
+
+    boolean isHoldTimeLimitExceeded(int maxHoldHours, Instant now) {
+        return entryTime != null && maxHoldHours >= 0
+                && java.time.Duration.between(entryTime, now)
+                        .compareTo(java.time.Duration.ofHours(maxHoldHours)) >= 0;
     }
 }

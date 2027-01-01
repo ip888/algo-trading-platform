@@ -260,6 +260,15 @@ public final class AlpacaClient implements BrokerClient {
         }
     }
 
+    /** One historical IEX quote strictly before submission. The endpoint's end is inclusive. */
+    public JsonNode historicalEtfQuote(String symbol, java.time.Instant submitted) throws Exception {
+        if (!com.trading.strategy.EtfEconomics.inUniverse(symbol))
+            throw new IllegalArgumentException("Outside calibration universe");
+        return objectMapper.readTree(sendRequest("https://data.alpaca.markets/v2/stocks/quotes?symbols="
+                + symbol + "&feed=iex&sort=desc&limit=1&asof=-&start=" + submitted.minusSeconds(5)
+                + "&end=" + submitted.minusNanos(1), "GET"));
+    }
+
     // Used only to establish a missing baseline during a paused, flat deployment.
     // "after" is exclusive. Include midnight and reject even cancelled orders or cash movements.
     public boolean verifiedIdleDay(LocalDate day, JsonNode initial) throws Exception {
@@ -833,6 +842,11 @@ public final class AlpacaClient implements BrokerClient {
             .isEqual(today));
         logger.debug("Retrieved {} bars for {} (today's forming bar stripped)", bars.size(), symbol);
         return bars;
+    }
+
+    java.util.Map<String,List<Bar>> scanBars(java.util.Collection<String> symbols, String frame,
+            java.time.Instant start, java.time.Instant through) throws Exception {
+        return AlpacaBarBatch.fetch(symbols,frame,start,through,objectMapper,url -> sendRequest(url,"GET"));
     }
 
     private String sendRequest(String url, String method) throws Exception {

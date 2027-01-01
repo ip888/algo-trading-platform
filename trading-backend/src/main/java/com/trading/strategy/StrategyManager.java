@@ -201,6 +201,13 @@ public final class StrategyManager {
             gates.add(StrategyGate.E2_NO_SETUP);
             return new TradingSignal.Hold("E2: no intraday confirmation");
         }
+        if (!pick.qualityConfirmed()) {
+            if (regime == MarketRegime.WEAK_BEAR) {
+                gates.add(StrategyGate.E2_WEAK_BEAR_QUALITY);
+                return new TradingSignal.Hold("E2: insufficient weak-bear confirmation");
+            }
+            gates.add(StrategyGate.E2_RANGE_DEFERRED);
+        }
         if (!(Double.isFinite(price) && price > 0 && Double.isFinite(pick.reference())
                 && pick.reference() > 0 && Math.abs(price / pick.reference() - 1) <= .002)) {
             gates.add(StrategyGate.E2_PRICE);
@@ -208,7 +215,7 @@ public final class StrategyManager {
         }
         var signal = enforceEntryRules(incumbent,symbol,regime);
         if (signal instanceof TradingSignal.Buy) {
-            rankedScore = best.get().score();
+            rankedScore = pick.priority(best.get().score());
             activeStrategy = "E2_" + best.get().source() + " / " + activeStrategy;
             gates.add(StrategyGate.E2_SELECTED);
         }

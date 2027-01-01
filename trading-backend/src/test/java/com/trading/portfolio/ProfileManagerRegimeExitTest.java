@@ -59,6 +59,16 @@ class ProfileManagerRegimeExitTest extends ProfileManagerTestBase {
     @Nested
     @DisplayName("Profitable bullish position in WEAK_BEAR — stop tightened to breakeven")
     class ProfitableLongTightened {
+        @Test void smallGainMustNotPlaceLocalFloorAboveMarket() throws Exception {
+            setField("latestRegime", MarketRegime.WEAK_BEAR);
+            placePosition("SPY",500,500.05,1);
+            invokeRiskExits();
+            assertEquals(500,portfolio.getPosition("SPY").orElseThrow().stopLoss(),.0001);
+            invokeRiskExits();
+            verify(mockClient,never()).placeOrderDirect(eq("SPY"),anyDouble(),
+                    eq("sell"),anyString(),anyString(),any());
+        }
+
 
         @Test
         @DisplayName("stop is moved to at or above entry price when position is profitable")

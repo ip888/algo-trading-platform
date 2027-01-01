@@ -726,6 +726,21 @@ public class ResilientBrokerClient {
         });
     }
 
+    public java.util.Map<String,List<Bar>> scanBars(java.util.Collection<String> symbols, String frame,
+            java.time.Instant start, java.time.Instant through) {
+        if (!(delegate instanceof AlpacaClient alpaca) || symbols.isEmpty()) return java.util.Map.of();
+        return executeResilient("scanBars", () -> {
+            try {
+                return alpaca.scanBars(symbols,frame,start,through);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Cancelled batch",cancelled);
+            } catch (Exception unavailable) {
+                throw new IllegalStateException("Batch unavailable",unavailable);
+            }
+        });
+    }
+
     public List<Bar> getBars(String symbol, String timeframe, int limit) {
         return executeResilient("getBars", () -> {
             try {

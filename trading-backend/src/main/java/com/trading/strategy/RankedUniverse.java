@@ -22,7 +22,45 @@ public final class RankedUniverse {
                     .sorted(Comparator.comparingDouble(IntradayEngine.Proposal::score).reversed()
                             .thenComparing(IntradayEngine.Proposal::source)).findFirst();
         }
-        public double score() { return best().map(IntradayEngine.Proposal::score).orElse(0.0); }
+        boolean eligible(String source) {
+            return proposals.stream().anyMatch(p -> source.equals(p.source()) && p.eligible()
+                    && Double.isFinite(p.score()) && p.score()>0 && p.score()<=1);
+        }
+
+        /** For ordinary longs require this evidence in WEAK_BEAR and prefer
+         * it when allocating a scarce slot in RANGE_BOUND. */
+        public boolean qualityConfirmed() {
+            if (regime != MarketRegime.WEAK_BEAR && regime != MarketRegime.RANGE_BOUND)
+                return true;
+            if (eligible("MEAN_REVERSION")) return true;
+            if (eligible("ORB") && eligible("MOMENTUM")) return true;
+            return "UP".equals(market) && eligible("TREND") && eligible("MOMENTUM");
+        }
+        double priority(double raw) {
+            if (qualityConfirmed() || "DOWN".equals(market)) return raw;
+            // Qualified scores lie in [0.60,1]. Keep a strictly lower tier
+            // for sideways continuations. This score never controls sizing.
+            return regime == MarketRegime.RANGE_BOUND ? raw/2 : 0.0;
+        }
+        public double score() { return priority(best().map(IntradayEngine.Proposal::score).orElse(0.0)); }
+        /** Re-rank only candidates with confirmed supply and a fresh whole-share quote.
+         * Discount orders above 0.1% of recent five-minute turnover and moves
+         * smaller than assumed friction. Keep the two quality bands disjoint.
+         * This is scan order only. Actual sizing always uses refreshed funds. */
+        public double capitalPriority(double price, double ceiling, double frictionBps) {
+            double raw = score();
+            if (!(raw>0 && price>0 && price<=ceiling && Double.isFinite(ceiling)
+                    && dollarVolume>0 && Double.isFinite(dollarVolume) && rangeFraction>=0
+                    && Double.isFinite(rangeFraction) && frictionBps>=0 && frictionBps<10000)) return 0;
+            double shares = Math.floor(ceiling/price);
+            double planned = shares*price;
+            if (!(planned>0 && Double.isFinite(planned))) return 0;
+            double depth = Math.min(1,.001*dollarVolume/planned);
+            double movement = frictionBps==0 ? 1 : Math.min(1,rangeFraction*10000/frictionBps);
+            double fit = planned/ceiling;
+            return raw*(.86 + .08*depth + .04*movement + .02*fit);
+        }
+
         public boolean current(String name, MarketRegime mode, Instant cut) {
             return cut != null && symbol.equals(name) && regime == mode && end.equals(boundary(cut))
                     && !cut.isBefore(end) && cut.isBefore(end.plusSeconds(120));
@@ -31,6 +69,20 @@ public final class RankedUniverse {
 
     public record Snapshot(Map<String,Pick> picks, String market, int missing, Instant end) {
         public Snapshot { picks = Map.copyOf(picks); }
+        /** Stable for unscored candidates. Caller supplies only affordable, fresh,
+         * unheld names after honoring existing fractional rejections. */
+        public void prioritize(List<String> possible, Map<String,Bar> prices, double ceiling,
+                               double frictionBps, MarketRegime mode, Instant now) {
+            if (!(ceiling>0 && Double.isFinite(ceiling))) return;
+            var scores = new HashMap<String,Double>();
+            for (String s: possible) {
+                var p = picks.get(s);
+                var b = prices.get(s);
+                if (p!=null && b!=null && p.current(s,mode,now))
+                    scores.put(s,p.capitalPriority(b.close(),ceiling,frictionBps));
+            }
+            possible.sort(Comparator.comparingDouble(s -> -scores.getOrDefault(s,0.0)));
+        }
         public Set<String> order(Collection<String> input, Collection<String> held) {
             var sorted = new ArrayList<>(input);
             // Stable sort. Existing position checks always precede new candidates.

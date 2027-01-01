@@ -192,6 +192,7 @@ public final class MultiBrokerOrchestrator {
             dashboardAnalyzer, marketHoursFilter, dashboardVolFilter, config, alpacaResilient,
             entries.get(0).manager());
         dashboard.start();
+        if (testSimulator==null) entries.getFirst().manager().startExecutionCalibration(new AlpacaClient(config));
         logger.info("Dashboard available at: http://localhost:8080");
 
         // End-of-day fill re-pricing + persisted daily digest (+ gap alert). Read-only w.r.t. orders.

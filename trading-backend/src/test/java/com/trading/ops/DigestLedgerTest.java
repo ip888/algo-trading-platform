@@ -81,6 +81,9 @@ class DigestLedgerTest {
         assertEquals(1, xle.get("scalpTrades").intValue());
         assertEquals(2.0, xle.at("/bySymbol/XLE/net").doubleValue());
         assertEquals(1, xle.at("/bySource/SCALP/wins").intValue());
+        assertEquals(1, xle.at("/byStrategyRegime/SCALP@WEAK_BULL/trades").intValue());
+        assertEquals(2, xle.at("/byStrategyRegime/SCALP@WEAK_BULL/fillPnlUsd").doubleValue());
+        assertEquals(189.9, xle.at("/byStrategyRegime/SCALP@WEAK_BULL/meanAfter10Bps").doubleValue(),1e-8);
         assertEquals(1, xle.at("/byExitReason/time_decay/n").intValue());
         assertEquals(0, xle.get("gap").doubleValue());
         assertEquals(1002, xle.get("equity").doubleValue());

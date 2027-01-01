@@ -396,6 +396,12 @@ public class Config {
         return getDoubleProperty("EXPERIMENTAL_TRAILING_STOP_PERCENT", 1.0);
     }
 
+    /** Round-trip cost floor for ETF entry feasibility, diagnostics and relative scan priority. */
+    public double getEngineFrictionBps() {
+        double bps = getDoubleProperty("ENGINE_FRICTION_BPS",10);
+        return bps>=0 && bps<10000 ? bps : 10;
+    }
+
     private double getDoubleProperty(String key, double defaultValue) {
         String value = getProperty(key);
         if (value == null || value.isEmpty()) {

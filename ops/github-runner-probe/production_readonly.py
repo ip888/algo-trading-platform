@@ -176,7 +176,30 @@ finally:
         connection.close()
 
 try:
-    with urllib.request.urlopen("http://127.0.0.1:8080/api/health", timeout=10) as response:
+    # The Machine exec environment can differ from the Java process environment.
+    env = {}
+    for entry in Path("/proc/1/environ").read_bytes().split(b"\0"):
+        if b"=" in entry:
+            key, value = entry.split(b"=", 1)
+            env[key.decode()] = value.decode()
+    result['admin_token_configured']=len(env.get('TRADING_ADMIN_TOKEN',os.environ.get('TRADING_ADMIN_TOKEN','')))>=32
+except Exception:
+    result['admin_token_configured']=False
+
+class LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args):raise ValueError("Local redirect refused")
+
+def dashboard_read(path,timeout=5):
+    if path not in ('health','heartbeat','trading/paused'):
+        raise ValueError('Unknown health check')
+    token=env.get('TRADING_ADMIN_TOKEN',os.environ.get('TRADING_ADMIN_TOKEN',''))
+    if len(token)<32:raise ValueError('Dashboard unavailable')
+    request=urllib.request.Request('http://127.0.0.1:8080/api/'+path,method='GET',
+                                   headers={'Authorization':'Bearer '+token})
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}),LocalOnly()).open(request,timeout=timeout)
+
+try:
+    with dashboard_read('health',timeout=10) as response:
         health = json.load(response)
         result["bot_health_endpoint_ok"] = response.status == 200 and health.get("status") == "healthy"
         entry = health.get("releaseEntryState")
@@ -186,13 +209,6 @@ except Exception:
     result["bot_health_endpoint_ok"] = False
 
 try:
-    # The Machine exec environment can differ from the Java process environment.
-    env = {}
-    for entry in Path("/proc/1/environ").read_bytes().split(b"\0"):
-        if b"=" in entry:
-            key, value = entry.split(b"=", 1)
-            env[key.decode()] = value.decode()
-    result['admin_token_configured']=len(env.get('TRADING_ADMIN_TOKEN',os.environ.get('TRADING_ADMIN_TOKEN','')))>=32
     properties = {}
     config = Path("/app/config.properties")
     if config.exists():
@@ -246,7 +262,7 @@ except Exception:
 
 result["completed"] = True
 try:
-    with urllib.request.urlopen('http://127.0.0.1:8080/api/trading/paused',timeout=5) as response:
+    with dashboard_read('trading/paused') as response:
         pause=json.load(response)
         result['maintenance_active']=pause.get('maintenance') is True
         result['entries_paused']=pause.get('paused') is True
@@ -265,7 +281,7 @@ if expected_maintenance_id is not None:
     except (OSError, ValueError):
         result["maintenance_owner_verified"] = False
 try:
-    with urllib.request.urlopen('http://127.0.0.1:8080/api/heartbeat',timeout=5) as response:
+    with dashboard_read('heartbeat') as response:
         components=json.load(response).get('components',{})
         ages=[v for k,v in components.items() if k.startswith('Profile-')]
         result['profile_cycle_age_seconds']=max(ages) if ages and all(type(v) in (int,float) and v>=0 for v in ages) else None

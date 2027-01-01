@@ -1,7 +1,7 @@
 import { useTradingStore } from '../store/tradingStore';
 import { CONFIG } from '../config';
 
-const WS_URL = import.meta.env.VITE_WS_URL || CONFIG.WS_URL;
+const WS_URL = CONFIG.WS_URL;
 const RECONNECT_INTERVAL = 3000;
 
 export class WebSocketService {

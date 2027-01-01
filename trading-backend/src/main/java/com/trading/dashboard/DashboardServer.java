@@ -11,7 +11,6 @@ import com.trading.health.HealthCheckService;
 import com.trading.persistence.TradeDatabase;
 import com.trading.portfolio.PortfolioManager;
 import com.trading.portfolio.ProfileManager;
-import com.trading.websocket.TradingWebSocketHandler;
 import io.javalin.Javalin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,14 +50,6 @@ public final class DashboardServer {
             objectMapper.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
             javalinConfig.jsonMapper(new io.javalin.json.JavalinJackson(objectMapper, false));
             
-            // Enable CORS for separate dashboard deployment
-            javalinConfig.bundledPlugins.enableCors(cors -> cors.addRule(it -> {
-                // Use reflectClientOrigin to allow any origin while supporting credentials
-                // This reflects the Origin header back, which is safer than anyHost()
-                it.reflectClientOrigin = true;
-                it.allowCredentials = true;
-            }));
-
             // Serve Static Files (React Dashboard)
             // Expects frontend build to be in src/main/resources/public
             javalinConfig.staticFiles.add(configStatic -> {
@@ -73,30 +64,8 @@ public final class DashboardServer {
             javalinConfig.spaRoot.addFile("/", "/public/index.html", io.javalin.http.staticfiles.Location.CLASSPATH);
         });
         
-        // Configure WebSocket endpoint
-        app.ws("/trading", ws -> {
-            ws.onConnect(TradingWebSocketHandler::onConnect);
-            ws.onMessage(TradingWebSocketHandler::onMessage);
-            ws.onClose(TradingWebSocketHandler::onClose);
-            ws.onError(TradingWebSocketHandler::onError);
-        });
-        
-        // Admin endpoints must never be callable anonymously. The broker gateway
-        // remains read-only if TRADING_ADMIN_TOKEN has not been provisioned.
-        app.before("/api/*", ctx -> {
-            String method = ctx.req().getMethod();
-            if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) ||
-                "PATCH".equalsIgnoreCase(method) || "DELETE".equalsIgnoreCase(method)) {
-                String secret = System.getenv("TRADING_ADMIN_TOKEN");
-                if (!TradingApiAuthorization.isConfigured(secret)) {
-                    throw new io.javalin.http.ServiceUnavailableResponse(
-                        "Trading admin actions disabled: TRADING_ADMIN_TOKEN not configured");
-                }
-                if (!TradingApiAuthorization.isAuthorized(ctx.header("Authorization"), secret)) {
-                    throw new io.javalin.http.UnauthorizedResponse("Trading admin token required");
-                }
-            }
-        });
+        new DashboardAccess(System.getenv("TRADING_ADMIN_TOKEN"), System.getenv("TRADING_VIEW_TOKEN"),
+                java.time.Clock.systemUTC()).install(app);
 
         // Register REST API routes
         controller.registerRoutes(app);

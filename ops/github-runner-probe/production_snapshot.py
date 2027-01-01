@@ -23,7 +23,7 @@ def attempt(name,fn):
     except urllib.error.HTTPError as e:result[name]={'error':'http','status':e.code}
     except Exception as e:result[name]={'error':type(e).__name__}
 for name,path in [('health','/api/health'),('heartbeat','/api/heartbeat'),('paused','/api/trading/paused'),('behavior','/api/bot/behavior')]:
-    attempt(name,lambda path=path:get('http://127.0.0.1:8080'+path))
+    attempt(name,lambda path=path:get('http://127.0.0.1:8080'+path,{'Authorization':'Bearer '+setting('TRADING_ADMIN_TOKEN')}))
 result['admin_token_configured']=len(setting('TRADING_ADMIN_TOKEN'))>=32
 maintenance=Path('/data/deployment-maintenance.json')
 result['maintenance_marker']=json.loads(maintenance.read_text()) if maintenance.exists() else None

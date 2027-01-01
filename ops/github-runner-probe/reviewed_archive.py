@@ -159,7 +159,7 @@ def archive_reviewed(result, get, owner, backup_id):
         check(get("/v2/positions") == [] and get("/v2/orders?status=open&nested=true&limit=500") == [])
         marker = Path("/data/deployment-maintenance.json")
         check(not marker.is_symlink() and json.loads(marker.read_text())["deployment_id"] == owner)
-        with urllib.request.urlopen("http://127.0.0.1:8080/api/trading/paused",timeout=3) as response:
+        with dashboard_read('trading/paused',timeout=3) as response:
             check(json.load(response)["paused"] is True)
 
     check(result.get("entries_paused") is True and result.get("maintenance_owner_verified") is True)

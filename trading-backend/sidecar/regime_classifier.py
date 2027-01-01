@@ -184,4 +184,4 @@ if __name__ == "__main__":
     threading.Thread(target=retrain_loop, daemon=True).start()
     port = int(os.getenv("SIDECAR_PORT", "5001"))
     log.info("Starting regime classifier on port %d (DB: %s)", port, DB_PATH)
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    app.run(host="127.0.0.1", port=port, threaded=True)

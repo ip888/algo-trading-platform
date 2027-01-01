@@ -445,6 +445,22 @@ public class ProfileManager implements Runnable {
         return stop && target;
     }
 
+    private final com.trading.ops.ExecutionCalibration executionCosts =
+            new com.trading.ops.ExecutionCalibration();
+
+    public void startExecutionCalibration(com.trading.api.AlpacaClient reader) {
+        if (testSimulator==null && "alpaca".equalsIgnoreCase(brokerName) && profile.isMainProfile()
+                && "https://api.alpaca.markets".equals(config.baseUrl().replaceAll("/+$","")))
+            executionCosts.start(reader,database,config.getEngineFrictionBps());
+    }
+
+    public String calibrationStatus() { return executionCosts.status(); }
+
+    private double economicCost(String symbol) {
+        double configured=config.getEngineFrictionBps();
+        return EtfEconomics.inUniverse(symbol) ? executionCosts.friction(configured) : configured;
+    }
+
     // Read at most once per five-minute bucket, on the BUY path only, before funds refresh.
     private ExpectedValueEngine expectancy;
     private Instant expectancyCut;
@@ -482,14 +498,7 @@ public class ProfileManager implements Runnable {
                         symbol,stop,target,pick.rangeFraction(),alternative.stop(),alternative.target());
             }
             String source = scalpOverrides!=null ? "SCALP" : strategyManager.getActiveStrategy();
-            double friction = config.getEngineFrictionBps();
-            if (scalpOverrides==null && pick!=null && pick.current(symbol,regime,Instant.now())
-                    && config.getMainBullishSymbols().contains(symbol) && pick.rangeFraction()>0) {
-                var shadow = EtfEconomics.assess(pick);
-                logger.info("ETF24_SHADOW symbol={} band={} bearConfirmed={} bandConfirmed={} exit={} minGrossBps={}",
-                        symbol,shadow.band(),shadow.bearConfirmed(),shadow.bandConfirmed(),shadow.exit(),
-                        EtfEconomics.minimumGrossBps(friction));
-            }
+            double friction = economicCost(symbol);
             var payoff = com.trading.strategy.SmallAccountEngine.payoff(price,stop,target,quantity,friction);
             if (payoff.isPresent()) {
                 var x = payoff.get();
@@ -2041,6 +2050,19 @@ public class ProfileManager implements Runnable {
                 signal = new TradingSignal.Hold("No new eligible add event");
             }
         }
+        // Only a routed first long in the researched main ETF universe may be narrowed.
+        // Historical EXPECTANCY is diagnostic. It can neither originate nor veto a trade.
+        EtfEconomics.Assessment model=null;
+        if (signal instanceof TradingSignal.Buy && qty==0 && currentPosition.isEmpty()
+                && testSimulator==null && entryCycle!=null && profile.isMainProfile()
+                && "alpaca".equalsIgnoreCase(brokerName) && EtfEconomics.inUniverse(symbol)
+                && profile.bullishSymbols().contains(symbol) && !config.getInverseEtfSymbols().contains(symbol)) {
+            var pick=engineSnapshot==null ? null : engineSnapshot.picks().get(symbol);
+            var decision=EtfEconomics.admit(pick,symbol,regime,Instant.now());
+            observed(decision.code());
+            model=decision.model();
+            if (model==null) signal=new TradingSignal.Hold(decision.code());
+        }
         evaluatedSymbols++;
         observed(StrategyManager.decisionCode(signal));
         if (currentPosition.isEmpty() && entryCycle != null) {
@@ -2108,7 +2130,7 @@ public class ProfileManager implements Runnable {
                         profilePrefix, symbol);
                     return;
                 }
-                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix);
+                handleBuy(symbol, bar.get(), equity, buyingPower, currentVix, regime, profilePrefix, model);
             } else if (isTarget && buyingPower > 1.0) {
                 // Guard: don't add to position if it already exceeds tier max
                 double currentPositionValue = qty * currentPrice;
@@ -2492,6 +2514,12 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity,
                           double buyingPower, double currentVix, MarketRegime regime, String profilePrefix) throws Exception {
 
+        handleBuy(symbol,referenceBar,equity,buyingPower,currentVix,regime,profilePrefix,null);
+    }
+
+    private void handleBuy(String symbol, Bar referenceBar, double equity, double buyingPower,
+                           double currentVix, MarketRegime regime, String profilePrefix,
+                           EtfEconomics.Assessment model) throws Exception {
         if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
             observed(entryRegimeUnknown || regime == null ? "BUY_REGIME_UNKNOWN" : "BUY_REGIME_EXIT_ONLY");
             return;
@@ -2596,6 +2624,11 @@ public class ProfileManager implements Runnable {
         double positionSize = riskSizedShares;
         double stopLoss = sized.stopLoss();
         double takeProfit = sized.takeProfit();
+        if (model!=null) {
+            // Keep tighter risk/ATR limits. Never increase approved shares or widen the stop.
+            stopLoss=Math.max(stopLoss,currentPrice*.99);
+            takeProfit=EtfEconomics.target(model,currentPrice,takeProfit);
+        }
 
         // P0 safety: Alpaca's fractional entry is a simple order without native
         // bracket protection. The legacy path tried a native stop before the BUY
@@ -2687,6 +2720,11 @@ public class ProfileManager implements Runnable {
             );
             var orderDecision = orderTypeSelector.selectOrderType(orderCtx);
             Double entryLimitPrice = orderDecision.limitPrice();
+            if (model!=null && !EtfEconomics.targetCoversCosts(currentPrice,entryLimitPrice,
+                    takeProfit,economicCost(symbol))) {
+                observed("ETF24_TARGET_COST");
+                return;
+            }
 
             // Refresh actual affordability after sizing and after choosing the entry price.
             // Never raise the proposed quantity or rely on the possibly stale cycle BUYING_POWER.
@@ -2713,6 +2751,13 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
+            if (model!=null) {
+                var evidence=engineSnapshot.picks().get(symbol);
+                if (!evidence.current(symbol,regime,Instant.now())) {
+                    observed("ETF24_STALE");
+                    return;
+                }
+            }
             // Diagnostic values use the bracket's wire precision. Do not change quantity or levels.
             observeExpectancy(symbol,regime,currentPrice,entryLimitPrice,positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
@@ -2882,6 +2927,7 @@ public class ProfileManager implements Runnable {
         String signalSource = scalpOverrides != null ? "SCALP" : strategyManager.getActiveStrategy();
         String entryReason = String.format("%s | %s | regime=%s vix=%.1f sl=%.2f tp=%.2f",
             entryStrategyTag, signalSource, regime != null ? regime.name() : "UNKNOWN", currentVix, stopLoss, takeProfit);
+        if (model!=null) entryReason += " etf24=" + model.band().name();
         database.setEntryReason(symbol, brokerName, entryReason);
         logger.info("[TRADE_OPEN] {} {} qty={} entry=${} sl=${} tp=${} reason={}",
             profile.name(), symbol, String.format("%.3f", positionSize),

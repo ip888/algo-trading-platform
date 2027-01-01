@@ -4,12 +4,46 @@ import com.trading.analysis.MarketRegimeDetector.MarketRegime;
 import com.trading.exits.AdaptiveExitEngine.Policy;
 import com.trading.strategy.RankedUniverse.Pick;
 
-/** Long ETF research and shadow diagnostics. Call after normal routing and admission checks. */
+/** Long ETF overlays after ordinary routing. Historical expectancy has no order authority. */
 public final class EtfEconomics {
     private EtfEconomics() {}
 
+    private static final java.util.Set<String> LONGS = java.util.Set.of(
+            "SPY","QQQ","XLF","XLE","XLP","XOP","URA","OIH","GLD");
+    public static boolean inUniverse(String symbol) { return symbol!=null && LONGS.contains(symbol); }
+
+    public static double target(Assessment model, double entry, double approved) {
+        return Math.min(approved,entry*(model.exit()==Policy.PROTECTED_SHORT ? 1.01 : 1.015));
+    }
+
+    /** Feasibility at the best planned exit, independent of historical sample size. */
+    public static boolean targetCoversCosts(double reference, Double limit, double target, double bps) {
+        double buy = limit==null ? reference : Math.max(reference,cents(limit));
+        return buy>0 && Double.isFinite(buy) && Double.isFinite(target)
+                && clearsCosts(10000*(cents(target)/buy-1),bps);
+    }
+
+    private static double cents(double value) {
+        return Double.isFinite(value) ? java.math.BigDecimal.valueOf(value)
+                .setScale(2,java.math.RoundingMode.HALF_UP).doubleValue() : Double.NaN;
+    }
+
     public enum Band { QUIET, NORMAL, FAST }
     public record Assessment(Band band, boolean bearConfirmed, boolean bandConfirmed, Policy exit) {}
+
+    public record Admission(Assessment model,String code) {}
+
+    public static Admission admit(Pick pick,String symbol,MarketRegime regime,java.time.Instant now) {
+        if (pick==null || !pick.current(symbol,regime,now) || !inUniverse(symbol)
+                || regime==null || regime==MarketRegime.STRONG_BEAR || regime==MarketRegime.HIGH_VOLATILITY
+                || !("UP".equals(pick.market()) || "RANGE".equals(pick.market()))
+                || pick.best().isEmpty() || !(pick.rangeFraction()>0 && Double.isFinite(pick.rangeFraction())))
+            return new Admission(null,"ETF24_STALE");
+        Assessment a=assess(pick);
+        if (!a.bearConfirmed()) return new Admission(null,"ETF24_BEAR_VETO");
+        if (!a.bandConfirmed()) return new Admission(null,"ETF24_BAND_VETO");
+        return new Admission(a,"ETF24_"+a.band());
+    }
 
     /** Gross signed return needed to cover half the round-trip rate on each notional.
      * A price range or a bracket target is not a forecast of this return. */

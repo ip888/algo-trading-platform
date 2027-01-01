@@ -57,7 +57,8 @@ public final class SessionDiagnostics {
     private static final Set<String> SIZE_LIMITS = Set.of("SIZE_BASE", "SIZE_BEAR_STREAK", "SIZE_ADAPTIVE",
         "SIZE_BUYING_POWER", "SIZE_ANOMALY", "SIZE_PREDICTOR", "SIZE_ATR", "SIZE_PARITY", "SIZE_TIER", "SIZE_AFTERNOON");
 
-    private static final Set<String> REASONS = Set.of("BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
+    private static final Set<String> REASONS = Set.of("ETF24_BEAR_VETO","ETF24_BAND_VETO",
+        "ETF24_STALE","ETF24_TARGET_COST","BLACKLIST", "MARKET_CLOCK_UNKNOWN_OR_CLOSED",
         "DB_OPEN", "OFF_TARGET", "ENTRY_CAP", "POSITION_CAP", "EXISTING_POSITION", "SCALP_ONLY",
         "EOD_ENTRY_WINDOW", "PAUSED", "PENDING_BUY", "ENTRY_FILTER", "SIZING", "FRACTIONAL",
         "MIN_NOTIONAL", "POST_EXIT_UNVERIFIED", "FINAL_RISK", "FINAL_AFFORDABILITY", "FINAL_FUNDS_UNAVAILABLE",
@@ -112,6 +113,7 @@ public final class SessionDiagnostics {
         int recoveredMinutes = 0;
         var phases = new TreeMap<String,Integer>();
         var expectancy = new TreeMap<String,Integer>();
+        var etfBands = new TreeMap<String,Integer>();
         var scanInputs = new TreeMap<String,Integer>();
         var events = new TreeMap<String,Integer>();
         var rules = new TreeMap<String,Integer>();
@@ -181,6 +183,8 @@ public final class SessionDiagnostics {
                     modes.merge(code.substring("MODE_".length()), 1, Integer::sum);
                 } else if (SIZE_LIMITS.contains(code)) {
                     fractionalLimits.merge(code, 1, Integer::sum);
+                } else if ("ETF24_QUIET".equals(code) || "ETF24_NORMAL".equals(code) || "ETF24_FAST".equals(code)) {
+                    etfBands.merge(code.substring(6),1,Integer::sum);
                 } else if (EXPECTANCY.contains(code)) {
                     expectancy.merge(code.substring(3),1,Integer::sum);
                 } else if (SCAN_INPUTS.contains(code)) {
@@ -262,6 +266,7 @@ public final class SessionDiagnostics {
         result.put("entryPhases", phases);
         result.put("entryBarEvents", events);
         result.put("entryExpectancy",expectancy);
+        result.put("etf24Candidates",etfBands);
         result.put("scanInputs", scanInputs);
         result.put("decisionReasons", decisions);
         result.put("strategyGates", rules);

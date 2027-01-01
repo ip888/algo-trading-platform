@@ -1760,6 +1760,15 @@ final class ExitEvaluator {
         }
 
         double triggerPercent = config.getBreakevenTriggerPercent();
+        // Only the optional move to entry is delayed. Neither a raised stop nor a
+        // signal, risk or end-of-day exit is changed by this per-lot policy.
+        if (pnlPercent>=triggerPercent && pnlPercent<.5 && client.hasDurableSellSafety()
+                && com.trading.strategy.EtfEconomics.inUniverse(symbol)) {
+            var tracked=portfolio.getPosition(symbol).orElse(null);
+            if (tracked!=null && tracked.stopLoss()<entryPrice
+                    && database.fastEtfEntry(brokerName,symbol,tracked.entryTime(),entryPrice,qty))
+                triggerPercent=.5;
+        }
 
         if (pnlPercent >= triggerPercent) {
             logger.info("{} Breakeven stop triggered for {} at +{}% (trigger: +{}%)",

@@ -2,10 +2,45 @@
 
 ## Decision
 
-Keep the trading policy from the [2.3 candidate](TRADING_ENGINE_2_3.md). The new
-models run in the simulator and write shadow diagnostics for eligible orders.
-They have no authority to submit, resize, block or close positions. The broker
-protection, daily loss controls and end-of-day exit remain in force.
+This release activates the combined ETF rules for live validation at the
+owner's request. The historical result below remains negative after modeled
+costs. Activation does not establish positive expectancy.
+
+Only ordinary, first-position, routed Alpaca BUY signals in the main profile
+for SPY, QQQ, XLF, XLE, XLP, XOP, URA, OIH and GLD are eligible. The configured
+bullish list and inverse exclusions still apply. The historical EXPECTANCY
+arm remains a research comparator with no veto. No forced order, higher size,
+wider stop or relaxation of broker protection, loss limits or EOD exits is
+authorized. Other strategies, adds and existing lots keep their own rules.
+
+The live overlay uses the entry bands below, caps the existing target at
+1% or 1.5% and tightens the initial stop to at most 1% from the reference.
+Only an exact matching FAST lot defers the optional break-even move to +0.5%.
+The rounded target must clear modeled costs using the higher of the reference
+and rounded buy limit. This checks feasibility only. No forecast is inferred.
+Session diagnostics distinguish candidate bands, stale data, bear, band and
+target-cost rejections. Counters can overlap. Confirm an order with broker
+evidence and reconcile its protection separately.
+
+## Runtime calibration
+
+Outside the regular session, a separate client reads at most 250 orders and
+100 FILL activities, checks quantity and VWAP and requests up to 64 pre-order
+IEX references. It rebuilds a rolling sample up to 90 days old after 16:15 ET
+or on early startup before 09:00 ET. Each side requires five matches across
+three sessions, at least 50% coverage and absolute weighted shortfall at most
+100 bp. Market orders and limit buys are eligible. Resting sell orders remain
+a separate benchmark. The round-trip rate is twice the larger of the configured
+half-rate and either supported side's weighted shortfall. Missing references
+cannot lower the configured baseline. A restart may reuse a valid snapshot for
+up to five days. Raw evidence stays out of the repository.
+
+The health response reports the engine version, disabled strict expectancy
+and calibration state. BOTH_SIDES, BUY_ONLY and SELL_ONLY identify supported
+estimates. PENDING, NO_REFERENCE, INSUFFICIENT and STALE use the configured
+rate. UNAVAILABLE can retain an unexpired estimate. Private aggregate costs
+are stored under engine24:calibration. To roll back, revert the release via
+the normal flat-account deployment procedure.
 
 ## Private execution evidence
 

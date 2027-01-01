@@ -3107,6 +3107,29 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /** Bind the fast-band exit to this exact open lot. An older trade cannot delay protection. */
+    public boolean fastEtfEntry(String broker,String symbol,Instant entered,double price,double quantity) {
+        if (entered==null) return false;
+        String sql="""
+            SELECT entry_reason FROM trades WHERE broker=? AND symbol=? AND status='OPEN'
+            AND entry_time=? AND entry_price=? AND quantity=? AND entry_client_order_id IS NOT NULL
+            """;
+        long stamp=lock.readLock();
+        try (var ps=connection.prepareStatement(sql)) {
+            ps.setString(1,broker);
+            ps.setString(2,symbol);
+            ps.setString(3,entered.toString());
+            ps.setDouble(4,price);
+            ps.setDouble(5,quantity);
+            try (var rows=ps.executeQuery()) {
+                return rows.next() && java.util.Objects.toString(rows.getString(1),"").endsWith(" etf24=FAST")
+                        && !rows.next();
+            }
+        } catch (SQLException e) {
+            return false;
+        } finally { lock.unlockRead(stamp); }
+    }
+
     /** Update entry_reason on the most recent OPEN trade (called immediately after recordTrade). */
     public void setEntryReason(String symbol, String broker, String reason) {
         String sql = "UPDATE trades SET entry_reason = ? " +

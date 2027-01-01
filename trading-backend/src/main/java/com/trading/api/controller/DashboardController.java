@@ -190,6 +190,7 @@ public final class DashboardController {
         
         // Health check endpoint for Docker/Kubernetes
         app.get("/api/health", this::getHealth);
+        app.get("/api/health/evaluation", this::evaluationHealth);
         
         // Watchlist data endpoint (REST fallback for initial load)
         app.get("/api/watchlist", this::getWatchlist);
@@ -410,15 +411,39 @@ public final class DashboardController {
         ctx.json(health);
     }
     
-    /**
-     * Health check endpoint for container orchestration.
-     * Returns 200 if bot is healthy, 503 if unhealthy.
-     */
+    // The external release check needs only proof of a fresh, complete, unpaused scan.
+    private void evaluationHealth(Context ctx) {
+        var job=com.trading.ops.DailyCloseJob.instance();
+        var now=java.time.Instant.now();
+        try {
+            if (job!=null && profileManager!=null && "EVALUATING".equals(profileManager.releaseEntryState())
+                    && com.trading.bot.TradingBot.isSystemHealthy() && !com.trading.bot.TradingBot.isTradingPaused()
+                    && !com.trading.bot.DeploymentMaintenance.isActive()) {
+                var scan=job.intraday(now);
+                if (completeEvaluation(scan) && scan.get("lastCompleted") instanceof String last) {
+                    ctx.json(Map.of("status","ready","timestamp",now.toString(),
+                            "lastCompleted", java.time.Instant.parse(last).toString()));
+                    return;
+                }
+            }
+        } catch (RuntimeException ignored) { /* unavailable evidence cannot authorize a release */ }
+        ctx.status(503).json(Map.of("status","unavailable"));
+    }
+
+    static boolean completeEvaluation(Map<String,Object> scan) {
+        return "OBSERVED".equals(scan.get("status")) && Boolean.FALSE.equals(scan.get("partial"))
+                && "SCANNED".equals(scan.get("lastOutcome")) && scan.get("evaluated") instanceof Integer n && n>0;
+    }
+
     private void getHealth(Context ctx) {
         try {
             boolean isHealthy = com.trading.bot.TradingBot.isSystemHealthy();
+            if (!com.trading.dashboard.DashboardAccess.verified(ctx)) {
+                ctx.status(isHealthy ? 200 : 503).json(Map.of("status",isHealthy ? "healthy" : "unhealthy",
+                        "timestamp", java.time.Instant.now().toString()));
+                return;
+            }
             var details = com.trading.bot.TradingBot.getHeartbeatDetails();
-            
             if (isHealthy) {
                 ctx.status(200).json(Map.of(
                     "status", "healthy",
@@ -438,8 +463,7 @@ public final class DashboardController {
             }
         } catch (Exception e) {
             ctx.status(503).json(Map.of(
-                "status", "error",
-                "message", e.getMessage()
+                "status", "error"
             ));
         }
     }

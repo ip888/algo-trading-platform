@@ -1,3 +1,4 @@
+import { SignOut } from './DashboardSession'
 import { SessionDiagnostics } from './components/SessionDiagnostics';
 import { useEffect, useState } from 'react';
 import { webSocketService } from './services/WebSocketService';
@@ -127,6 +128,7 @@ function App() {
 
           <div className="header-actions">
             <SafetyStatus />
+            <SignOut />
           </div>
         </div>
       </header>

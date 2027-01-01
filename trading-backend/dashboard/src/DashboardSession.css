@@ -1,0 +1,33 @@
+.session-gate {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  color: #edf5ff;
+  background: #0a111f;
+  text-align: left;
+}
+.session-gate form {
+  width: min(390px, 90vw);
+  box-sizing: border-box;
+  padding: clamp(20px, 5vw, 36px);
+  background: #111e31;
+  border: 1px solid #2b415c;
+  border-radius: 18px;
+  box-shadow: 0 20px 60px #0004;
+}
+.session-gate svg { color: #4bdebe; }
+.session-gate h1 { margin: 10px 0 26px; font-size: 24px; color: inherit; }
+.session-gate input, .session-gate button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 16px;
+}
+.session-gate input { margin: 8px 0 16px; border: 1px solid #526987; color: white; background: #0a111f; }
+.session-gate button { color: #0b2331; background: #51e1bf; font-weight: 650; }
+.session-gate p { font-size: 14px; line-height: 1.5; color: #bbcde3; margin: 16px 0 0; }
+.session-gate [role="alert"] { color: #ffaca5; }
+.session-exit { white-space: nowrap; font-size: 13px; color: #c5d5ee; background: #162337; }

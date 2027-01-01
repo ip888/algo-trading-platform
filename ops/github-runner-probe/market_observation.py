@@ -43,7 +43,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Reader:
     """GET only. Credentials cannot leave the two fixed Alpaca origins."""
-    def __init__(self,headers,deadline_seconds=42):
+    def __init__(self,headers,deadline_seconds=42,*,dashboard_token=None):
+        self.dashboard_token=dashboard_token
         self.headers=headers
         self.deadline=time.monotonic()+deadline_seconds
         self.opener=urllib.request.build_opener(NoRedirect())
@@ -54,7 +55,12 @@ class Reader:
             raise ValueError('Read destination not permitted')
         remaining=self.deadline-time.monotonic()
         if remaining<=0:raise TimeoutError('Observation budget exceeded')
-        headers=self.headers if origin in (TRADING,DATA) else {}
+        if origin in (TRADING,DATA):
+            headers=self.headers
+        else:
+            if parsed.path not in ('/api/health','/api/heartbeat','/api/trading/paused','/api/bot/behavior'):
+                raise ValueError('Unknown dashboard observation')
+            headers={'Authorization':'Bearer '+self.dashboard_token} if self.dashboard_token else {}
         request=urllib.request.Request(url,headers=headers,method='GET')
         with self.opener.open(request,timeout=min(6,remaining)) as response:
             raw=response.read(1_000_001)
@@ -878,7 +884,7 @@ def main():
     if settings.get('APCA_API_BASE_URL','').rstrip('/')!=TRADING:raise ValueError('Live endpoint not verified')
     headers={k:settings.get(v,'') for k,v in (('APCA-API-KEY-ID','APCA_API_KEY_ID'),('APCA-API-SECRET-KEY','APCA_API_SECRET_KEY'))}
     if not all(headers.values()):raise ValueError('Broker read credentials missing')
-    print(json.dumps(collect(Reader(headers),settings,only_session=ONLY_SESSION),separators=(',',':'),allow_nan=False))
+    print(json.dumps(collect(Reader(headers,dashboard_token=settings.get('TRADING_ADMIN_TOKEN')),settings,only_session=ONLY_SESSION),separators=(',',':'),allow_nan=False))
 
 
 if __name__=='__main__':main()

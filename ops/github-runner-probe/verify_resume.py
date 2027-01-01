@@ -26,23 +26,17 @@ def fresh(timestamp, since, now):
     return at.timestamp() > since and -5 <= now - at.timestamp() <= 75
 
 
-def observed(health, session, pause, since, now):
-    return (health.get("status") == "healthy" and health.get("releaseEntryState") == "EVALUATING"
-            and session.get("status") == "OBSERVED" and session.get("partial") is False
-            and session.get("lastOutcome") == "SCANNED"
-            and type(session.get("evaluated")) is int and session["evaluated"] > 0
-            and pause.get("paused") is False and pause.get("maintenance") is False
-            and fresh(health["timestamp"], since, now)
-            and fresh(session["lastCompleted"], since, now))
+def observed(evaluation, since, now):
+    # The server verifies the unpaused EVALUATING state and complete SCANNED cycle.
+    return (evaluation.get("status") == "ready" and fresh(evaluation["timestamp"],since,now)
+            and fresh(evaluation["lastCompleted"],since,now))
 
 
 def wait_for_evaluation(since, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            health = get("health")
-            if health.get("releaseEntryState") == "EVALUATING" and observed(
-                    health, get("diagnostics/session"), get("trading/paused"), since, time.time()):
+            if observed(get("health/evaluation"),since,time.time()):
                 return True
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass

@@ -1,9 +1,6 @@
-const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-
+// Both Vite and the deployed dashboard proxy on the page origin.
 export const CONFIG = {
-  API_BASE_URL: isLocal ? 'http://localhost:8080' : '',  // Empty = same origin
-  WS_URL: isLocal 
-    ? 'ws://localhost:8080/trading'
-    : `wss://${window.location.host}/trading`,
+  API_BASE_URL: '',
+  WS_URL: (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/trading',
   CORTEX_URL: 'https://watchdog-worker.ihorpetroff.workers.dev'
 };

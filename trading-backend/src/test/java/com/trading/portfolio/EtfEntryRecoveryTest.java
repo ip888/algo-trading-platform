@@ -157,6 +157,28 @@ class EtfEntryRecoveryTest extends ProfileManagerTestBase {
         }
     }
 
+    @Test void verifiedFillOutsideOriginalRiskLevelsStaysExplicitlyHeld(@TempDir Path dir) throws Exception {
+        setUpCommon();
+        try(var db=new TradeDatabase(dir.resolve("risk-conflict.db").toString())) {
+            setField("database",db);
+            assertTrue(db.claimBrokerEntryIntent("alpaca","SPY",CLIENT_ID,3,99,102,"FAST"));
+            when(mockClient.hasDurableSellSafety()).thenReturn(true);
+            when(mockClient.getPositions()).thenReturn(List.of(pos(2,103)));
+            when(mockClient.getOrderByClientOrderId(CLIENT_ID)).thenReturn(order("expired",2,"103"));
+            assertFalse(reconcile());
+            var field=ProfileManager.class.getDeclaredField("reportedRecoveryRiskConflicts");
+            field.setAccessible(true);
+            assertEquals(java.util.Set.of("SPY"),field.get(profileManager));
+            assertFalse(reconcile());
+            assertEquals(java.util.Set.of("SPY"),field.get(profileManager));
+            assertTrue(db.openReconciliationLots("alpaca").isEmpty());
+            assertEquals(102,db.getBrokerEntryIntent("alpaca","SPY").takeProfit());
+            assertEquals("SUBMITTING",db.getBrokerEntryIntent("alpaca","SPY").state());
+            verify(mockClient,never()).placeBracketOrderTracked(anyString(),anyDouble(),anyString(),
+                    anyDouble(),anyDouble(),nullable(Double.class),nullable(Double.class),anyString());
+        }
+    }
+
     @Test void directlyRecordedFullFillHasDurableBandWithoutSecondReasonWrite() {
         try(var db=new TradeDatabase(":memory:")) {
             assertTrue(db.claimBrokerEntryIntent("alpaca","SPY",CLIENT_ID,3,99,102,"FAST"));

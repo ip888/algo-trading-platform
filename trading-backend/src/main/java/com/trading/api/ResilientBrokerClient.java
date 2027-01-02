@@ -108,9 +108,14 @@ public class ResilientBrokerClient {
 
     /** Positive local evidence that this invocation stopped BEFORE calling the broker delegate. */
     public static final class MutationDeadlineElapsed extends IllegalStateException {
-        private MutationDeadlineElapsed() {
-            super("Regular session deadline elapsed before broker mutation");
+        private final boolean etfEvidenceExpired;
+        private MutationDeadlineElapsed() { this(false); }
+        private MutationDeadlineElapsed(boolean etfEvidenceExpired) {
+            super(etfEvidenceExpired ? "ETF evidence expired before broker mutation"
+                    : "Regular session deadline elapsed before broker mutation");
+            this.etfEvidenceExpired = etfEvidenceExpired;
         }
+        public boolean isEtfEvidenceExpired() { return etfEvidenceExpired; }
     }
 
     private void dispatchTrackedSell(String symbol, double qty, String type, String tif, Double price,
@@ -442,6 +447,12 @@ public class ResilientBrokerClient {
     /** Deterministic deadline tests; production construction uses the UTC system clock. */
     protected ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry,
                                     java.time.Clock mutationClock) {
+        this(delegate, meterRegistry, mutationClock, null);
+    }
+
+    // Package-private permit injection for deterministic boundary tests.
+    ResilientBrokerClient(BrokerClient delegate, MeterRegistry meterRegistry,
+                          java.time.Clock mutationClock, RateLimiter testLimiter) {
         this.delegate = delegate;
         this.meterRegistry = meterRegistry;
         this.mutationClock = java.util.Objects.requireNonNull(mutationClock);
@@ -466,7 +477,7 @@ public class ResilientBrokerClient {
             .limitRefreshPeriod(Duration.ofMinutes(1))
             .timeoutDuration(Duration.ofSeconds(5))
             .build();
-        this.rateLimiter = RateLimiter.of("alpaca-api", rlConfig);
+        this.rateLimiter = testLimiter == null ? RateLimiter.of("alpaca-api", rlConfig) : testLimiter;
 
         // Retry: 3 attempts with exponential backoff
         // Don't retry PDT rejections (business logic, retrying won't help)
@@ -694,6 +705,20 @@ public class ResilientBrokerClient {
         return executeMutation("placeBracketOrderTracked",
             () -> delegate.placeBracketOrderTracked(symbol, qty, side,
                 takeProfitPrice, stopLossPrice, stopLossLimitPrice, limitPrice, clientOrderId));
+    }
+
+    /** Revalidate the caller's ETF evidence after admission waits, immediately before the delegate.
+     * The local deadline exception is positive evidence that no delegate invocation occurred.
+     */
+    public BracketOrderResult placeBracketOrderTracked(String symbol, double qty, String side,
+            double takeProfitPrice, double stopLossPrice, Double stopLossLimitPrice,
+            Double limitPrice, String clientOrderId, java.util.function.BooleanSupplier evidenceStillValid) {
+        java.util.Objects.requireNonNull(evidenceStillValid);
+        return executeMutation("placeBracketOrderTracked", () -> {
+            if (!evidenceStillValid.getAsBoolean()) throw new MutationDeadlineElapsed(true);
+            return delegate.placeBracketOrderTracked(symbol, qty, side, takeProfitPrice, stopLossPrice,
+                    stopLossLimitPrice, limitPrice, clientOrderId);
+        });
     }
 
     public JsonNode getOrderById(String orderId) {

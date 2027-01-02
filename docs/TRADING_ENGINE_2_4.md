@@ -24,8 +24,9 @@ evidence and reconcile its protection separately.
 
 The exact ETF pick used to derive the entry assessment is checked again at the
 last caller-owned step after durable-intent admission, regime and bar checks,
-and preparation diagnostics. If the 120-second evidence interval expires,
-only that never-submitted intent is released. No submission is inferred from
+and preparation diagnostics, then inside the existing rate-limited broker
+supplier before its delegate call. If the 120-second evidence interval expires,
+only that never-submitted intent is released, using positive local veto evidence. No submission is inferred from
 an intent, and ambiguous submitted orders retain their journal.
 
 The intended ETF band is stored with the journal before submission. Recovery
@@ -41,6 +42,12 @@ through the protective fallback. The local end-of-day audit accepts a smaller
 closed lot only with its exact verified terminal entry identity; an active or
 legacy partial remains unresolved, and the audit never releases the journal.
 Broker protection and exit settlement are separate from entry reconciliation.
+The existing urgent-exit settlement and native-parent proof still fail closed
+for a terminal partial that lacks complete settlement identity. An exact BUY
+fill that conflicts with the original risk levels remains held and generates
+an explicit operator alert; automatic recovery/protection is not asserted.
+No new target or anonymous ownership is invented. These cases require
+operator reconciliation, not automatic journal release.
 These checks are exercised using local
 SQLite and synthetic broker observations, not live orders.
 

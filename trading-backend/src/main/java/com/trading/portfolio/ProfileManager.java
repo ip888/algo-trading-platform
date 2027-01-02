@@ -2470,6 +2470,8 @@ public class ProfileManager implements Runnable {
                 position.quantity(),position.avgEntryPrice(),time,terminal));
     }
 
+    private final java.util.Set<String> reportedRecoveryRiskConflicts = new java.util.HashSet<>();
+
     private boolean reconcileOwnedEntry(TradeDatabase.BrokerEntryIntent intent,
             TradeDatabase.ReconciliationLot lot, Position pos, Set<String> refreshed, Set<String> unresolved) {
         // Read only the exact journaled order. Do not infer identity from symbol/quantity alone.
@@ -2481,10 +2483,31 @@ public class ProfileManager implements Runnable {
             unresolved.add(pos.symbol());
             return false;
         }
-        if (fill.isEmpty() || !database.reconcileRecoveredEntry(intent,lot,profile.name(),fill.get())) {
+        if (fill.isEmpty()) {
             unresolved.add(pos.symbol());
             return false;
         }
+        // Exact fill identity is not permission to invent new risk parameters.
+        // Preserve the journal, block additional exposure, and explicitly alert
+        // the operator when ordinary lot/protection recovery cannot proceed.
+        if (!Double.isFinite(intent.stopLoss()) || intent.stopLoss()<=0
+                || !Double.isFinite(intent.takeProfit()) || intent.takeProfit()<=fill.get().price()) {
+            unresolved.add(pos.symbol());
+            if (reportedRecoveryRiskConflicts.add(pos.symbol())) {
+                String message = "Verified broker BUY for " + pos.symbol()
+                        + ": original risk levels conflict with actual fill. "
+                        + "New entries blocked; automatic lot recovery/protection not verified. "
+                        + "Operator must inspect broker position and surviving protection.";
+                logger.error("{}",message);
+                TradingWebSocketHandler.broadcastActivity(message,"ERROR");
+            }
+            return false;
+        }
+        if (!database.reconcileRecoveredEntry(intent,lot,profile.name(),fill.get())) {
+            unresolved.add(pos.symbol());
+            return false;
+        }
+        reportedRecoveryRiskConflicts.remove(pos.symbol());
         // The exact acknowledgement and lot observation committed together.
         refreshed.add(pos.symbol());
         if (!fill.get().terminal()) unresolved.add(pos.symbol());
@@ -2883,8 +2906,24 @@ public class ProfileManager implements Runnable {
             // Partial fills, timeouts and failed journal writes must not admit a second
             // BUY before the next reconciliation. An acknowledgement is not a fill.
             unverifiedSubmission = durableSubmission;
-            var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
-                takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
+            com.trading.api.model.BracketOrderResult bracketResult;
+            try {
+                bracketResult = model == null
+                        ? client.placeBracketOrderTracked(symbol, positionSize, "buy",
+                            takeProfit, stopLoss, null, entryLimitPrice, clientOrderId)
+                        : client.placeBracketOrderTracked(symbol, positionSize, "buy",
+                            takeProfit, stopLoss, null, entryLimitPrice, clientOrderId,
+                            () -> validEtfEvidence(symbol, regime, model, etfEvidence, Instant.now()));
+            } catch (ResilientBrokerClient.MutationDeadlineElapsed unsent) {
+                if (model == null || !unsent.isEtfEvidenceExpired()) throw unsent;
+                // The decorated supplier expressly vetoed this exact invocation before
+                // calling the delegate. An ordinary timeout remains ambiguous.
+                attempts--;
+                unverifiedSubmission = false;
+                database.releaseBrokerEntryIntent(brokerName, symbol, clientOrderId);
+                observed("ETF24_STALE");
+                return;
+            }
 
             if (bracketSubmissionUnconfirmed(bracketResult)) {
                 // An API timeout/error does not prove the broker rejected this order.
@@ -3527,6 +3566,7 @@ public class ProfileManager implements Runnable {
             if (synced > 0) {
                 logger.info("{} riskGate.globalHeldSymbols() synced: {} symbol(s) registered as held", profilePrefix, synced);
             }
+            reportedRecoveryRiskConflicts.retainAll(brokerSymbols);
             return unresolved.isEmpty();
         } catch (Exception e) {
             logger.warn("{} Reconciliation incomplete; holding new entries", profilePrefix, e);

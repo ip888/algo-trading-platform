@@ -2432,6 +2432,65 @@ public class ProfileManager implements Runnable {
         }
     }
 
+    /** A broker position alone is not proof that it came from our durable BUY.
+     * Link only the exact order, side, symbol and cumulative fill/position quantity and average.
+     * An active partial keeps the journal unresolved, with no finalized FAST exit classification.
+     */
+    static Optional<TradeDatabase.RecoveredEntryFill> verifiedRecoveredEntry(
+            TradeDatabase.BrokerEntryIntent intent, JsonNode order, Position position, Instant observedAt) {
+        if (intent==null || order==null || position==null || observedAt==null || !order.isObject()
+                || !isCanonicalBuyIdentity(intent.clientOrderId())
+                || !isCanonicalBuyIdentity(order.path("id").textValue())
+                || !intent.clientOrderId().equals(order.path("client_order_id").textValue())
+                || !intent.symbol().equals(position.symbol()) || !intent.symbol().equals(order.path("symbol").textValue())
+                || !"buy".equals(order.path("side").textValue()) || !position.isConfirmedLong()
+                || !Double.isFinite(intent.intendedQty()) || intent.intendedQty()<=0
+                || !exactBuyQuantity(order.path("qty"),intent.intendedQty())
+                || !exactBuyQuantity(order.path("filled_qty"),position.quantity())
+                || !exactBuyQuantity(order.path("filled_avg_price"),position.avgEntryPrice())) return Optional.empty();
+        String status = order.path("status").textValue();
+        boolean full = "filled".equals(status) && position.quantity()==intent.intendedQty();
+        boolean terminalPartial = ("canceled".equals(status) || "expired".equals(status))
+                && position.quantity()<intent.intendedQty();
+        boolean terminal = full || terminalPartial;
+        if (!terminal && !("partially_filled".equals(status) && position.quantity()<intent.intendedQty()))
+            return Optional.empty();
+        // A restart-safe observation time cannot predate the actual fill.
+        // Use broker filled_at when complete and valid; partial fills may not expose it.
+        Instant time = observedAt;
+        if (terminal && order.path("filled_at").isTextual()) {
+            try {
+                time = Instant.parse(order.path("filled_at").textValue());
+                if (time.isAfter(observedAt)) return Optional.empty();
+                if (order.path("submitted_at").isTextual()
+                        && time.isBefore(Instant.parse(order.path("submitted_at").textValue()))) return Optional.empty();
+            } catch (java.time.DateTimeException invalid) { return Optional.empty(); }
+        }
+        return Optional.of(new TradeDatabase.RecoveredEntryFill(order.path("id").textValue(),
+                position.quantity(),position.avgEntryPrice(),time,terminal));
+    }
+
+    private boolean reconcileOwnedEntry(TradeDatabase.BrokerEntryIntent intent,
+            TradeDatabase.ReconciliationLot lot, Position pos, Set<String> refreshed, Set<String> unresolved) {
+        // Read only the exact journaled order. Do not infer identity from symbol/quantity alone.
+        Optional<TradeDatabase.RecoveredEntryFill> fill;
+        try {
+            fill = verifiedRecoveredEntry(intent,client.getOrderByClientOrderId(intent.clientOrderId()),
+                    pos,Instant.now());
+        } catch (RuntimeException unavailable) {
+            unresolved.add(pos.symbol());
+            return false;
+        }
+        if (fill.isEmpty() || !database.reconcileRecoveredEntry(intent,lot,profile.name(),fill.get())) {
+            unresolved.add(pos.symbol());
+            return false;
+        }
+        // The exact acknowledgement and lot observation committed together.
+        refreshed.add(pos.symbol());
+        if (!fill.get().terminal()) unresolved.add(pos.symbol());
+        return fill.get().terminal();
+    }
+
     private static boolean isCanonicalBuyIdentity(String value) {
         return value != null && !value.isBlank() && value.equals(value.strip());
     }
@@ -2461,6 +2520,11 @@ public class ProfileManager implements Runnable {
     }
 
     boolean claimFinalBuyIntent(String symbol, String orderId, double quantity, double stop, double target) {
+        return claimFinalBuyIntent(symbol, orderId, quantity, stop, target, null);
+    }
+
+    boolean claimFinalBuyIntent(String symbol, String orderId, double quantity, double stop, double target,
+                                EtfEconomics.Band band) {
         if (config.isCircuitBreakerEnabled()) {
             var breaker = riskGate.circuitBreakers().get(brokerName);
             if (breaker == null || breaker.shouldHaltEntries()) return false;
@@ -2468,11 +2532,34 @@ public class ProfileManager implements Runnable {
             if (!session.toLocalDate().equals(java.time.LocalDate.now(session.getZone()))) return false;
             if ("alpaca".equalsIgnoreCase(brokerName)) {
                 if (sessionRiskAccountId == null || sessionRiskAccountId.isBlank()) return false;
-                return database.claimEntryIntentUnlessTripped(brokerName, sessionRiskAccountId,
-                    session.toLocalDate(), symbol, orderId, quantity, stop, target);
+                return band == null
+                        ? database.claimEntryIntentUnlessTripped(brokerName, sessionRiskAccountId,
+                            session.toLocalDate(), symbol, orderId, quantity, stop, target)
+                        : database.claimEntryIntentUnlessTripped(brokerName, sessionRiskAccountId,
+                            session.toLocalDate(), symbol, orderId, quantity, stop, target, band.name());
             }
         }
-        return database.claimBrokerEntryIntent(brokerName, symbol, orderId, quantity, stop, target);
+        return band == null
+                ? database.claimBrokerEntryIntent(brokerName, symbol, orderId, quantity, stop, target)
+                : database.claimBrokerEntryIntent(brokerName, symbol, orderId, quantity, stop, target, band.name());
+    }
+
+    static boolean validEtfEvidence(String symbol, MarketRegime regime, EtfEconomics.Assessment model,
+                                    RankedUniverse.Pick evidence, Instant now) {
+        if (model == null) return true;
+        try {
+            return model.equals(EtfEconomics.admit(evidence,symbol,regime,now).model());
+        } catch (RuntimeException malformed) { return false; }
+    }
+
+    // Last caller-owned check, after potentially slow validation and diagnostics.
+    // Only this invocation knows that this exact intent has never reached the broker.
+    boolean validateUnsubmittedEtf(String symbol, String orderId, MarketRegime regime,
+                                   EtfEconomics.Assessment model, RankedUniverse.Pick evidence, Instant now) {
+        if (validEtfEvidence(symbol,regime,model,evidence,now)) return true;
+        database.releaseBrokerEntryIntent(brokerName,symbol,orderId);
+        observed("ETF24_STALE");
+        return false;
     }
 
     // SQLite admission can wait for a lock. Only release our own never-submitted intent.
@@ -2520,6 +2607,8 @@ public class ProfileManager implements Runnable {
     private void handleBuy(String symbol, Bar referenceBar, double equity, double buyingPower,
                            double currentVix, MarketRegime regime, String profilePrefix,
                            EtfEconomics.Assessment model) throws Exception {
+        final RankedUniverse.Pick etfEvidence = model == null || engineSnapshot == null
+                ? null : engineSnapshot.picks().get(symbol);
         if (entryRegimeUnknown || regime == null || regime == MarketRegime.HIGH_VOLATILITY) {
             observed(entryRegimeUnknown || regime == null ? "BUY_REGIME_UNKNOWN" : "BUY_REGIME_EXIT_ONLY");
             return;
@@ -2751,19 +2840,17 @@ public class ProfileManager implements Runnable {
                 return;
             }
             if (!entryRegimeStillValid(regime, currentVix) || com.trading.bot.TradingBot.isTradingPaused()) return;
-            if (model!=null) {
-                var evidence=engineSnapshot.picks().get(symbol);
-                if (!evidence.current(symbol,regime,Instant.now())) {
-                    observed("ETF24_STALE");
-                    return;
-                }
+            if (!validEtfEvidence(symbol,regime,model,etfEvidence,Instant.now())) {
+                observed("ETF24_STALE");
+                return;
             }
             // Diagnostic values use the bracket's wire precision. Do not change quantity or levels.
             observeExpectancy(symbol,regime,currentPrice,entryLimitPrice,positionSize,stopLoss,takeProfit);
             // Durable intent must be committed BEFORE the network request. On timeout
             // retain this exact identifier and require broker reconciliation.
             String clientOrderId = "atp_" + java.util.UUID.randomUUID().toString().replace("-", "");
-            if (!claimFinalBuyIntent(symbol, clientOrderId, positionSize, stopLoss, takeProfit)) {
+            if (!claimFinalBuyIntent(symbol, clientOrderId, positionSize, stopLoss, takeProfit,
+                    model == null ? null : model.band())) {
                 logger.warn("{} {}: final risk or durable intent gate refused BUY",
                     profilePrefix, symbol);
                 observed("FINAL_RISK");
@@ -2781,17 +2868,21 @@ public class ProfileManager implements Runnable {
                 observed("EOD_ENTRY_WINDOW");
                 return;
             }
-            submittedClientOrderId = clientOrderId;
-            logger.info("{} {} BUY submission attempt client_order_id={}", profilePrefix, symbol, clientOrderId);
+            logger.info("{} {} BUY intent prepared client_order_id={}", profilePrefix, symbol, clientOrderId);
             TradingWebSocketHandler.broadcastActivity(
-                String.format("[%s] 🔄 Attempting to BUY %s: %.3f shares @ $%.2f (Estimated cost: $%.2f)",
+                String.format("[%s] 🔄 Preparing BUY %s: %.3f shares @ $%.2f (Estimated cost: $%.2f)",
                     profile.name(), symbol, positionSize, currentPrice, positionSize * currentPrice),
                 "INFO"
             );
+            boolean durableSubmission = client.hasDurableSellSafety();
+            // ETF validity is shorter than minute-bar validity. Do not send if it
+            // expired while claiming SQLite intent, refreshing regime or emitting diagnostics.
+            if (!validateUnsubmittedEtf(symbol,clientOrderId,regime,model,etfEvidence,Instant.now())) return;
+            submittedClientOrderId = clientOrderId;
             attempts++;
             // Partial fills, timeouts and failed journal writes must not admit a second
             // BUY before the next reconciliation. An acknowledgement is not a fill.
-            unverifiedSubmission = client.hasDurableSellSafety();
+            unverifiedSubmission = durableSubmission;
             var bracketResult = client.placeBracketOrderTracked(symbol, positionSize, "buy",
                 takeProfit, stopLoss, null, entryLimitPrice, clientOrderId);
 
@@ -3032,6 +3123,7 @@ public class ProfileManager implements Runnable {
             }
             var brokerSymbols = new java.util.HashSet<String>();
             var unresolved = new java.util.HashSet<String>();
+            var refreshedEntries = new java.util.HashSet<String>();
             for (var pos : brokerPositions) {
                 brokerSymbols.add(pos.symbol());
                 if (!pos.isConfirmedLong()) {
@@ -3053,6 +3145,18 @@ public class ProfileManager implements Runnable {
                     if (brokerSymbols.contains(lot.symbol())) {
                         var held = brokerPositions.stream()
                             .filter(position -> lot.symbol().equals(position.symbol())).toList();
+                        if (lot.entryFillPending()) {
+                            // A growing position may be the original partial BUY, but only
+                            // exact broker fill identity and atomic lot CAS can advance it.
+                            var intent = database.getBrokerEntryIntent(brokerName,lot.symbol());
+                            if (held.size()!=1 || amendment!=null || intent==null
+                                    || !intent.clientOrderId().equals(lot.entryClientId())) {
+                                unresolved.add(lot.symbol());
+                            } else {
+                                reconcileOwnedEntry(intent,lot,held.getFirst(),refreshedEntries,unresolved);
+                            }
+                            continue;
+                        }
                         if (held.size() != 1 || !held.getFirst().isConfirmedLong()
                                 || !Double.isFinite(lot.quantity()) || lot.quantity() <= 0
                                 || held.getFirst().quantity() > lot.quantity()) {
@@ -3336,6 +3440,12 @@ public class ProfileManager implements Runnable {
                 if (!database.hasOpenTrade(symbol, brokerName)) {
                     try {
                         var intent = database.getBrokerEntryIntent(brokerName, symbol);
+                        if (durable && intent!=null) {
+                            // An existing order journal must not be replaced by an
+                            // anonymous recovery lot. Keep it pending until exact evidence.
+                            reconcileOwnedEntry(intent,null,pos,refreshedEntries,unresolved);
+                            continue;
+                        }
                         // Never silently relax an intended stop after restart. Broker
                         // already has a position: use original persisted SL/TP when
                         // they are valid, otherwise fall back to conservative defaults
@@ -3378,12 +3488,18 @@ public class ProfileManager implements Runnable {
             for (var trade : openDbTrades) {
                 // Never resurrect a pending/phantom DB position unless Alpaca
                 // actually reports filled shares. An accepted limit order is not a fill.
-                if (!brokerSymbols.contains(trade.symbol()) || unresolved.contains(trade.symbol())) continue;
-                if (portfolio.getPosition(trade.symbol()).isEmpty()) {
+                // Verified active partials remain unresolved for entry admission,
+                // but their actual holdings must remain visible to protective exits.
+                if (!brokerSymbols.contains(trade.symbol()) || (unresolved.contains(trade.symbol())
+                        && !refreshedEntries.contains(trade.symbol()))) continue;
+                var previous = portfolio.getPosition(trade.symbol());
+                if (previous.isEmpty() || refreshedEntries.contains(trade.symbol())) {
                     var position = new com.trading.risk.TradePosition(
                         trade.symbol(), trade.entryPrice(), trade.quantity(),
-                        trade.stopLoss(), trade.takeProfit(), trade.entryTime(),
-                        trade.entryPrice(), trade.partialExitsExecuted()
+                        Math.max(trade.stopLoss(),previous.map(TradePosition::stopLoss).orElse(trade.stopLoss())),
+                        trade.takeProfit(), trade.entryTime(),
+                        Math.max(trade.entryPrice(),previous.map(TradePosition::highestPrice).orElse(trade.entryPrice())),
+                        trade.partialExitsExecuted()
                     );
                     portfolio.setPosition(trade.symbol(), java.util.Optional.of(position));
                     restored++;

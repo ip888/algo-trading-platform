@@ -1355,7 +1355,18 @@ final class ExitEvaluator {
                     recoveredStop = Math.min(idealStop, currentPrice * 0.999);
                     recoveredTp = entryPrice * (1.0 + profileTpFraction);
                     recoveredEntryTime = Instant.now().minus(Duration.ofHours(24));
-                    database.recordTrade(symbol, profile.strategyType(), profile.name(), brokerName,
+                    // A journaled BUY with unverified fill identity must not acquire
+                    // an anonymous lot through the protective orphan fallback. Protection
+                    // and loss monitoring still run below for the actual broker holding.
+                    boolean journalUnknown = false;
+                    if (client.hasDurableSellSafety()) {
+                        try {
+                            journalUnknown = database.getBrokerEntryIntent(brokerName,symbol)!=null;
+                        } catch (RuntimeException unavailable) {
+                            journalUnknown = true;
+                        }
+                    }
+                    if (!journalUnknown) database.recordTrade(symbol, profile.strategyType(), profile.name(), brokerName,
                         recoveredEntryTime, entryPrice, qty, recoveredStop, recoveredTp);
                     logger.warn("{} {}: untracked position with no DB record — reconstructed SL=${} TP=${}",
                         profilePrefix, symbol,

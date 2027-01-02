@@ -77,6 +77,12 @@ class EntryEvaluatorBrokerSafetyTest {
         assertFalse(EntryEvaluator.canReleaseSettledIntent(buy, partialSell));
         assertTrue(EntryEvaluator.canReleaseSettledIntent(buy, completedSells));
         assertFalse(EntryEvaluator.canReleaseSettledIntent(buy, JSON.readTree("{}")));
+        for (String status : java.util.List.of("canceled","expired","partially_filled","unknown")) {
+            var notFull = ((com.fasterxml.jackson.databind.node.ObjectNode)buy).deepCopy().put("status",status);
+            assertFalse(EntryEvaluator.canReleaseSettledIntent(notFull, completedSells),status);
+        }
+        assertFalse(TerminalPartialSettlement.matchesFullQuantity(buy,3));
+        assertTrue(TerminalPartialSettlement.matchesFullQuantity(buy,2));
     }
 
     @Test

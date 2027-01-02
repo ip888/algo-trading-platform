@@ -146,7 +146,8 @@ final class EntryEvaluator {
     static boolean canReleaseSettledIntent(com.fasterxml.jackson.databind.JsonNode buy,
                                            com.fasterxml.jackson.databind.JsonNode history) {
         if (buy == null || !buy.isObject() || history == null || !history.isArray()) return false;
-        if (!"buy".equalsIgnoreCase(buy.path("side").asText(""))) return false;
+        if (!"buy".equalsIgnoreCase(buy.path("side").asText(""))
+                || !"filled".equals(buy.path("status").textValue())) return false;
         double filled;
         Instant buyFilledAt;
         try {
@@ -739,13 +740,21 @@ final class EntryEvaluator {
                         .anyMatch(p -> symbol.equalsIgnoreCase(p.symbol()) && p.quantity() != 0.0)) {
                     return new Blocked(EntryBlockCode.INTENT, "cannot safely clear broker entry intent");
                 }
-                if (!canReleaseNoFillIntent(order)) {
-                    var orderHistory = client.getOrderHistory(symbol, 50);
-                    if (!canReleaseSettledIntent(order, orderHistory)) {
-                        return new Blocked(EntryBlockCode.INTENT, "unresolved broker entry intent " + intent.clientOrderId());
+                if (TerminalPartialSettlement.requiresExactPartialProof(order)) {
+                    if (!TerminalPartialSettlement.resolve(database, client, intent, null)) {
+                        return new Blocked(EntryBlockCode.INTENT, "unresolved terminal partial entry intent");
                     }
+                } else {
+                    if (!canReleaseNoFillIntent(order)) {
+                        var orderHistory = client.getOrderHistory(symbol, 50);
+                        if ((intent.intendedQty() > 0
+                                && !TerminalPartialSettlement.matchesFullQuantity(order, intent.intendedQty()))
+                                || !canReleaseSettledIntent(order, orderHistory)) {
+                            return new Blocked(EntryBlockCode.INTENT, "unresolved broker entry intent " + intent.clientOrderId());
+                        }
+                    }
+                    database.releaseBrokerEntryIntent(intent.broker(), symbol, intent.clientOrderId());
                 }
-                database.releaseBrokerEntryIntent(intent.broker(), symbol, intent.clientOrderId());
             }
         } catch (Exception e) {
             logger.error("{} {}: unresolved broker entry intent; blocking BUY", profilePrefix, symbol, e);

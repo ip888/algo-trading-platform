@@ -134,4 +134,37 @@ class ResilientBrokerClientTest {
         assertNotNull(resilient.getCircuitBreakerState());
         assertFalse(resilient.getCircuitBreakerState().isBlank());
     }
+
+    @Test
+    void delayedRatePermitChecksEvidenceBeforeAnyBracketDelegateCall() {
+        var evidenceValid = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var permits = mock(io.github.resilience4j.ratelimiter.RateLimiter.class,
+                withSettings().mockMaker(org.mockito.MockMakers.SUBCLASS));
+        when(permits.acquirePermission(1)).thenAnswer(invocation -> {
+            // Advance the synthetic evidence clock while the permit is pending,
+            // rather than relying on thread sleeps or wall-clock timing.
+            evidenceValid.set(false);
+            return true;
+        });
+        var guarded = new ResilientBrokerClient(mockDelegate, new SimpleMeterRegistry(),
+                java.time.Clock.systemUTC(), permits);
+        assertTrue(evidenceValid.get());
+        var veto = assertThrows(ResilientBrokerClient.MutationDeadlineElapsed.class,
+                () -> guarded.placeBracketOrderTracked("SPY", 1.0, "buy", 110.0, 95.0,
+                        null, null, "synthetic-unsent", evidenceValid::get));
+        assertTrue(veto.isEtfEvidenceExpired());
+        verify(permits).acquirePermission(1);
+        verifyNoInteractions(mockDelegate);
+    }
+
+    @Test
+    void validEvidenceDelegatesOnceAndAmbiguousFailureIsNotTranslatedToUnsent() {
+        when(mockDelegate.placeBracketOrderTracked("SPY", 1.0, "buy", 110.0, 95.0,
+                null, null, "ambiguous")).thenThrow(new RuntimeException("synthetic timeout"));
+        var failure = assertThrows(RuntimeException.class, () -> resilient.placeBracketOrderTracked(
+                "SPY", 1.0, "buy", 110.0, 95.0, null, null, "ambiguous", () -> true));
+        assertFalse(failure instanceof ResilientBrokerClient.MutationDeadlineElapsed);
+        verify(mockDelegate, times(1)).placeBracketOrderTracked("SPY", 1.0, "buy", 110.0, 95.0,
+                null, null, "ambiguous");
+    }
 }

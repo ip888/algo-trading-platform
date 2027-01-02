@@ -22,6 +22,35 @@ Session diagnostics distinguish candidate bands, stale data, bear, band and
 target-cost rejections. Counters can overlap. Confirm an order with broker
 evidence and reconcile its protection separately.
 
+The exact ETF pick used to derive the entry assessment is checked again at the
+last caller-owned step after durable-intent admission, regime and bar checks,
+and preparation diagnostics, then inside the existing rate-limited broker
+supplier before its delegate call. If the 120-second evidence interval expires,
+only that never-submitted intent is released, using positive local veto evidence. No submission is inferred from
+an intent, and ambiguous submitted orders retain their journal.
+
+The intended ETF band is stored with the journal before submission. Recovery
+requires matching client and broker order IDs, buy side, symbol, cumulative
+quantity and average price against broker inventory; active partials retain a
+provisional lot and do not receive finalized FAST classification. A subsequent
+verified cumulative fill updates the same row without duplicating lots or
+changing original protection levels; the guarded lot write and acknowledgement
+of the exact intent commit in the same SQLite transaction. A verified canceled or expired
+order with a positive partial fill records only the executed quantity. Unknown
+or conflicting evidence remains unresolved and cannot create an anonymous lot
+through the protective fallback. The local end-of-day audit accepts a smaller
+closed lot only with its exact verified terminal entry identity; an active or
+legacy partial remains unresolved, and the audit never releases the journal.
+Broker protection and exit settlement are separate from entry reconciliation.
+The existing urgent-exit settlement and native-parent proof still fail closed
+for a terminal partial that lacks complete settlement identity. An exact BUY
+fill that conflicts with the original risk levels remains held and generates
+an explicit operator alert; automatic recovery/protection is not asserted.
+No new target or anonymous ownership is invented. These cases require
+operator reconciliation, not automatic journal release.
+These checks are exercised using local
+SQLite and synthetic broker observations, not live orders.
+
 ## Runtime calibration
 
 Outside the regular session, a separate client reads at most 250 orders and
@@ -34,6 +63,17 @@ a separate benchmark. The round-trip rate is twice the larger of the configured
 half-rate and either supported side's weighted shortfall. Missing references
 cannot lower the configured baseline. A restart may reuse a valid snapshot for
 up to five days. Raw evidence stays out of the repository.
+
+Coverage is calculated within the strict common interior of the two bounded,
+most-recent-first pages, with a common upper timestamp captured before either
+read. Full pages may be truncated; their oldest timestamp and ties at that
+boundary are excluded. Filled eligible orders without activities and unmatched
+ETF activity groups count as unsupported candidates, on their respective sides.
+Resting orders are kept out of the calibration when their type is known.
+Coverage is limited to this bounded evidence, not a claim that all historical
+executions were reconciled. Unmatched and rejected candidates cannot support an
+estimate. The persisted coverage schema is version 2; restart will not reuse
+legacy estimates calculated with the old denominator.
 
 The health response reports the engine version, disabled strict expectancy
 and calibration state. BOTH_SIDES, BUY_ONLY and SELL_ONLY identify supported

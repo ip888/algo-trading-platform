@@ -2011,6 +2011,125 @@ public class TradeDatabase implements AutoCloseable {
         }
     }
 
+    /**
+     * Release only the exact settled terminal partial and (if sampled) its urgent
+     * generation. The caller has freshly verified both broker order identities,
+     * terminal quantities/prices and flat inventory. The consumed SELL is retained.
+     * Every local predicate is checked in one SQLite transaction, not an earlier
+     * open-lot snapshot. No position close or broker mutation is authorized here.
+     */
+    public boolean resolveTerminalPartialSettlement(BrokerEntryIntent entry, UrgentExitIncident incident,
+            String parentId, BrokerExitIntent sell, double buyPrice, double sellPrice, Instant soldAt,
+            long evidenceDeadlineNanos) {
+        if (entry == null || sell == null || soldAt == null || !"ACKNOWLEDGED".equals(entry.state())
+                || !"alpaca".equals(entry.broker()) || !"CONSUMED".equals(sell.state())
+                || parentId == null || parentId.isBlank() || !parentId.equals(parentId.strip())
+                || entry.clientOrderId() == null || sell.clientOrderId() == null
+                || entry.clientOrderId().equals(sell.clientOrderId())
+                || !Double.isFinite(sell.quantity()) || sell.quantity() <= 0
+                || !Double.isFinite(entry.intendedQty()) || sell.quantity() >= entry.intendedQty()
+                || !Double.isFinite(buyPrice) || buyPrice <= 0 || !Double.isFinite(sellPrice) || sellPrice <= 0
+                || (incident != null && (!entry.broker().equals(incident.broker())
+                    || !entry.symbol().equals(incident.symbol()) || incident.generation() == null
+                    || incident.generation().isBlank()))) return false;
+        long stamp = lock.writeLock();
+        try {
+            if (System.nanoTime() - evidenceDeadlineNanos >= 0 || !connection.getAutoCommit()) return false;
+            connection.setAutoCommit(false);
+            boolean transactionResolved = false;
+            try {
+                // Refuse aliases, duplicate IDs, historical ambiguity, unfinalized fills,
+                // unmatched local exits, unlinked SELLs and any outstanding amendment.
+                String sql = """
+                    SELECT t.entry_time FROM broker_entry_intents e
+                    JOIN trades t ON t.broker=e.broker AND t.symbol=e.symbol AND t.entry_client_order_id=e.client_order_id
+                    JOIN broker_exit_intents x ON x.trade_id=t.id AND x.broker=t.broker AND x.symbol=t.symbol
+                    WHERE e.broker=? AND e.symbol=? AND e.client_order_id=? AND e.state='ACKNOWLEDGED'
+                      AND e.intended_qty=? AND e.intended_stop=? AND e.intended_take_profit=? AND e.intended_etf_band IS ?
+                      AND t.strategy='recovered' AND t.status='CLOSED' AND t.entry_fill_pending=0
+                      AND t.entry_broker_order_id=? AND t.entry_etf_band IS e.intended_etf_band
+                      AND t.quantity=? AND t.entry_price=? AND t.exit_price=? AND t.exit_time=?
+                      AND t.partial_qty_sold IS 0.0 AND t.observed_take_profit_id IS NULL
+                      AND t.observed_take_profit_qty IS 0.0 AND COALESCE(t.observed_take_profit_avg_price,0)=0
+                      AND x.client_order_id=? AND x.quantity=t.quantity AND x.state='CONSUMED'
+                      AND (SELECT count(*) FROM trades dup WHERE dup.entry_client_order_id=t.entry_client_order_id
+                            OR dup.entry_broker_order_id=t.entry_broker_order_id)=1
+                      AND NOT EXISTS (SELECT 1 FROM trades other WHERE other.id<>t.id
+                            AND trim(other.symbol)=t.symbol COLLATE NOCASE
+                            AND (trim(other.broker)=t.broker COLLATE NOCASE OR other.broker IS NULL OR trim(other.broker)='')
+                            AND other.status IS NOT 'CLOSED')
+                      AND (SELECT count(*) FROM broker_entry_intents variant
+                            WHERE variant.client_order_id=e.client_order_id OR
+                                 (trim(variant.symbol)=e.symbol COLLATE NOCASE
+                                  AND (trim(variant.broker)=e.broker COLLATE NOCASE OR variant.broker IS NULL OR trim(variant.broker)='')))=1
+                      AND (SELECT count(*) FROM broker_exit_intents variant
+                            WHERE variant.trade_id=t.id OR variant.client_order_id=x.client_order_id OR
+                                 (trim(variant.symbol)=t.symbol COLLATE NOCASE
+                                  AND (trim(variant.broker)=t.broker COLLATE NOCASE OR variant.broker IS NULL OR trim(variant.broker)='')))=1
+                      AND NOT EXISTS (SELECT 1 FROM protected_exit_amendments a WHERE a.lot_id=t.id)
+                      AND (SELECT count(*) FROM urgent_exit_incidents i
+                            WHERE trim(i.symbol)=t.symbol COLLATE NOCASE
+                              AND (trim(i.broker)=t.broker COLLATE NOCASE OR i.broker IS NULL OR trim(i.broker)=''))=?
+                      AND (? IS NULL OR EXISTS (SELECT 1 FROM urgent_exit_incidents i
+                            WHERE i.broker=t.broker AND i.symbol=t.symbol AND i.generation=?
+                             AND COALESCE(julianday(i.first_failed_ms/1000.0,'unixepoch')>=julianday(t.entry_time),0)
+                             AND COALESCE(julianday(i.first_failed_ms/1000.0,'unixepoch')<=julianday(t.exit_time),0)))
+                    """;
+                boolean proved;
+                try (var q = connection.prepareStatement(sql)) {
+                    bindRecoveredIntent(q,1,entry);
+                    q.setString(8,parentId); q.setDouble(9,sell.quantity()); q.setDouble(10,buyPrice);
+                    q.setDouble(11,sellPrice); q.setString(12,soldAt.toString()); q.setString(13,sell.clientOrderId());
+                    q.setInt(14,incident==null?0:1);
+                    q.setString(15,incident==null?null:incident.generation());
+                    q.setString(16,incident==null?null:incident.generation());
+                    try (var row=q.executeQuery()) {
+                        proved=row.next();
+                        if (proved) {
+                            try { proved=!Instant.parse(row.getString(1)).isAfter(soldAt) && !row.next(); }
+                            catch (RuntimeException malformed) { proved=false; }
+                        }
+                    }
+                }
+                if (!proved || System.nanoTime() - evidenceDeadlineNanos >= 0) {
+                    connection.rollback(); transactionResolved=true; return false;
+                }
+                try (var q=connection.prepareStatement("""
+                    DELETE FROM broker_entry_intents WHERE broker=? AND symbol=? AND client_order_id=? AND state='ACKNOWLEDGED'
+                    """)) {
+                    q.setString(1,entry.broker()); q.setString(2,entry.symbol()); q.setString(3,entry.clientOrderId());
+                    if (q.executeUpdate()!=1) { connection.rollback(); transactionResolved=true; return false; }
+                }
+                if (incident!=null) {
+                    try (var q=connection.prepareStatement("""
+                        DELETE FROM urgent_exit_incidents WHERE broker=? AND symbol=? AND generation=?
+                        """)) {
+                        q.setString(1,incident.broker()); q.setString(2,incident.symbol()); q.setString(3,incident.generation());
+                        if (q.executeUpdate()!=1) { connection.rollback(); transactionResolved=true; return false; }
+                    }
+                }
+                if (System.nanoTime() - evidenceDeadlineNanos >= 0) {
+                    connection.rollback(); transactionResolved=true; return false;
+                }
+                connection.commit(); transactionResolved=true; return true;
+            } catch (SQLException | RuntimeException | Error failure) {
+                try { connection.rollback(); transactionResolved=true; }
+                catch (SQLException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                    closeUnknownTransaction(failure);
+                }
+                throw failure;
+            } finally {
+                if (transactionResolved) {
+                    try { connection.setAutoCommit(true); }
+                    catch (SQLException modeFailure) { closeUnknownTransaction(modeFailure); throw modeFailure; }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot settle verified terminal partial",e);
+        } finally { lock.unlockWrite(stamp); }
+    }
+
     /** Durable unfilled SELL submission; never send twice after timeout. */
     /** Operator reconciliation evidence. These rows never authorize a new SELL after restart. */
     public void rememberUrgentExit(String broker, String symbol, long firstFailedMs, String reason) {

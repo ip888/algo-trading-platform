@@ -1899,15 +1899,23 @@ final class ExitEvaluator {
                 else if (orders == null || !orders.isArray()) reason = "URGENT_ORDERS_UNKNOWN";
                 else if (!orders.isEmpty()) reason = "URGENT_ORDERS_UNRESOLVED";
                 else if (held) reason = "URGENT_POSITION_HELD";
-                else if (!entryIntentIsTerminal(symbol)) reason = "URGENT_ENTRY_INTENT_UNRESOLVED";
-                else if (!database.resolveUrgentExit(incident)) {
-                    // Zero affected rows also occurs when local trade history vetoes resolution.
-                    // Re-read only for diagnostics. Never retry the delete or authorize an entry.
-                    var current = database.unresolvedUrgentExits(brokerName);
-                    reason = incident.generation() == null || incident.generation().isBlank()
-                            ? "URGENT_STATE_UNKNOWN"
-                            : current.contains(incident) ? "URGENT_LOCAL_HISTORY_UNRESOLVED"
-                                                        : "URGENT_JOURNAL_CHANGED";
+                else {
+                    var entry = database.getBrokerEntryIntent(brokerName, symbol);
+                    var entryOrder = entry == null ? null : client.getOrderByClientOrderId(entry.clientOrderId());
+                    if (entry != null && TerminalPartialSettlement.requiresExactPartialProof(entryOrder)) {
+                        // An old retry must not survive removal of its incident.
+                        if (riskGate.urgentExitQueue().containsKey(RiskGate.urgentKey(brokerName, symbol))
+                                || !TerminalPartialSettlement.resolve(database, client, entry, incident))
+                            reason = "URGENT_ENTRY_INTENT_UNRESOLVED";
+                    } else if (!entryIntentIsTerminal(symbol, entry, entryOrder)) {
+                        reason = "URGENT_ENTRY_INTENT_UNRESOLVED";
+                    } else if (!database.resolveUrgentExit(incident)) {
+                        var current = database.unresolvedUrgentExits(brokerName);
+                        reason = incident.generation() == null || incident.generation().isBlank()
+                                ? "URGENT_STATE_UNKNOWN"
+                                : current.contains(incident) ? "URGENT_LOCAL_HISTORY_UNRESOLVED"
+                                                            : "URGENT_JOURNAL_CHANGED";
+                    }
                 }
                 if (reason != null) {
                     if (!unresolved) urgentIncidentReason = reason;
@@ -1922,10 +1930,9 @@ final class ExitEvaluator {
         }
     }
 
-    private boolean entryIntentIsTerminal(String symbol) {
-        var intent = database.getBrokerEntryIntent(brokerName, symbol);
+    private boolean entryIntentIsTerminal(String symbol, TradeDatabase.BrokerEntryIntent intent,
+                                          com.fasterxml.jackson.databind.JsonNode order) {
         if (intent == null) return true;
-        var order = client.getOrderByClientOrderId(intent.clientOrderId());
         if (order == null || !intent.clientOrderId().equals(order.path("client_order_id").asText())
                 || !symbol.equalsIgnoreCase(order.path("symbol").asText())
                 || !"buy".equalsIgnoreCase(order.path("side").asText())) return false;
